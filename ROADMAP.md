@@ -23,10 +23,10 @@ behavior, not just a similarly named API.
       reductions, allowed lateness, cleanup, late refiring, and typed late-data
       side outputs
 - [x] Fixed-gap and dynamic-gap event-time sessions with per-key merging
-- [x] Custom event-time triggers with per-window state, event-time timers, and
-      fire/purge results for non-merging window assigners
-- [ ] Processing-time triggers, custom trigger-state merging, and user-defined
-      window merging policies
+- [x] Custom triggers with per-window state, event-time timers, bounded-input
+      processing-time timers, and fire/purge results for non-merging assigners
+- [ ] Processing-time timers that run while inputs are idle, custom trigger-state
+      merging, and user-defined window merging policies
 
 ## DataStream API and execution
 

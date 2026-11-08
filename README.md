@@ -95,9 +95,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The local executor keeps bounded edge outputs in memory and runs one job at a
-time per environment. It does not provide parallel execution, unbounded
-sources, processing-time triggers, custom session trigger state merging,
-user-defined merging assigners, durable keyed state, checkpointing, or
+time per environment. It polls processing-time window timers at bounded input
+checkpoints. It does not run timers while an input is idle, and it does not
+provide parallel execution, unbounded sources, custom session trigger state
+merging, user-defined merging assigners, durable keyed state, checkpointing, or
 distributed scheduling yet.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)

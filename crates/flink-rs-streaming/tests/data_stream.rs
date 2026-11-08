@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -86,6 +86,83 @@ impl WindowTrigger<(char, i32)> for TimerTrigger {
     ) -> Result<(), String> {
         context.delete_event_time_timer(5);
         self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct ProcessingTimeTrigger {
+    timer_delay: i64,
+    cancel_on_second_element: bool,
+    processing_result: TriggerResult,
+    event_time_result: TriggerResult,
+    fire_calls: Arc<AtomicUsize>,
+    clear_calls: Arc<AtomicUsize>,
+    advance_clock_on_clear: Option<Arc<AtomicI64>>,
+}
+
+impl WindowTrigger<(char, i32)> for ProcessingTimeTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        let element_count = {
+            let count = context
+                .state::<usize>("element_count")
+                .map_err(|error| error.to_string())?;
+            *count += 1;
+            *count
+        };
+
+        if element_count == 1 {
+            let timestamp = context
+                .current_processing_time()
+                .saturating_add(self.timer_delay);
+            context.register_processing_time_timer(timestamp);
+            *context
+                .state::<i64>("timer_timestamp")
+                .map_err(|error| error.to_string())? = timestamp;
+        } else if self.cancel_on_second_element && element_count == 2 {
+            let timestamp = *context
+                .state::<i64>("timer_timestamp")
+                .map_err(|error| error.to_string())?;
+            context.delete_processing_time_timer(timestamp);
+        }
+
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(self.event_time_result)
+    }
+
+    fn on_processing_time(
+        &self,
+        timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        assert!(context.current_processing_time() >= timestamp);
+        self.fire_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(self.processing_result)
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(clock) = &self.advance_clock_on_clear {
+            clock.store(500, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -1738,6 +1815,151 @@ fn timers_registered_behind_a_watermark_fire_on_the_next_watermark() {
         collected.values().unwrap(),
         vec![StreamRecord::with_timestamp(('x', 5), 9)]
     );
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn custom_processing_time_timers_fire_when_the_clock_reaches_them() {
+    let clock = Arc::new(AtomicI64::new(100));
+    let clock_calls = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_calls.fetch_add(1, Ordering::Relaxed)
+    });
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 2,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn custom_processing_time_timers_can_be_deleted_before_they_fire() {
+    let clock = Arc::new(AtomicI64::new(100));
+    let clock_calls = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_calls.fetch_add(1, Ordering::Relaxed)
+    });
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 3,
+            cancel_on_second_element: true,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn processing_time_fire_and_purge_clears_the_window_before_later_records() {
+    let clock = Arc::new(AtomicI64::new(100));
+    let clock_calls = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_calls.fetch_add(1, Ordering::Relaxed)
+    });
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 2,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::FireAndPurge,
+            event_time_result: TriggerResult::Fire,
+            fire_calls: Arc::new(AtomicUsize::new(0)),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), 9),
+            StreamRecord::with_timestamp(('x', 3), 9),
+        ]
+    );
+}
+
+#[test]
+fn event_time_cleanup_removes_pending_processing_time_timers() {
+    let clock = Arc::new(AtomicI64::new(100));
+    let clock_calls = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_calls.fetch_add(1, Ordering::Relaxed)
+    });
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 100,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::clone(&clear_calls),
+            advance_clock_on_clear: Some(Arc::clone(&clock)),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 0);
     assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
 }
 
