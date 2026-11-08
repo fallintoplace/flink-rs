@@ -159,7 +159,7 @@ fn shared_input_channels_track_each_subpartition_watermark_independently() {
     assert_eq!(valve.input_channel_count(), 2);
     assert_eq!(valve.input_subpartition_count(), 3);
     assert!(subpartition_watermark(&mut valve, &mut collector, 0, 2, 20).is_empty());
-    assert!(subpartition_watermark(&mut valve, &mut collector, 0, 7, 30).is_empty());
+    assert!(subpartition_watermark(&mut valve, &mut collector, 0, 7, 23).is_empty());
     assert_eq!(
         subpartition_watermark(&mut valve, &mut collector, 1, 4, 18),
         watermark_event(18)
@@ -167,12 +167,13 @@ fn shared_input_channels_track_each_subpartition_watermark_independently() {
     assert!(subpartition_watermark(&mut valve, &mut collector, 0, 2, 25).is_empty());
     assert_eq!(
         subpartition_watermark(&mut valve, &mut collector, 1, 4, 26),
-        watermark_event(25)
+        watermark_event(23)
     );
     assert_eq!(
         subpartition_watermark(&mut valve, &mut collector, 0, 7, 24),
         watermark_event(24)
     );
+    assert!(subpartition_watermark(&mut valve, &mut collector, 0, 7, 22).is_empty());
 }
 
 #[test]
