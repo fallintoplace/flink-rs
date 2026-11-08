@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Core stream and event-time types for `flink-rs`.
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod stream;
+pub mod window;
+
+pub use stream::{StreamElement, StreamRecord, Watermark, WatermarkStatus};
+pub use window::{
+    MAX_WINDOW_NUM, SlidingEventTimeWindows, TimeWindow, TumblingEventTimeWindows, WindowError,
+    window_start_with_offset,
+};

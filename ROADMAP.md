@@ -1,0 +1,36 @@
+# Roadmap
+
+The goal is a Rust-native stream processing engine with Apache Flink-compatible
+semantics. Compatibility is measured against the upstream Flink source and
+behavior, not just a similarly named API.
+
+## Core event-time semantics
+
+- [x] Timestamped records with explicit missing timestamps
+- [x] Watermarks and active/idle status signals
+- [x] Half-open time windows and offset-aware tumbling/sliding assignment
+- [x] Negative timestamp, boundary, fan-out, and integer-overflow handling
+- [ ] Latency markers, record attributes, and tumbling-window staggering
+- [ ] Watermark generation, alignment, idleness detection, and multi-input
+      watermark propagation
+- [ ] Event-time timers, triggers, late data, and window state
+
+## DataStream API and execution
+
+- [ ] Typed sources, transformations, keyed streams, and sinks
+- [ ] A validated stream graph and an execution plan
+- [ ] A local runtime with operator lifecycle, task chaining, and bounded input
+- [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics
+
+## State and fault tolerance
+
+- [ ] Keyed and operator state with serializers and schema evolution
+- [ ] Checkpoints, savepoints, exactly-once recovery, and state backends
+- [ ] Restart strategies, task failure handling, and rescaling
+
+## Distributed runtime and user-facing APIs
+
+- [ ] Job submission, scheduling, worker processes, RPC, and network shuffle
+- [ ] Table API and SQL planning, catalogs, and execution
+- [ ] Connectors, formats, deployment modes, REST APIs, and command-line tools
+- [ ] Compatibility, fault-injection, throughput, latency, and recovery benchmarks

@@ -1,0 +1,10 @@
+[package]
+name = "flink-rs-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core stream and event-time types for a Rust Apache Flink implementation"
+readme = "../../README.md"
+repository = "https://github.com/fallintoplace/flink-rs"
+documentation = "https://docs.rs/flink-rs-core"
