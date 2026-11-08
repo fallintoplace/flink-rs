@@ -42,10 +42,10 @@ behavior, not just a similarly named API.
       backlog combination; keyed windows, session merging, and tagged side outputs
 - [ ] Physical key partitioning, network side-output routing, rich transforms,
       value serializers, and task-edge copy semantics
-- [x] Incremental input processing for single-source graphs with single-input
-      branches, including keyed and window reductions and tagged side outputs
-- [ ] Operator lifecycle for every transform, task chaining, and multi-input
-      incremental scheduling
+- [x] Incremental input processing for one polling source, including branch
+      unions, keyed and window reductions, and tagged side outputs
+- [ ] Operator lifecycle for every transform, task chaining, and incremental
+      scheduling across multiple independent sources
 - [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics
 
 ## State and fault tolerance

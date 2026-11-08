@@ -339,8 +339,12 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         Ok(source_factory())
     })?;
     let mut operators = HashMap::<StreamNodeId, Box<dyn IncrementalOperator>>::new();
+    let mut union_states = HashMap::<StreamNodeId, UnionEventMerger>::new();
     for node_id in &order {
         let node = graph.nodes.get(node_id).expect("validated graph node");
+        if matches!(node.operator, Operator::Union) {
+            union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
+        }
         let factory = match &node.operator {
             Operator::Reduce(factory) | Operator::WindowReduce(factory) => {
                 Some(Arc::clone(factory))
@@ -359,8 +363,13 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         let mut source_status = WatermarkStatus::Active;
 
         loop {
-            let (max_wait, timer_snapshots) =
-                prepare_polling_source_wait(&order, &graph.nodes, &mut operators, &mut counters)?;
+            let (max_wait, timer_snapshots) = prepare_polling_source_wait(
+                &order,
+                &graph.nodes,
+                &mut operators,
+                &mut union_states,
+                &mut counters,
+            )?;
             let result = callback(source_node, OperatorStage::Process, None, || {
                 source.poll_next(max_wait)
             })?;
@@ -377,6 +386,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                         &order,
                         &graph.nodes,
                         &mut operators,
+                        &mut union_states,
                         &mut counters,
                     )?;
                 }
@@ -394,6 +404,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                         &order,
                         &graph.nodes,
                         &mut operators,
+                        &mut union_states,
                         &mut counters,
                     )?;
                 }
@@ -407,6 +418,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                             &order,
                             &graph.nodes,
                             &mut operators,
+                            &mut union_states,
                             &mut counters,
                         )?;
                     }
@@ -418,6 +430,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                         &order,
                         &graph.nodes,
                         &mut operators,
+                        &mut union_states,
                         &mut counters,
                     )?;
 
@@ -433,6 +446,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                             &order,
                             &graph.nodes,
                             &mut operators,
+                            &mut union_states,
                             &mut counters,
                         )?;
                     }
@@ -534,11 +548,12 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
             | Operator::Reduce(_)
             | Operator::WindowReduce(_)
             | Operator::SideOutput(_) => node.parents.len() == 1,
+            Operator::Union => node.parents.len() >= 2,
             Operator::Sink { .. } => {
                 sink_count += 1;
                 node.parents.len() == 1
             }
-            Operator::Source(_) | Operator::Union => false,
+            Operator::Source(_) => false,
         };
         if !supported {
             return Err(unsupported_polling_graph());
@@ -559,7 +574,7 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
 
 fn unsupported_polling_graph() -> ExecutionError {
     ExecutionError::UnsupportedPollingGraph {
-        reason: "polling execution requires one polling source and single-input transforms; bounded sources and unions are not supported yet",
+        reason: "polling execution requires one polling source, single-input transforms, and unions whose inputs come from that source; bounded and multiple polling sources are not supported yet",
     }
 }
 
@@ -567,6 +582,7 @@ fn prepare_polling_source_wait(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
     operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut PollingCounters,
 ) -> Result<(Option<Duration>, PollingTimerSnapshots), ExecutionError> {
     let mut max_wait = None::<Duration>;
@@ -579,7 +595,15 @@ fn prepare_polling_source_wait(
         let node = nodes.get(node_id).expect("validated graph node");
         let previous_deadline = operator.next_processing_time_timer();
         let output = run_incremental_call(node, || operator.on_processing_time())?;
-        emit_polling_incremental_output(output, index, order, nodes, operators, counters)?;
+        emit_polling_incremental_output(
+            output,
+            index,
+            order,
+            nodes,
+            operators,
+            union_states,
+            counters,
+        )?;
 
         let operator = operators.get(node_id).expect("stateful graph node");
         let current_time = operator.current_processing_time();
@@ -615,6 +639,7 @@ fn process_polling_source_wait(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
     operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut PollingCounters,
 ) -> Result<(), ExecutionError> {
     for (index, node_id) in order.iter().enumerate() {
@@ -623,7 +648,15 @@ fn process_polling_source_wait(
         };
         let node = nodes.get(node_id).expect("validated graph node");
         let output = run_incremental_call(node, || operator.on_processing_time())?;
-        emit_polling_incremental_output(output, index, order, nodes, operators, counters)?;
+        emit_polling_incremental_output(
+            output,
+            index,
+            order,
+            nodes,
+            operators,
+            union_states,
+            counters,
+        )?;
 
         let operator = operators.get(node_id).expect("stateful graph node");
         let current_time = operator.current_processing_time();
@@ -662,6 +695,7 @@ fn process_polling_output(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
     operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut PollingCounters,
 ) -> Result<(), ExecutionError> {
     let producer_id = order[producer_index];
@@ -671,15 +705,21 @@ fn process_polling_output(
 
     for node_id in order.iter().skip(producer_index + 1) {
         let node = nodes.get(node_id).expect("validated graph node");
-        let parent_id = *node
+        let parent_outputs = node
             .parents
-            .first()
-            .expect("validated polling transforms have one input");
-        let Some(parent_output) = outputs.get(&parent_id) else {
+            .iter()
+            .enumerate()
+            .filter_map(|(channel, parent_id)| {
+                outputs.get(parent_id).map(|output| (channel, output))
+            })
+            .collect::<Vec<_>>();
+        if parent_outputs.is_empty() {
             continue;
-        };
+        }
+        let parent_output = parent_outputs[0].1;
         let events = match &node.operator {
             Operator::SideOutput(tag_id) => side_output_events(parent_output, tag_id),
+            Operator::Union => Vec::new(),
             _ => parent_output.main.clone(),
         };
         let output = match &node.operator {
@@ -703,6 +743,19 @@ fn process_polling_output(
                 add_polling_records_in(counters, *node_id, record_count(&events))?;
                 OperatorOutput::main(events)
             }
+            Operator::Union => {
+                let input_records = parent_outputs
+                    .iter()
+                    .try_fold(0usize, |total, (_, output)| {
+                        total.checked_add(record_count(&output.main))
+                    })
+                    .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?;
+                add_polling_records_in(counters, *node_id, input_records)?;
+                let state = union_states
+                    .get_mut(node_id)
+                    .expect("union runtime state was initialized");
+                OperatorOutput::main(run_union_inputs(node, &parent_outputs, state)?)
+            }
             Operator::Sink { invoke, .. } => {
                 let mut record_index =
                     add_polling_records_in(counters, *node_id, record_count(&events))?;
@@ -717,7 +770,7 @@ fn process_polling_output(
                 }
                 OperatorOutput::default()
             }
-            Operator::PollingSource(_) | Operator::Source(_) | Operator::Union => {
+            Operator::PollingSource(_) | Operator::Source(_) => {
                 return Err(unsupported_polling_graph());
             }
         };
@@ -843,6 +896,7 @@ fn emit_polling_incremental_output(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
     operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut PollingCounters,
 ) -> Result<(), ExecutionError> {
     process_polling_output(
@@ -851,6 +905,7 @@ fn emit_polling_incremental_output(
         order,
         nodes,
         operators,
+        union_states,
         counters,
     )
 }
@@ -1075,23 +1130,49 @@ fn record_count(events: &[RuntimeEvent]) -> usize {
         .count()
 }
 
+struct UnionEventMerger {
+    valve: StatusWatermarkValve,
+    record_attributes: RecordAttributesCombiner,
+}
+
+impl UnionEventMerger {
+    fn new(input_count: usize) -> Self {
+        Self {
+            valve: StatusWatermarkValve::new(input_count),
+            record_attributes: RecordAttributesCombiner::new(input_count),
+        }
+    }
+}
+
 fn run_union(
     node: &OperatorNode,
     inputs: &[&OperatorOutput],
 ) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let inputs = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| (index, *input))
+        .collect::<Vec<_>>();
+    let mut merger = UnionEventMerger::new(inputs.len());
+    run_union_inputs(node, &inputs, &mut merger)
+}
+
+fn run_union_inputs(
+    node: &OperatorNode,
+    inputs: &[(usize, &OperatorOutput)],
+    merger: &mut UnionEventMerger,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     let mut positions = vec![0usize; inputs.len()];
-    let mut valve = StatusWatermarkValve::new(inputs.len());
-    let mut record_attributes = RecordAttributesCombiner::new(inputs.len());
     let mut output = Vec::new();
     let mut valve_output = CollectedWatermarks::default();
 
     loop {
         let mut advanced = false;
-        for (channel, input) in inputs.iter().enumerate() {
-            let Some(event) = input.main.get(positions[channel]) else {
+        for (input_index, (channel, input)) in inputs.iter().enumerate() {
+            let Some(event) = input.main.get(positions[input_index]) else {
                 continue;
             };
-            positions[channel] += 1;
+            positions[input_index] += 1;
             advanced = true;
             match event {
                 RuntimeEvent::Record(_) => output.push(event.clone()),
@@ -1099,20 +1180,23 @@ fn run_union(
                     output.push(RuntimeEvent::LatencyMarker(*marker));
                 }
                 RuntimeEvent::RecordAttributes(attributes) => {
-                    if let Some(attributes) =
-                        record_attributes.input_record_attributes(channel, *attributes)
+                    if let Some(attributes) = merger
+                        .record_attributes
+                        .input_record_attributes(*channel, *attributes)
                     {
                         output.push(RuntimeEvent::RecordAttributes(attributes));
                     }
                 }
-                RuntimeEvent::Watermark(watermark) => valve
-                    .input_watermark(channel, *watermark, &mut valve_output)
+                RuntimeEvent::Watermark(watermark) => merger
+                    .valve
+                    .input_watermark(*channel, *watermark, &mut valve_output)
                     .map_err(|error| ExecutionError::WatermarkValveFailed {
                         node_id: node.descriptor.id,
                         message: error.to_string(),
                     })?,
-                RuntimeEvent::WatermarkStatus(status) => valve
-                    .input_watermark_status(channel, *status, &mut valve_output)
+                RuntimeEvent::WatermarkStatus(status) => merger
+                    .valve
+                    .input_watermark_status(*channel, *status, &mut valve_output)
                     .map_err(|error| ExecutionError::WatermarkValveFailed {
                         node_id: node.descriptor.id,
                         message: error.to_string(),

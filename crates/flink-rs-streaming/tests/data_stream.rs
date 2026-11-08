@@ -2945,20 +2945,173 @@ fn polling_close_failure_does_not_skip_other_sinks() {
 }
 
 #[test]
-fn polling_source_reports_unsupported_graph_shapes() {
+fn polling_source_unions_transformed_branches_in_source_order() {
     let environment = ExecutionEnvironment::new();
-    let source = ScriptedPollingSource::<(char, i32)>::new(
-        [PollingAction::Finished],
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(1))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(2))),
+            PollingAction::Finished,
+        ],
         Arc::new(AtomicI64::new(0)),
     );
     let source_factory = source.clone();
     let input = environment.from_polling_source(move || source_factory.clone());
-    input.union([input.clone()]).unwrap().collect();
+    let left = input.map(|value| value * 10);
+    let right = input.map(|value| value * 100);
+    let union = left.union([right]).unwrap();
+    let union_node = union.node_id();
+    let collected = union.collect();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![10, 100, 20, 200]);
+    let union_metrics = report.metrics_for(union_node).unwrap();
+    assert_eq!(union_metrics.records_in(), 4);
+    assert_eq!(union_metrics.records_out(), 4);
+}
+
+#[test]
+fn polling_source_union_aligns_watermarks_before_window_reduction() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let left = input.map(|value| *value);
+    let right = input.map(|value| (value.0, value.1 * 10));
+    let union = left.union([right]).unwrap();
+    let union_node = union.node_id();
+    let windowed = union
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = windowed.node_id();
+    let collected = windowed.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 11), 9)]
+    );
+    let union_metrics = report.metrics_for(union_node).unwrap();
+    assert_eq!(union_metrics.records_in(), 2);
+    assert_eq!(union_metrics.records_out(), 2);
+    let window_metrics = report.metrics_for(window_node).unwrap();
+    assert_eq!(window_metrics.records_in(), 2);
+    assert_eq!(window_metrics.records_out(), 1);
+}
+
+#[test]
+fn polling_source_union_accepts_timer_output_from_one_branch() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let source_factory = source.clone();
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let timed_branch = input
+        .clone()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 5,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let empty_branch = input.filter(|_| false);
+    let union = timed_branch.union([empty_branch]).unwrap();
+    let union_node = union.node_id();
+    let collected = union.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+    let union_metrics = report.metrics_for(union_node).unwrap();
+    assert_eq!(union_metrics.records_in(), 1);
+    assert_eq!(union_metrics.records_out(), 1);
+}
+
+#[test]
+fn polling_source_union_duplicates_a_repeated_input() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(7, 42))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let union = input.union([input.clone()]).unwrap();
+    let union_node = union.node_id();
+    let collected = union.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(7, 42),
+            StreamRecord::with_timestamp(7, 42),
+        ]
+    );
+    let union_metrics = report.metrics_for(union_node).unwrap();
+    assert_eq!(union_metrics.records_in(), 2);
+    assert_eq!(union_metrics.records_out(), 2);
+}
+
+#[test]
+fn polling_source_union_rejects_independent_source_roots() {
+    let environment = ExecutionEnvironment::new();
+    let first_source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let second_source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let first_factory = first_source.clone();
+    let second_factory = second_source.clone();
+    let first = environment.from_polling_source(move || first_factory.clone());
+    let second = environment.from_polling_source(move || second_factory.clone());
+    first.union([second]).unwrap().collect();
 
     assert!(matches!(
         environment.execute(),
         Err(ExecutionError::UnsupportedPollingGraph { reason })
-            if reason.contains("unions")
+            if reason.contains("multiple polling sources")
     ));
 }
 
