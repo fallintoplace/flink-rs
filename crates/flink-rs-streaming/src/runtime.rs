@@ -12,8 +12,8 @@ use flink_rs_core::{
 };
 
 use crate::graph::{
-    BatchError, BatchFn, ExecutableGraph, IncrementalFactoryFn, IncrementalOperator, Operator,
-    OperatorNode, OperatorOutput, RuntimeEvent, RuntimeRecord, RuntimeSourcePoll, StreamNodeId,
+    BatchError, ExecutableGraph, IncrementalFactoryFn, IncrementalOperator, Operator, OperatorNode,
+    OperatorOutput, RuntimeEvent, RuntimeRecord, RuntimeSourcePoll, StreamNodeId,
 };
 use crate::{ExecutionPlan, GraphValidationError};
 
@@ -217,7 +217,7 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
         .values()
         .any(|node| matches!(node.operator, Operator::PollingSource(_)))
     {
-        return execute_polling_window_graph(graph);
+        return execute_polling_graph(graph);
     }
     execute_bounded(graph)
 }
@@ -256,7 +256,7 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
             Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
             Operator::PollingSource(_) => {
                 return Err(ExecutionError::UnsupportedPollingGraph {
-                    reason: "polling sources require the incremental window path",
+                    reason: "polling sources require the incremental polling executor",
                 });
             }
             Operator::Map(mapper) => {
@@ -268,7 +268,9 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
             Operator::Filter(predicate) => {
                 OperatorOutput::main(run_filter(node, &input_outputs[0].main, predicate)?)
             }
-            Operator::Reduce(reducer) => run_batch(node, input_outputs[0], reducer)?,
+            Operator::Reduce(reducer) => {
+                run_incremental_batch(node, &input_outputs[0].main, reducer)?
+            }
             Operator::WindowReduce(reducer) => {
                 run_incremental_batch(node, &input_outputs[0].main, reducer)?
             }
@@ -301,87 +303,63 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
     })
 }
 
-#[derive(Default)]
-struct PollingWindowCounters {
-    source_records_out: usize,
-    key_records_in: usize,
-    key_records_out: usize,
-    window_records_in: usize,
-    window_records_out: usize,
+#[derive(Clone, Copy, Default)]
+struct PollingNodeCounters {
+    records_in: usize,
+    records_out: usize,
     late_records_dropped: usize,
-    sink_records_in: usize,
 }
 
-fn execute_polling_window_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
-    let path = polling_window_graph_path(&graph)?;
-    let source_node = graph.nodes.get(&path[0]).expect("validated source node");
-    let key_node = graph.nodes.get(&path[1]).expect("validated key node");
-    let window_node = graph.nodes.get(&path[2]).expect("validated window node");
-    let sink_node = graph.nodes.get(&path[3]).expect("validated sink node");
+type PollingCounters = HashMap<StreamNodeId, PollingNodeCounters>;
 
-    let (source_factory, key_selector, window_factory, open, invoke, close) = match (
-        &source_node.operator,
-        &key_node.operator,
-        &window_node.operator,
-        &sink_node.operator,
-    ) {
-        (
-            Operator::PollingSource(source),
-            Operator::Map(key_selector),
-            Operator::WindowReduce(window),
-            Operator::Sink {
-                open,
-                invoke,
-                close,
-            },
-        ) => (
-            Arc::clone(source),
-            Arc::clone(key_selector),
-            Arc::clone(window),
-            Arc::clone(open),
-            Arc::clone(invoke),
-            Arc::clone(close),
-        ),
+#[derive(Clone, Copy)]
+struct PollingTimerSnapshot {
+    current_time: i64,
+    next_deadline: Option<i64>,
+}
+
+type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
+
+fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
+    let path = polling_graph_path(&graph)?;
+    let source_node = graph.nodes.get(&path[0]).expect("validated source node");
+    let sink_id = *path.last().expect("validated sink node");
+    let sink_node = graph.nodes.get(&sink_id).expect("validated sink node");
+    let source_factory = match &source_node.operator {
+        Operator::PollingSource(source) => Arc::clone(source),
+        _ => unreachable!("polling graph path was validated"),
+    };
+    let (open, close) = match &sink_node.operator {
+        Operator::Sink { open, close, .. } => (Arc::clone(open), Arc::clone(close)),
         _ => unreachable!("polling graph path was validated"),
     };
 
     let mut source = callback(source_node, OperatorStage::Process, None, || {
         Ok(source_factory())
     })?;
-    let mut window = window_factory();
-    let polling_path = PollingWindowPath {
-        key_node,
-        window_node,
-        sink_node,
-        key_selector: &key_selector,
-        sink: &invoke,
-    };
+    let mut operators = HashMap::<StreamNodeId, Box<dyn IncrementalOperator>>::new();
+    for node_id in &path {
+        let node = graph.nodes.get(node_id).expect("validated path node");
+        let factory = match &node.operator {
+            Operator::Reduce(factory) | Operator::WindowReduce(factory) => {
+                Some(Arc::clone(factory))
+            }
+            _ => None,
+        };
+        if let Some(factory) = factory {
+            let operator = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            operators.insert(*node_id, operator);
+        }
+    }
     callback(sink_node, OperatorStage::Open, None, || open())?;
 
     let execution = (|| {
-        let mut counters = PollingWindowCounters::default();
+        let mut counters = PollingCounters::new();
         let mut source_status = WatermarkStatus::Active;
 
         loop {
-            // Refresh processing time before choosing a source wait. This also
-            // fires timers that became due while downstream callbacks ran.
-            let previous_deadline = window.next_processing_time_timer();
-            let previous_time = window.current_processing_time();
-            let timer_output = run_incremental_call(window_node, || window.on_processing_time())?;
-            emit_window_output(timer_output, &polling_path, &mut counters)?;
-            let current_time = window.current_processing_time();
-            let next_deadline = window.next_processing_time_timer();
-            if previous_deadline.is_some_and(|deadline| deadline <= previous_time)
-                && next_deadline.is_some_and(|deadline| deadline <= current_time)
-            {
-                return Err(operator_failure(
-                    window_node,
-                    None,
-                    "processing-time trigger repeatedly registered a due timer",
-                ));
-            }
-
-            let max_wait = next_deadline.map(|deadline| timer_wait(deadline, current_time));
+            let (max_wait, timer_snapshots) =
+                prepare_polling_source_wait(&path, &graph.nodes, &mut operators, &mut counters)?;
             let result = callback(source_node, OperatorStage::Process, None, || {
                 source.poll_next(max_wait)
             })?;
@@ -394,14 +372,16 @@ fn execute_polling_window_graph(graph: ExecutableGraph) -> Result<ExecutionRepor
                     };
                     if matches!(event, RuntimeEvent::Record(_)) {
                         increment_record_count(
-                            &mut counters.source_records_out,
-                            source_node.descriptor.id,
+                            &mut counters.entry(path[0]).or_default().records_out,
+                            path[0],
                         )?;
                     }
-                    process_polling_window_event(
-                        &event,
-                        &polling_path,
-                        window.as_mut(),
+                    process_polling_events(
+                        vec![event],
+                        1,
+                        &path,
+                        &graph.nodes,
+                        &mut operators,
                         &mut counters,
                     )?;
                 }
@@ -413,38 +393,50 @@ fn execute_polling_window_graph(graph: ExecutableGraph) -> Result<ExecutionRepor
                             "polling source returned Pending without a timeout",
                         ));
                     };
-                    let before_wait = window.current_processing_time();
-                    let timer_output =
-                        run_incremental_call(window_node, || window.on_processing_time())?;
-                    emit_window_output(timer_output, &polling_path, &mut counters)?;
-                    if !waited.is_zero()
-                        && window.current_processing_time() <= before_wait
-                        && window.next_processing_time_timer().is_some()
-                    {
-                        return Err(operator_failure(
-                            window_node,
-                            None,
-                            "processing-time clock did not advance while the source was idle",
-                        ));
-                    }
+                    process_polling_source_wait(
+                        waited,
+                        &timer_snapshots,
+                        &path,
+                        &graph.nodes,
+                        &mut operators,
+                        &mut counters,
+                    )?;
                 }
                 RuntimeSourcePoll::Finished => {
                     if source_status.is_idle() {
-                        process_polling_window_event(
-                            &RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
-                            &polling_path,
-                            window.as_mut(),
+                        process_polling_events(
+                            vec![RuntimeEvent::WatermarkStatus(WatermarkStatus::Active)],
+                            1,
+                            &path,
+                            &graph.nodes,
+                            &mut operators,
                             &mut counters,
                         )?;
                     }
-                    process_polling_window_event(
-                        &RuntimeEvent::Watermark(flink_rs_core::Watermark::MAX),
-                        &polling_path,
-                        window.as_mut(),
+                    process_polling_events(
+                        vec![RuntimeEvent::Watermark(flink_rs_core::Watermark::MAX)],
+                        1,
+                        &path,
+                        &graph.nodes,
+                        &mut operators,
                         &mut counters,
                     )?;
-                    let finish_output = run_incremental_call(window_node, || window.finish())?;
-                    emit_window_output(finish_output, &polling_path, &mut counters)?;
+
+                    for (index, node_id) in path.iter().enumerate() {
+                        let Some(operator) = operators.get_mut(node_id) else {
+                            continue;
+                        };
+                        let node = graph.nodes.get(node_id).expect("validated path node");
+                        let output = run_incremental_call(node, || operator.finish())?;
+                        emit_polling_incremental_output(
+                            output,
+                            index,
+                            &path,
+                            &graph.nodes,
+                            &mut operators,
+                            &mut counters,
+                        )?;
+                    }
                     return Ok(counters);
                 }
             }
@@ -462,32 +454,18 @@ fn execute_polling_window_graph(graph: ExecutableGraph) -> Result<ExecutionRepor
             return Err(error);
         }
     };
-    let metrics = vec![
-        NodeMetrics {
-            node_id: path[0],
-            records_in: 0,
-            records_out: counters.source_records_out,
-            late_records_dropped: 0,
-        },
-        NodeMetrics {
-            node_id: path[1],
-            records_in: counters.key_records_in,
-            records_out: counters.key_records_out,
-            late_records_dropped: 0,
-        },
-        NodeMetrics {
-            node_id: path[2],
-            records_in: counters.window_records_in,
-            records_out: counters.window_records_out,
-            late_records_dropped: counters.late_records_dropped,
-        },
-        NodeMetrics {
-            node_id: path[3],
-            records_in: counters.sink_records_in,
-            records_out: 0,
-            late_records_dropped: 0,
-        },
-    ];
+    let metrics = path
+        .iter()
+        .map(|node_id| {
+            let counters = counters.get(node_id).copied().unwrap_or_default();
+            NodeMetrics {
+                node_id: *node_id,
+                records_in: counters.records_in,
+                records_out: counters.records_out,
+                late_records_dropped: counters.late_records_dropped,
+            }
+        })
+        .collect();
 
     Ok(ExecutionReport {
         plan: graph.plan,
@@ -495,123 +473,313 @@ fn execute_polling_window_graph(graph: ExecutableGraph) -> Result<ExecutionRepor
     })
 }
 
-fn polling_window_graph_path(graph: &ExecutableGraph) -> Result<[StreamNodeId; 4], ExecutionError> {
+fn polling_graph_path(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, ExecutionError> {
     let order = graph.plan.topological_order();
-    if order.len() != 4 {
-        return Err(ExecutionError::UnsupportedPollingGraph {
-            reason: "the current polling path requires source -> key_by -> window reduce -> sink",
-        });
+    if order.len() < 2 {
+        return Err(unsupported_polling_graph());
     }
-    let nodes = order
-        .iter()
-        .map(|node_id| {
-            graph
-                .nodes
-                .get(node_id)
-                .expect("plan references present nodes")
-        })
-        .collect::<Vec<_>>();
-    let kinds_match = matches!(
-        (
-            &nodes[0].operator,
-            &nodes[1].operator,
-            &nodes[2].operator,
-            &nodes[3].operator
-        ),
-        (
-            Operator::PollingSource(_),
-            Operator::Map(_),
-            Operator::WindowReduce(_),
-            Operator::Sink { .. }
-        )
-    ) && nodes[1].descriptor.kind == crate::StreamNodeKind::KeyBy
-        && nodes[2].descriptor.kind == crate::StreamNodeKind::WindowReduce;
-    let edges_match = nodes[0].parents.is_empty()
-        && nodes[1].parents == [nodes[0].descriptor.id]
-        && nodes[2].parents == [nodes[1].descriptor.id]
-        && nodes[3].parents == [nodes[2].descriptor.id];
-    if !kinds_match || !edges_match {
-        return Err(ExecutionError::UnsupportedPollingGraph {
-            reason: "the current polling path requires source -> key_by -> window reduce -> sink",
-        });
+
+    for (index, node_id) in order.iter().enumerate() {
+        let node = graph
+            .nodes
+            .get(node_id)
+            .expect("plan references present nodes");
+        let parents_match = if index == 0 {
+            node.parents.is_empty()
+        } else {
+            node.parents == [order[index - 1]]
+        };
+        let is_supported = match &node.operator {
+            Operator::PollingSource(_) => index == 0,
+            Operator::Map(_) | Operator::FlatMap(_) | Operator::Filter(_) => {
+                index > 0 && index + 1 < order.len()
+            }
+            Operator::Reduce(_) | Operator::WindowReduce(_) => index > 0 && index + 1 < order.len(),
+            Operator::Sink { .. } => index + 1 == order.len(),
+            Operator::Source(_) | Operator::SideOutput(_) | Operator::Union => false,
+        };
+        if !parents_match || !is_supported {
+            return Err(unsupported_polling_graph());
+        }
     }
-    Ok([
-        nodes[0].descriptor.id,
-        nodes[1].descriptor.id,
-        nodes[2].descriptor.id,
-        nodes[3].descriptor.id,
-    ])
+
+    Ok(order.to_vec())
 }
 
-struct PollingWindowPath<'a> {
-    key_node: &'a OperatorNode,
-    window_node: &'a OperatorNode,
-    sink_node: &'a OperatorNode,
-    key_selector: &'a crate::graph::MapFn,
-    sink: &'a crate::graph::SinkFn,
+fn unsupported_polling_graph() -> ExecutionError {
+    ExecutionError::UnsupportedPollingGraph {
+        reason: "polling sources require one linear path of supported transforms and one sink",
+    }
 }
 
-fn process_polling_window_event(
-    event: &RuntimeEvent,
-    path: &PollingWindowPath<'_>,
-    window: &mut dyn IncrementalOperator,
-    counters: &mut PollingWindowCounters,
-) -> Result<(), ExecutionError> {
-    let keyed_event = if let RuntimeEvent::Record(record) = event {
-        let record_index = counters.key_records_in;
-        increment_record_count(&mut counters.key_records_in, path.key_node.descriptor.id)?;
-        let value = callback(
-            path.key_node,
-            OperatorStage::Process,
-            Some(record_index),
-            || (path.key_selector)(record),
-        )?;
-        increment_record_count(&mut counters.key_records_out, path.key_node.descriptor.id)?;
-        RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
-    } else {
-        event.clone()
-    };
+fn prepare_polling_source_wait(
+    path: &[StreamNodeId],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut PollingCounters,
+) -> Result<(Option<Duration>, PollingTimerSnapshots), ExecutionError> {
+    let mut max_wait = None::<Duration>;
+    let mut timer_snapshots = HashMap::new();
 
-    if matches!(keyed_event, RuntimeEvent::Record(_)) {
-        increment_record_count(
-            &mut counters.window_records_in,
-            path.window_node.descriptor.id,
-        )?;
-    }
-    let output = run_incremental_call(path.window_node, || window.process_event(&keyed_event))?;
-    emit_window_output(output, path, counters)
-}
-
-fn emit_window_output(
-    output: crate::graph::IncrementalOutput,
-    path: &PollingWindowPath<'_>,
-    counters: &mut PollingWindowCounters,
-) -> Result<(), ExecutionError> {
-    let main = output.output.main;
-    for _ in 0..record_count(&main) {
-        increment_record_count(
-            &mut counters.window_records_out,
-            path.window_node.descriptor.id,
-        )?;
-    }
-    counters.late_records_dropped = counters
-        .late_records_dropped
-        .saturating_add(output.output.late_records_dropped);
-
-    for event in main {
-        let RuntimeEvent::Record(record) = event else {
+    for (index, node_id) in path.iter().enumerate() {
+        let Some(operator) = operators.get_mut(node_id) else {
             continue;
         };
-        let record_index = counters.sink_records_in;
-        increment_record_count(&mut counters.sink_records_in, path.sink_node.descriptor.id)?;
-        callback(
-            path.sink_node,
-            OperatorStage::Process,
-            Some(record_index),
-            || (path.sink)(&record),
-        )?;
+        let node = nodes.get(node_id).expect("validated path node");
+        let previous_deadline = operator.next_processing_time_timer();
+        let output = run_incremental_call(node, || operator.on_processing_time())?;
+        emit_polling_incremental_output(output, index, path, nodes, operators, counters)?;
+
+        let operator = operators.get(node_id).expect("stateful path node");
+        let current_time = operator.current_processing_time();
+        let next_deadline = operator.next_processing_time_timer();
+        if previous_deadline.is_some_and(|deadline| deadline <= current_time)
+            && next_deadline.is_some_and(|deadline| deadline <= current_time)
+        {
+            return Err(operator_failure(
+                node,
+                None,
+                "processing-time trigger repeatedly registered a due timer",
+            ));
+        }
+        if let Some(deadline) = next_deadline {
+            let wait = timer_wait(deadline, current_time);
+            max_wait = Some(max_wait.map_or(wait, |previous| previous.min(wait)));
+        }
+        timer_snapshots.insert(
+            *node_id,
+            PollingTimerSnapshot {
+                current_time,
+                next_deadline,
+            },
+        );
+    }
+
+    Ok((max_wait, timer_snapshots))
+}
+
+fn process_polling_source_wait(
+    waited: Duration,
+    timer_snapshots: &PollingTimerSnapshots,
+    path: &[StreamNodeId],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut PollingCounters,
+) -> Result<(), ExecutionError> {
+    for (index, node_id) in path.iter().enumerate() {
+        let Some(operator) = operators.get_mut(node_id) else {
+            continue;
+        };
+        let node = nodes.get(node_id).expect("validated path node");
+        let output = run_incremental_call(node, || operator.on_processing_time())?;
+        emit_polling_incremental_output(output, index, path, nodes, operators, counters)?;
+
+        let operator = operators.get(node_id).expect("stateful path node");
+        let current_time = operator.current_processing_time();
+        let next_deadline = operator.next_processing_time_timer();
+        if let Some(snapshot) = timer_snapshots.get(node_id).copied() {
+            if !waited.is_zero()
+                && snapshot.next_deadline.is_some()
+                && next_deadline.is_some()
+                && current_time <= snapshot.current_time
+            {
+                return Err(operator_failure(
+                    node,
+                    None,
+                    "processing-time clock did not advance while the source was idle",
+                ));
+            }
+            if snapshot
+                .next_deadline
+                .is_some_and(|deadline| deadline <= current_time)
+                && next_deadline.is_some_and(|deadline| deadline <= current_time)
+            {
+                return Err(operator_failure(
+                    node,
+                    None,
+                    "processing-time trigger repeatedly registered a due timer",
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+fn process_polling_events(
+    mut events: Vec<RuntimeEvent>,
+    start_index: usize,
+    path: &[StreamNodeId],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut PollingCounters,
+) -> Result<(), ExecutionError> {
+    for node_id in path.iter().skip(start_index) {
+        let node = nodes.get(node_id).expect("validated path node");
+        let output = match &node.operator {
+            Operator::Map(mapper) => run_polling_map(node, &events, mapper, counters)?,
+            Operator::FlatMap(mapper) => run_polling_flat_map(node, &events, mapper, counters)?,
+            Operator::Filter(predicate) => run_polling_filter(node, &events, predicate, counters)?,
+            Operator::Reduce(_) | Operator::WindowReduce(_) => {
+                let input_records = record_count(&events);
+                add_polling_records_in(counters, *node_id, input_records)?;
+                let operator = operators
+                    .get_mut(node_id)
+                    .expect("stateful operator factory was initialized");
+                let mut output = OperatorOutput::default();
+                for event in &events {
+                    let next = run_incremental_call(node, || operator.process_event(event))?;
+                    append_operator_output(&mut output, next.output);
+                }
+                output
+            }
+            Operator::Sink { invoke, .. } => {
+                let mut record_index =
+                    add_polling_records_in(counters, *node_id, record_count(&events))?;
+                for event in &events {
+                    let RuntimeEvent::Record(record) = event else {
+                        continue;
+                    };
+                    callback(node, OperatorStage::Process, Some(record_index), || {
+                        invoke(record)
+                    })?;
+                    record_index += 1;
+                }
+                OperatorOutput::default()
+            }
+            Operator::PollingSource(_)
+            | Operator::Source(_)
+            | Operator::SideOutput(_)
+            | Operator::Union => {
+                return Err(unsupported_polling_graph());
+            }
+        };
+
+        let metrics = counters.entry(*node_id).or_default();
+        metrics.records_out = metrics
+            .records_out
+            .checked_add(record_count(&output.main))
+            .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?;
+        metrics.late_records_dropped = metrics
+            .late_records_dropped
+            .saturating_add(output.late_records_dropped);
+        events = output.main;
+    }
+    Ok(())
+}
+
+fn run_polling_map(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    mapper: &crate::graph::MapFn,
+    counters: &mut PollingCounters,
+) -> Result<OperatorOutput, ExecutionError> {
+    let mut record_index =
+        add_polling_records_in(counters, node.descriptor.id, record_count(events))?;
+    let mut output = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let value = callback(node, OperatorStage::Process, Some(record_index), || {
+                    mapper(record)
+                })?;
+                output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                    value,
+                    record.timestamp,
+                )));
+                record_index += 1;
+            }
+            event => output.push(event.clone()),
+        }
+    }
+    Ok(OperatorOutput::main(output))
+}
+
+fn run_polling_flat_map(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    mapper: &crate::graph::FlatMapFn,
+    counters: &mut PollingCounters,
+) -> Result<OperatorOutput, ExecutionError> {
+    let mut record_index =
+        add_polling_records_in(counters, node.descriptor.id, record_count(events))?;
+    let mut output = Vec::new();
+    for event in events {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let values = callback(node, OperatorStage::Process, Some(record_index), || {
+                    mapper(record)
+                })?;
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
+                }));
+                record_index += 1;
+            }
+            event => output.push(event.clone()),
+        }
+    }
+    Ok(OperatorOutput::main(output))
+}
+
+fn run_polling_filter(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    predicate: &crate::graph::FilterFn,
+    counters: &mut PollingCounters,
+) -> Result<OperatorOutput, ExecutionError> {
+    let mut record_index =
+        add_polling_records_in(counters, node.descriptor.id, record_count(events))?;
+    let mut output = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let keep = callback(node, OperatorStage::Process, Some(record_index), || {
+                    predicate(record)
+                })?;
+                if keep {
+                    output.push(event.clone());
+                }
+                record_index += 1;
+            }
+            event => output.push(event.clone()),
+        }
+    }
+    Ok(OperatorOutput::main(output))
+}
+
+fn add_polling_records_in(
+    counters: &mut PollingCounters,
+    node_id: StreamNodeId,
+    count: usize,
+) -> Result<usize, ExecutionError> {
+    let metrics = counters.entry(node_id).or_default();
+    let first_record_index = metrics.records_in;
+    metrics.records_in = metrics
+        .records_in
+        .checked_add(count)
+        .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
+    Ok(first_record_index)
+}
+
+fn emit_polling_incremental_output(
+    output: crate::graph::IncrementalOutput,
+    producer_index: usize,
+    path: &[StreamNodeId],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut PollingCounters,
+) -> Result<(), ExecutionError> {
+    let producer_id = path[producer_index];
+    let main = output.output.main;
+    let metrics = counters.entry(producer_id).or_default();
+    metrics.records_out = metrics.records_out.checked_add(record_count(&main)).ok_or(
+        ExecutionError::RecordCountOverflow {
+            node_id: producer_id,
+        },
+    )?;
+    metrics.late_records_dropped = metrics
+        .late_records_dropped
+        .saturating_add(output.output.late_records_dropped);
+    process_polling_events(main, producer_index + 1, path, nodes, operators, counters)
 }
 
 fn normalize_polling_source_event(
@@ -744,30 +912,6 @@ fn run_filter(
         }
     }
     Ok(output)
-}
-
-fn run_batch(
-    node: &OperatorNode,
-    input: &OperatorOutput,
-    operation: &BatchFn,
-) -> Result<OperatorOutput, ExecutionError> {
-    match catch_unwind(AssertUnwindSafe(|| operation(&input.main))) {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(ExecutionError::OperatorFailed {
-            node_id: node.descriptor.id,
-            operator: node.descriptor.name.clone(),
-            stage: OperatorStage::Process,
-            record_index: error.record_index,
-            message: error.message,
-        }),
-        Err(payload) => Err(ExecutionError::OperatorFailed {
-            node_id: node.descriptor.id,
-            operator: node.descriptor.name.clone(),
-            stage: OperatorStage::Process,
-            record_index: None,
-            message: panic_message(payload),
-        }),
-    }
 }
 
 fn run_incremental_batch(

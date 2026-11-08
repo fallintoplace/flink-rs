@@ -19,12 +19,14 @@ use flink_rs_core::{
 
 use crate::ExecutionPlan;
 use crate::graph::{
-    BatchError, BatchFn, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder,
-    IncrementalCommand, IncrementalFactoryFn, IncrementalOutput, MapFn, OperatorOutput,
-    PollingSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll,
-    SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
+    BatchError, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder, IncrementalCommand,
+    IncrementalFactoryFn, IncrementalOutput, MapFn, OperatorOutput, PollingSourceFn, RuntimeEvent,
+    RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn,
+    SinkOpenFn, SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
+
+type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 
 /// Result of polling a source for one stream element.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,8 +191,10 @@ impl ExecutionEnvironment {
     /// reactivates an idle source and emits the final `MAX` watermark. Each
     /// execution creates a new source with `source_factory`.
     ///
-    /// Polling execution currently supports a single source followed by
-    /// `key_by`, one event-time window reduction, and one sink.
+    /// Polling execution currently supports one source and one sink on a linear
+    /// path. The path can include `map`, `flat_map`, `filter`, `key_by`, keyed
+    /// reductions, and event-time window reductions. Unions and side-output
+    /// branches are not supported by the polling executor yet.
     pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
     where
         T: Send + Sync + 'static,
@@ -1145,48 +1149,62 @@ where
         F: Fn(&T, &T) -> Result<T, E> + Send + Sync + 'static,
         E: fmt::Display,
     {
-        let reduce: BatchFn = Arc::new(move |events| {
+        let reducer: ReducerFn<T> = Arc::new(move |previous, current| {
+            reducer(previous, current).map_err(|error| error.to_string())
+        });
+        let reduce: IncrementalFactoryFn = Arc::new(move || {
+            let reducer = Arc::clone(&reducer);
             let mut state = HashMap::<K, Arc<T>>::new();
-            let mut output = Vec::with_capacity(events.len());
-            let mut record_index = 0;
-            for event in events {
-                let RuntimeEvent::Record(record) = event else {
-                    output.push(event.clone());
-                    continue;
-                };
-                let keyed = record
-                    .value
-                    .as_ref()
-                    .downcast_ref::<KeyedValue<K, T>>()
-                    .ok_or_else(|| BatchError {
-                        record_index: Some(record_index),
-                        message: "runtime value does not match keyed stream type".to_owned(),
-                    })?;
-                let aggregate = match state.get_mut(&keyed.key) {
-                    Some(previous) => {
-                        let aggregate =
-                            Arc::new(reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
-                                |error| BatchError {
+            let mut record_index = 0usize;
+            let process = move |command: IncrementalCommand<'_>| {
+                let mut output = Vec::new();
+                if let IncrementalCommand::Event(event) = command {
+                    match event {
+                        RuntimeEvent::Record(record) => {
+                            let keyed = record
+                                .value
+                                .as_ref()
+                                .downcast_ref::<KeyedValue<K, T>>()
+                                .ok_or_else(|| BatchError {
                                     record_index: Some(record_index),
-                                    message: error.to_string(),
-                                },
-                            )?);
-                        *previous = Arc::clone(&aggregate);
-                        aggregate
+                                    message: "runtime value does not match keyed stream type"
+                                        .to_owned(),
+                                })?;
+                            let aggregate = match state.get_mut(&keyed.key) {
+                                Some(previous) => {
+                                    let aggregate = Arc::new(
+                                        reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
+                                            |message| BatchError {
+                                                record_index: Some(record_index),
+                                                message,
+                                            },
+                                        )?,
+                                    );
+                                    *previous = Arc::clone(&aggregate);
+                                    aggregate
+                                }
+                                None => {
+                                    let aggregate = Arc::clone(&keyed.value);
+                                    state.insert(keyed.key.clone(), Arc::clone(&aggregate));
+                                    aggregate
+                                }
+                            };
+                            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                                aggregate,
+                                record.timestamp,
+                            )));
+                            record_index += 1;
+                        }
+                        event => output.push(event.clone()),
                     }
-                    None => {
-                        let aggregate = Arc::clone(&keyed.value);
-                        state.insert(keyed.key.clone(), Arc::clone(&aggregate));
-                        aggregate
-                    }
-                };
-                output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                    aggregate,
-                    record.timestamp,
-                )));
-                record_index += 1;
-            }
-            Ok(OperatorOutput::main(output))
+                }
+                Ok(IncrementalOutput {
+                    output: OperatorOutput::main(output),
+                    current_processing_time: i64::MIN,
+                    next_processing_time_timer: None,
+                })
+            };
+            Box::new(ClosureIncrementalOperator::new(process))
         });
         let node_id = self
             .stream
@@ -1802,8 +1820,6 @@ pub struct WindowedStream<K, T, A> {
     key_type: PhantomData<fn() -> K>,
 }
 
-type WindowReducer<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
-
 struct WindowAccumulator<T> {
     value: Option<Arc<T>>,
     insertion_order: usize,
@@ -2141,7 +2157,7 @@ where
         let processing_time = Arc::clone(&self.stream.environment.processing_time);
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
-        let reducer: WindowReducer<T> = Arc::new(move |previous, current| {
+        let reducer: ReducerFn<T> = Arc::new(move |previous, current| {
             reducer(previous, current).map_err(|error| error.to_string())
         });
         let reduce: IncrementalFactoryFn = Arc::new(move || {

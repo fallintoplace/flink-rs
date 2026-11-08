@@ -67,8 +67,6 @@ pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
-pub(crate) type BatchFn =
-    Arc<dyn Fn(&[RuntimeEvent]) -> Result<OperatorOutput, BatchError> + Send + Sync>;
 pub(crate) type IncrementalFactoryFn = Arc<dyn Fn() -> Box<dyn IncrementalOperator> + Send + Sync>;
 
 pub(crate) enum IncrementalCommand<'a> {
@@ -157,7 +155,7 @@ pub(crate) enum Operator {
     Map(MapFn),
     FlatMap(FlatMapFn),
     Filter(FilterFn),
-    Reduce(BatchFn),
+    Reduce(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
     Union,
@@ -645,7 +643,7 @@ impl GraphBuilder {
         &mut self,
         parent: StreamNodeId,
         input_type_name: &'static str,
-        reducer: BatchFn,
+        reducer: IncrementalFactoryFn,
     ) -> StreamNodeId {
         self.add_node(NodeSpec {
             name: "KeyedReduce".to_owned(),

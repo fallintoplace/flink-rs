@@ -2695,13 +2695,14 @@ fn polling_source_fires_processing_time_timers_during_an_idle_wait() {
         })
         .unwrap()
         .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .map(|value| (value.0, value.1 * 10))
         .collect_records();
 
     environment.execute().unwrap();
 
     assert_eq!(
         collected.values().unwrap(),
-        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+        vec![StreamRecord::with_timestamp(('x', 20), 9)]
     );
     assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
     assert!(
@@ -2710,6 +2711,66 @@ fn polling_source_fires_processing_time_timers_during_an_idle_wait() {
             .unwrap()
             .contains(&Some(Duration::from_millis(5)))
     );
+}
+
+#[test]
+fn polling_source_routes_timed_window_output_into_a_later_stateful_operator() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let source_factory = source.clone();
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let windowed = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 5,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let reduced = windowed
+        .key_by(|(key, _)| *key)
+        .try_reduce(|previous, current| {
+            previous
+                .1
+                .checked_add(current.1)
+                .map(|sum| (previous.0, sum))
+                .ok_or("sum overflow")
+        });
+    let reduced_node = reduced.node_id();
+    let collected = reduced.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+    let reduced_metrics = report.metrics_for(reduced_node).unwrap();
+    assert_eq!(reduced_metrics.records_in(), 1);
+    assert_eq!(reduced_metrics.records_out(), 1);
 }
 
 #[test]
@@ -2783,19 +2844,140 @@ fn polling_source_reports_unsupported_graph_shapes() {
     let environment = ExecutionEnvironment::new();
     let source = ScriptedPollingSource::<(char, i32)>::new([PollingAction::Finished], clock);
     let source_factory = source.clone();
-    environment
+    let late_tag = OutputTag::<(char, i32)>::new("late");
+    let result = environment
         .from_polling_source(move || source_factory.clone())
-        .map(|value| *value)
         .key_by(|(key, _)| *key)
         .window(TumblingEventTimeWindows::new(10, 0).unwrap())
-        .reduce(|previous, _| *previous)
-        .collect();
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, _| *previous);
+    result.collect();
+    result.get_side_output(&late_tag).collect();
 
     assert!(matches!(
         environment.execute(),
         Err(ExecutionError::UnsupportedPollingGraph { reason })
-            if reason.contains("source -> key_by -> window reduce -> sink")
+            if reason.contains("linear path")
     ));
+}
+
+#[test]
+fn polling_source_runs_linear_transforms_around_window_reduction() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                2,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let source_node = input.node_id();
+    let mapped = input.map(|value| (value.0, value.1 * 10));
+    let map_node = mapped.node_id();
+    let filtered = mapped.filter(|value| value.1 >= 20);
+    let filter_node = filtered.node_id();
+    let expanded = filtered.flat_map(|value| [(value.0, value.1), (value.0, value.1 + 1)]);
+    let flat_map_node = expanded.node_id();
+    let keyed = expanded.key_by(|value| value.0);
+    let key_by_node = keyed.node_id();
+    let reduced = keyed
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = reduced.node_id();
+    let mapped_result = reduced.map(|value| (value.0, value.1 + 1));
+    let result_node = mapped_result.node_id();
+    let collected = mapped_result.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 42), 9)]
+    );
+    let source_metrics = report.metrics_for(source_node).unwrap();
+    assert_eq!(source_metrics.records_in(), 0);
+    assert_eq!(source_metrics.records_out(), 2);
+    let map_metrics = report.metrics_for(map_node).unwrap();
+    assert_eq!(map_metrics.records_in(), 2);
+    assert_eq!(map_metrics.records_out(), 2);
+    let filter_metrics = report.metrics_for(filter_node).unwrap();
+    assert_eq!(filter_metrics.records_in(), 2);
+    assert_eq!(filter_metrics.records_out(), 1);
+    let flat_map_metrics = report.metrics_for(flat_map_node).unwrap();
+    assert_eq!(flat_map_metrics.records_in(), 1);
+    assert_eq!(flat_map_metrics.records_out(), 2);
+    let key_by_metrics = report.metrics_for(key_by_node).unwrap();
+    assert_eq!(key_by_metrics.records_in(), 2);
+    assert_eq!(key_by_metrics.records_out(), 2);
+    let window_metrics = report.metrics_for(window_node).unwrap();
+    assert_eq!(window_metrics.records_in(), 2);
+    assert_eq!(window_metrics.records_out(), 1);
+    let result_metrics = report.metrics_for(result_node).unwrap();
+    assert_eq!(result_metrics.records_in(), 1);
+    assert_eq!(result_metrics.records_out(), 1);
+}
+
+#[test]
+fn polling_source_supports_keyed_reduction_without_windows() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::<(char, i32)>::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('y', 4),
+                3,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let keyed = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|value| value.0);
+    let key_by_node = keyed.node_id();
+    let reduced = keyed.try_reduce(|previous, current| {
+        previous
+            .1
+            .checked_add(current.1)
+            .map(|sum| (previous.0, sum))
+            .ok_or("sum overflow")
+    });
+    let reduce_node = reduced.node_id();
+    let collected = reduced.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+            StreamRecord::with_timestamp(('y', 4), 3),
+        ]
+    );
+    let key_by_metrics = report.metrics_for(key_by_node).unwrap();
+    assert_eq!(key_by_metrics.records_in(), 3);
+    assert_eq!(key_by_metrics.records_out(), 3);
+    let reduce_metrics = report.metrics_for(reduce_node).unwrap();
+    assert_eq!(reduce_metrics.records_in(), 3);
+    assert_eq!(reduce_metrics.records_out(), 3);
 }
 
 #[test]

@@ -27,8 +27,8 @@ behavior, not just a similarly named API.
 - [x] Custom triggers with per-window state, event-time timers, bounded-input
       processing-time timers, fire/purge results, and session-state merging
 - [x] User-defined pairwise window-merging policies for event-time assigners
-- [x] Processing-time window timers during polling-source waits on the
-      source -> key_by -> one window reduction -> sink path
+- [x] Processing-time window timers during polling-source waits on supported
+      single-source linear paths
 
 ## DataStream API and execution
 
@@ -42,8 +42,10 @@ behavior, not just a similarly named API.
       backlog combination; keyed windows, session merging, and tagged side outputs
 - [ ] Physical key partitioning, network side-output routing, rich transforms,
       value serializers, and task-edge copy semantics
-- [ ] Operator lifecycle for every transform, task chaining, and incremental
-      input processing
+- [x] Incremental input processing for single-source linear paths, including
+      keyed and window reductions
+- [ ] Operator lifecycle for every transform, task chaining, and multi-input
+      incremental scheduling
 - [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics
 
 ## State and fault tolerance
