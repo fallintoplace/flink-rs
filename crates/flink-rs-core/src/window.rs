@@ -159,6 +159,27 @@ pub fn window_start_with_offset(
     i64::try_from(timestamp_wide - remainder).map_err(|_| WindowError::ArithmeticOverflow)
 }
 
+/// A policy for shifting tumbling event-time windows by a runtime offset.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WindowStagger {
+    /// Aligns windows to the configured global offset.
+    Aligned,
+    /// Chooses one uniform offset in `[0, size)` for the first input record.
+    Random,
+    /// Uses the current processing-time position within a window as the offset.
+    Natural,
+}
+
+impl WindowStagger {
+    fn offset(self, size: i64, current_processing_time: i64, random_sample: u64) -> i64 {
+        match self {
+            Self::Aligned => 0,
+            Self::Random => ((u128::from(random_sample) * size as u128) >> u64::BITS) as i64,
+            Self::Natural => current_processing_time.rem_euclid(size),
+        }
+    }
+}
+
 /// Assigns each timestamp to one fixed-size event-time window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TumblingEventTimeWindows {
@@ -185,8 +206,34 @@ impl TumblingEventTimeWindows {
 
     /// Assigns a timestamp to its single tumbling window.
     pub fn assign_window(self, timestamp: Option<i64>) -> Result<TimeWindow, WindowError> {
+        self.assign_window_with_stagger_offset(timestamp, 0)
+    }
+
+    /// Assigns a timestamp using a Flink-compatible staggering policy.
+    ///
+    /// Pass the processing time in milliseconds sampled when the operator
+    /// receives its first record. `random_sample` supplies the random policy's
+    /// 64-bit sample and is ignored by the aligned and natural policies.
+    pub fn assign_window_with_stagger(
+        self,
+        timestamp: Option<i64>,
+        stagger: WindowStagger,
+        current_processing_time: i64,
+        random_sample: u64,
+    ) -> Result<TimeWindow, WindowError> {
+        let stagger_offset = stagger.offset(self.size, current_processing_time, random_sample);
+        self.assign_window_with_stagger_offset(timestamp, stagger_offset)
+    }
+
+    fn assign_window_with_stagger_offset(
+        self,
+        timestamp: Option<i64>,
+        stagger_offset: i64,
+    ) -> Result<TimeWindow, WindowError> {
         let timestamp = require_event_timestamp(timestamp)?;
-        let start = window_start_with_offset(timestamp, self.offset, self.size)?;
+        let offset = (i128::from(self.offset) + i128::from(stagger_offset))
+            .rem_euclid(i128::from(self.size)) as i64;
+        let start = window_start_with_offset(timestamp, offset, self.size)?;
         let end = i64::try_from(i128::from(start) + i128::from(self.size))
             .map_err(|_| WindowError::ArithmeticOverflow)?;
         TimeWindow::new(start, end)

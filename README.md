@@ -25,8 +25,11 @@ backlog attributes so any backlogged input marks the output as backlogged.
 
 Keyed streams support tumbling and sliding event-time window reductions.
 Windows fire when their maximum timestamp is reached, and their output records
-use that timestamp. `allowed_lateness` retains window state until its cleanup
-watermark; accepted late records update and emit the window again. Use a typed
+use that timestamp. Tumbling windows support aligned, random, and natural
+staggering through `.stagger(WindowStagger::...)`; each non-aligned offset is
+chosen on the first record and reused for that operator execution.
+`allowed_lateness` retains window state until its cleanup watermark; accepted
+late records update and emit the window again. Use a typed
 `OutputTag` to collect records that are late for every assigned window.
 Fixed-gap and value-dependent event-time sessions merge per key when their
 intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or

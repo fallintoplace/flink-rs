@@ -2,17 +2,18 @@
 //! Typed stream handles and graph-building APIs.
 
 use std::any::{Any, type_name};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flink_rs_core::{
     SlidingEventTimeWindows, StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
-    Watermark, WatermarkStatus, WindowError,
+    Watermark, WatermarkStatus, WindowError, WindowStagger,
 };
 
 use crate::ExecutionPlan;
@@ -27,6 +28,7 @@ use crate::runtime::{ExecutionError, ExecutionReport, execute};
 pub struct ExecutionEnvironment {
     graph: Arc<Mutex<GraphBuilder>>,
     execution_gate: Arc<Mutex<()>>,
+    processing_time: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Default for ExecutionEnvironment {
@@ -38,9 +40,16 @@ impl Default for ExecutionEnvironment {
 impl ExecutionEnvironment {
     /// Creates an empty stream execution environment.
     pub fn new() -> Self {
+        Self::with_processing_time_provider(system_processing_time_millis)
+    }
+
+    fn with_processing_time_provider(
+        processing_time: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
             graph: Arc::new(Mutex::new(GraphBuilder::new())),
             execution_gate: Arc::new(Mutex::new(())),
+            processing_time: Arc::new(processing_time),
         }
     }
 
@@ -181,11 +190,29 @@ fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
     output
 }
 
+fn system_processing_time_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+fn random_stagger_sample() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
 #[cfg(test)]
 mod source_element_tests {
-    use super::finish_bounded_source;
+    use super::{ExecutionEnvironment, finish_bounded_source};
     use crate::graph::RuntimeEvent;
-    use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
+    use flink_rs_core::{
+        LatencyMarker, RecordAttributes, StreamRecord, TumblingEventTimeWindows, Watermark,
+        WatermarkStatus, WindowStagger,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn bounded_source_preserves_latency_and_backlog_events_while_idle() {
@@ -217,6 +244,42 @@ mod source_element_tests {
             matches!(&output[4], RuntimeEvent::Watermark(value) if *value == Watermark::new(11))
         );
         assert!(matches!(&output[5], RuntimeEvent::Watermark(value) if *value == Watermark::MAX));
+    }
+
+    #[test]
+    fn natural_stagger_is_sampled_once_per_window_operator_execution() {
+        let processing_time_calls = Arc::new(AtomicUsize::new(0));
+        let clock_calls = Arc::clone(&processing_time_calls);
+        let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            123
+        });
+        let collected = environment
+            .from_records([
+                StreamRecord::with_timestamp(('x', 1), 25),
+                StreamRecord::with_timestamp(('x', 2), 26),
+            ])
+            .key_by(|(key, _)| *key)
+            .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+            .stagger(WindowStagger::Natural)
+            .reduce(|previous, current| (previous.0, previous.1 + current.1))
+            .collect_records();
+
+        environment.execute().unwrap();
+
+        assert_eq!(
+            collected.values().unwrap(),
+            vec![StreamRecord::with_timestamp(('x', 3), 32)]
+        );
+        assert_eq!(processing_time_calls.load(Ordering::Relaxed), 1);
+
+        environment.execute().unwrap();
+
+        assert_eq!(
+            collected.values().unwrap(),
+            vec![StreamRecord::with_timestamp(('x', 3), 32)]
+        );
+        assert_eq!(processing_time_calls.load(Ordering::Relaxed), 2);
     }
 }
 
@@ -715,6 +778,7 @@ where
         WindowedStream {
             stream: self.stream.clone(),
             assigner: Arc::new(assigner),
+            stagger: WindowStagger::Aligned,
             trigger: Arc::new(DefaultEventTimeTrigger),
             allowed_lateness: 0,
             late_output_tag: None,
@@ -745,6 +809,21 @@ pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
         timestamp: Option<i64>,
     ) -> Result<Vec<TimeWindow>, WindowError>;
 
+    /// Assigns windows using an optional tumbling-window staggering policy.
+    ///
+    /// Assigners that do not support tumbling-window staggering use their
+    /// ordinary assignment behavior.
+    fn assign_windows_with_stagger(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+        _stagger: WindowStagger,
+        _current_processing_time: i64,
+        _random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_windows(value, timestamp)
+    }
+
     /// Returns whether overlapping or boundary-adjacent windows merge per key.
     ///
     /// The local runtime merges their contents using [`TimeWindow::intersects`]
@@ -761,6 +840,18 @@ impl<T> EventTimeWindowAssigner<T> for TumblingEventTimeWindows {
         timestamp: Option<i64>,
     ) -> Result<Vec<TimeWindow>, WindowError> {
         self.assign_window(timestamp).map(|window| vec![window])
+    }
+
+    fn assign_windows_with_stagger(
+        &self,
+        _value: &T,
+        timestamp: Option<i64>,
+        stagger: WindowStagger,
+        current_processing_time: i64,
+        random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_window_with_stagger(timestamp, stagger, current_processing_time, random_sample)
+            .map(|window| vec![window])
     }
 }
 
@@ -1113,6 +1204,7 @@ impl std::error::Error for WindowConfigurationError {}
 pub struct WindowedStream<K, T, A> {
     stream: DataStream<KeyedValue<K, T>>,
     assigner: Arc<A>,
+    stagger: WindowStagger,
     trigger: Arc<dyn WindowTrigger<T>>,
     allowed_lateness: i64,
     late_output_tag: Option<String>,
@@ -1237,6 +1329,18 @@ where
     Ok(())
 }
 
+impl<K, T> WindowedStream<K, T, TumblingEventTimeWindows> {
+    /// Sets how tumbling event-time windows shift their alignment.
+    ///
+    /// The default is [`WindowStagger::Aligned`]. Random and natural offsets
+    /// are chosen once when the operator receives its first valid record in an
+    /// execution and are reused for the rest of that execution.
+    pub fn stagger(mut self, stagger: WindowStagger) -> Self {
+        self.stagger = stagger;
+        self
+    }
+}
+
 impl<K, T, A> WindowedStream<K, T, A>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
@@ -1301,6 +1405,8 @@ where
     {
         let assigner = Arc::clone(&self.assigner);
         let trigger = Arc::clone(&self.trigger);
+        let stagger = self.stagger;
+        let processing_time = Arc::clone(&self.stream.environment.processing_time);
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
         let reduce: BatchFn = Arc::new(move |events| {
@@ -1311,6 +1417,7 @@ where
             let mut current_watermark = i64::MIN;
             let mut insertion_order = 0usize;
             let mut record_index = 0usize;
+            let mut stagger_context = None::<(i64, u64)>;
 
             for event in events {
                 match event {
@@ -1324,12 +1431,27 @@ where
                                 message: "runtime value does not match keyed stream type"
                                     .to_owned(),
                             })?;
-                        let windows = assigner
-                            .assign_windows(keyed.value.as_ref(), record.timestamp)
-                            .map_err(|error| BatchError {
-                                record_index: Some(record_index),
-                                message: error.to_string(),
-                            })?;
+                        let windows_result = if stagger == WindowStagger::Aligned
+                            || !matches!(record.timestamp, Some(timestamp) if timestamp != i64::MIN)
+                        {
+                            assigner.assign_windows(keyed.value.as_ref(), record.timestamp)
+                        } else {
+                            let (current_processing_time, random_sample) = *stagger_context
+                                .get_or_insert_with(|| {
+                                    (processing_time(), random_stagger_sample())
+                                });
+                            assigner.assign_windows_with_stagger(
+                                keyed.value.as_ref(),
+                                record.timestamp,
+                                stagger,
+                                current_processing_time,
+                                random_sample,
+                            )
+                        };
+                        let windows = windows_result.map_err(|error| BatchError {
+                            record_index: Some(record_index),
+                            message: error.to_string(),
+                        })?;
                         let keyed_key = keyed.key.clone();
                         let mut is_skipped_element = true;
                         for window in windows {

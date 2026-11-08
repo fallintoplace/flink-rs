@@ -2,7 +2,7 @@
 use flink_rs_core::{
     LatencyMarker, MAX_WINDOW_NUM, RecordAttributes, SlidingEventTimeWindows, StreamElement,
     StreamRecord, TimeWindow, TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowError,
-    window_start_with_offset,
+    WindowStagger, window_start_with_offset,
 };
 
 fn window(start: i64, end: i64) -> TimeWindow {
@@ -166,6 +166,32 @@ fn tumbling_windows_assign_boundaries_and_offsets_like_flink() {
     assert_eq!(
         negative.assign_window(Some(4_900)),
         Ok(window(4_900, 9_900))
+    );
+}
+
+#[test]
+fn tumbling_windows_support_aligned_random_and_natural_staggering() {
+    let assigner = TumblingEventTimeWindows::new(10, 0).unwrap();
+
+    assert_eq!(
+        assigner.assign_window_with_stagger(Some(25), WindowStagger::Aligned, 13, u64::MAX),
+        Ok(window(20, 30))
+    );
+    assert_eq!(
+        assigner.assign_window_with_stagger(Some(25), WindowStagger::Natural, 13, 0),
+        Ok(window(23, 33))
+    );
+    assert_eq!(
+        assigner.assign_window_with_stagger(Some(-1), WindowStagger::Natural, -7, 0),
+        Ok(window(-7, 3))
+    );
+    assert_eq!(
+        assigner.assign_window_with_stagger(Some(25), WindowStagger::Random, 0, 0),
+        Ok(window(20, 30))
+    );
+    assert_eq!(
+        assigner.assign_window_with_stagger(Some(25), WindowStagger::Random, 0, u64::MAX),
+        Ok(window(19, 29))
     );
 }
 
