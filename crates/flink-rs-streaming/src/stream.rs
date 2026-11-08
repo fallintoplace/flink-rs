@@ -665,7 +665,7 @@ where
     /// Groups keyed records into event-time windows.
     pub fn window<A>(&self, assigner: A) -> WindowedStream<K, T, A>
     where
-        A: EventTimeWindowAssigner,
+        A: EventTimeWindowAssigner<T>,
     {
         WindowedStream {
             stream: self.stream.clone(),
@@ -675,12 +675,29 @@ where
             key_type: PhantomData,
         }
     }
+
+    /// Groups keyed records into sessions with a gap extracted from each value.
+    pub fn window_with_dynamic_session_gap<F>(
+        &self,
+        gap_extractor: F,
+    ) -> WindowedStream<K, T, DynamicEventTimeSessionWindows<T, F>>
+    where
+        F: Fn(&T) -> Duration + Send + Sync + 'static,
+    {
+        self.window(EventTimeSessionWindows::with_dynamic_gap::<T, F>(
+            gap_extractor,
+        ))
+    }
 }
 
-/// Assigns a record timestamp to one or more event-time windows.
-pub trait EventTimeWindowAssigner: Send + Sync + 'static {
-    /// Returns all windows containing the timestamp, or a timestamp/bounds error.
-    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError>;
+/// Assigns an input value and timestamp to one or more event-time windows.
+pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
+    /// Returns all windows containing the input, or a timestamp/bounds error.
+    fn assign_windows(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+    ) -> Result<Vec<TimeWindow>, WindowError>;
 
     /// Returns whether overlapping or boundary-adjacent windows merge per key.
     ///
@@ -691,14 +708,22 @@ pub trait EventTimeWindowAssigner: Send + Sync + 'static {
     }
 }
 
-impl EventTimeWindowAssigner for TumblingEventTimeWindows {
-    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
+impl<T> EventTimeWindowAssigner<T> for TumblingEventTimeWindows {
+    fn assign_windows(
+        &self,
+        _value: &T,
+        timestamp: Option<i64>,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
         self.assign_window(timestamp).map(|window| vec![window])
     }
 }
 
-impl EventTimeWindowAssigner for SlidingEventTimeWindows {
-    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
+impl<T> EventTimeWindowAssigner<T> for SlidingEventTimeWindows {
+    fn assign_windows(
+        &self,
+        _value: &T,
+        timestamp: Option<i64>,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
         SlidingEventTimeWindows::assign_windows(*self, timestamp)
     }
 }
@@ -726,6 +751,18 @@ impl EventTimeSessionWindows {
         Ok(Self { gap_millis })
     }
 
+    /// Creates an assigner whose session gap is extracted from each input.
+    pub fn with_dynamic_gap<T, F>(gap_extractor: F) -> DynamicEventTimeSessionWindows<T, F>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(&T) -> Duration + Send + Sync + 'static,
+    {
+        DynamicEventTimeSessionWindows {
+            gap_extractor: Arc::new(gap_extractor),
+            value_type: PhantomData,
+        }
+    }
+
     /// Returns the session gap in milliseconds.
     pub const fn gap_millis(self) -> i64 {
         self.gap_millis
@@ -743,9 +780,57 @@ impl EventTimeSessionWindows {
     }
 }
 
-impl EventTimeWindowAssigner for EventTimeSessionWindows {
-    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
+impl<T> EventTimeWindowAssigner<T> for EventTimeSessionWindows {
+    fn assign_windows(
+        &self,
+        _value: &T,
+        timestamp: Option<i64>,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
         self.assign_window(timestamp).map(|window| vec![window])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+}
+
+/// Assigns each input to a session using a value-dependent gap.
+pub struct DynamicEventTimeSessionWindows<T, F> {
+    gap_extractor: Arc<F>,
+    value_type: PhantomData<fn(&T)>,
+}
+
+impl<T, F> DynamicEventTimeSessionWindows<T, F> {
+    /// Assigns one input value to its dynamically sized session interval.
+    pub fn assign_window(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+    ) -> Result<TimeWindow, WindowError>
+    where
+        F: Fn(&T) -> Duration,
+    {
+        let gap_millis = (self.gap_extractor)(value).as_millis();
+        let gap_millis = i64::try_from(gap_millis).map_err(|_| WindowError::ArithmeticOverflow)?;
+        if gap_millis <= 0 {
+            return Err(WindowError::InvalidSize { size: gap_millis });
+        }
+        EventTimeSessionWindows { gap_millis }.assign_window(timestamp)
+    }
+}
+
+impl<T, F> EventTimeWindowAssigner<T> for DynamicEventTimeSessionWindows<T, F>
+where
+    T: Send + Sync + 'static,
+    F: Fn(&T) -> Duration + Send + Sync + 'static,
+{
+    fn assign_windows(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_window(value, timestamp)
+            .map(|window| vec![window])
     }
 
     fn is_merging(&self) -> bool {
@@ -819,7 +904,7 @@ impl<K, T, A> WindowedStream<K, T, A>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
-    A: EventTimeWindowAssigner,
+    A: EventTimeWindowAssigner<T>,
 {
     /// Sets how long a window accepts records after its maximum timestamp.
     ///
@@ -886,12 +971,11 @@ where
                                 message: "runtime value does not match keyed stream type"
                                     .to_owned(),
                             })?;
-                        let windows =
-                            assigner.assign_windows(record.timestamp).map_err(|error| {
-                                BatchError {
-                                    record_index: Some(record_index),
-                                    message: error.to_string(),
-                                }
+                        let windows = assigner
+                            .assign_windows(keyed.value.as_ref(), record.timestamp)
+                            .map_err(|error| BatchError {
+                                record_index: Some(record_index),
+                                message: error.to_string(),
                             })?;
                         let keyed_key = keyed.key.clone();
                         let mut is_skipped_element = true;

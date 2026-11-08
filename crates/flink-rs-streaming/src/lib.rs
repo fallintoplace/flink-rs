@@ -17,7 +17,7 @@ pub use graph::{
 };
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
-    CollectionError, CollectionHandle, DataStream, DataStreamSink, EventTimeSessionWindows,
-    EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag, SinkFunction,
-    StreamBuildError, WindowConfigurationError, WindowedStream,
+    CollectionError, CollectionHandle, DataStream, DataStreamSink, DynamicEventTimeSessionWindows,
+    EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag,
+    SinkFunction, StreamBuildError, WindowConfigurationError, WindowedStream,
 };

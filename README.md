@@ -26,8 +26,9 @@ Windows fire when their maximum timestamp is reached, and their output records
 use that timestamp. `allowed_lateness` retains window state until its cleanup
 watermark; accepted late records update and emit the window again. Use a typed
 `OutputTag` to collect records that are late for every assigned window.
-Fixed-gap event-time sessions merge per key when their intervals overlap or
-touch; create them with `EventTimeSessionWindows::with_gap`.
+Fixed-gap and value-dependent event-time sessions merge per key when their
+intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or
+`KeyedStream::window_with_dynamic_session_gap` to choose the session gap.
 Transformation callbacks should treat values as immutable, including values
 with interior mutability.
 

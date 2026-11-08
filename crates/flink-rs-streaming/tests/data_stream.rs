@@ -1394,3 +1394,51 @@ fn fixed_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
         Err(WindowError::ArithmeticOverflow)
     );
 }
+
+#[test]
+fn dynamic_gap_sessions_assign_from_each_value_and_merge_overlapping_sessions() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1, 10), 0)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3, 5), 12)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2, 3), 10)),
+        ])
+        .key_by(|(key, _, _)| *key)
+        .window_with_dynamic_session_gap(|record| Duration::from_millis(record.2 as u64))
+        .reduce(|previous, current| (previous.0, previous.1 + current.1, previous.2))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 6, 10), 16)]
+    );
+}
+
+#[test]
+fn dynamic_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
+    let windows = EventTimeSessionWindows::with_dynamic_gap(|gap: &Duration| *gap);
+
+    assert_eq!(
+        windows.assign_window(&Duration::ZERO, Some(1)),
+        Err(WindowError::InvalidSize { size: 0 })
+    );
+    assert_eq!(
+        windows.assign_window(&Duration::from_nanos(999_999), Some(1)),
+        Err(WindowError::InvalidSize { size: 0 })
+    );
+    assert_eq!(
+        windows.assign_window(&Duration::from_millis(i64::MAX as u64 + 1), Some(1)),
+        Err(WindowError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        windows.assign_window(&Duration::from_millis(10), None),
+        Err(WindowError::MissingTimestamp)
+    );
+    assert_eq!(
+        windows.assign_window(&Duration::from_millis(10), Some(i64::MAX - 9)),
+        Err(WindowError::ArithmeticOverflow)
+    );
+}
