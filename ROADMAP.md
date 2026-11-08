@@ -19,9 +19,14 @@ behavior, not just a similarly named API.
 
 ## DataStream API and execution
 
-- [ ] Typed sources, transformations, keyed streams, and sinks
-- [ ] A validated stream graph and an execution plan
-- [ ] A local runtime with operator lifecycle, task chaining, and bounded input
+- [x] Bounded collection and timestamped-record sources; typed map, try-map,
+      flat-map, filter, union, and sinks
+- [x] Validated sink-reachable stream graph and deterministic execution plan
+- [x] Synchronous bounded local execution with sink lifecycle and record counts
+- [ ] Keyed streams, partitioning, side outputs, rich transforms, value
+      serializers, and task-edge copy semantics
+- [ ] Operator lifecycle for every transform, task chaining, and incremental
+      input processing
 - [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics
 
 ## State and fault tolerance
