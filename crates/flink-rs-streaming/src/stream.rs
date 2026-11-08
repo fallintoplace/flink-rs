@@ -19,10 +19,66 @@ use flink_rs_core::{
 
 use crate::ExecutionPlan;
 use crate::graph::{
-    BatchError, BatchFn, FilterFn, FlatMapFn, GraphBuilder, MapFn, OperatorOutput, RuntimeEvent,
-    RuntimeRecord, SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
+    BatchError, BatchFn, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder,
+    IncrementalCommand, IncrementalFactoryFn, IncrementalOutput, MapFn, OperatorOutput,
+    PollingSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll,
+    SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
+
+/// Result of polling a source for one stream element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollingSourcePoll<T> {
+    /// A record or control event is ready.
+    Event(StreamElement<T>),
+    /// The requested wait elapsed without an event.
+    Pending,
+    /// The bounded source has completed.
+    Finished,
+}
+
+/// A source that can wait for new stream elements while processing-time timers advance.
+pub trait PollingSource<T>: Send + 'static {
+    /// Waits for the next element or until `max_wait` elapses.
+    ///
+    /// When `max_wait` is `None`, the source waits until an element is ready or
+    /// the source finishes. Return `Pending` only after a finite wait expires.
+    fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<PollingSourcePoll<T>, String>;
+}
+
+struct TypedPollingSource<T, S> {
+    source: S,
+    value_type: PhantomData<fn() -> T>,
+}
+
+impl<T, S> RuntimePollingSource for TypedPollingSource<T, S>
+where
+    T: Send + Sync + 'static,
+    S: PollingSource<T>,
+{
+    fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String> {
+        let poll = self.source.poll_next(max_wait)?;
+        Ok(match poll {
+            PollingSourcePoll::Event(element) => RuntimeSourcePoll::Event(match element {
+                StreamElement::Record(record) => {
+                    let timestamp = record.timestamp();
+                    RuntimeEvent::Record(RuntimeRecord::new(
+                        Arc::new(record.into_value()),
+                        timestamp,
+                    ))
+                }
+                StreamElement::LatencyMarker(marker) => RuntimeEvent::LatencyMarker(marker),
+                StreamElement::RecordAttributes(attributes) => {
+                    RuntimeEvent::RecordAttributes(attributes)
+                }
+                StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
+                StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
+            }),
+            PollingSourcePoll::Pending => RuntimeSourcePoll::Pending,
+            PollingSourcePoll::Finished => RuntimeSourcePoll::Finished,
+        })
+    }
+}
 
 /// Builds typed stream graphs and executes them with the bounded local runtime.
 #[derive(Clone)]
@@ -49,7 +105,8 @@ impl ExecutionEnvironment {
     /// The provider returns processing-time timestamps in milliseconds.
     /// Window operators sample it before and after each bounded input event
     /// and once after input ends. They clamp observed values so time never
-    /// moves backward. Timers do not run while an input is idle.
+    /// moves backward. With a polling source, timers also run during requested
+    /// idle waits on the supported window execution path.
     pub fn with_processing_time_provider(
         processing_time: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
@@ -123,6 +180,30 @@ impl ExecutionEnvironment {
             })
             .collect::<Vec<_>>();
         self.add_collection_source(events)
+    }
+
+    /// Creates a bounded source that can wait between stream elements.
+    ///
+    /// When the source returns `Pending`, window processing-time timers advance
+    /// during the requested wait. When it returns `Finished`, the runtime
+    /// reactivates an idle source and emits the final `MAX` watermark. Each
+    /// execution creates a new source with `source_factory`.
+    ///
+    /// Polling execution currently supports a single source followed by
+    /// `key_by`, one event-time window reduction, and one sink.
+    pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+        S: PollingSource<T>,
+        F: Fn() -> S + Send + Sync + 'static,
+    {
+        let source: PollingSourceFn = Arc::new(move || {
+            Box::new(TypedPollingSource {
+                source: source_factory(),
+                value_type: PhantomData,
+            })
+        });
+        self.add_polling_source(source)
     }
 
     /// Creates a bounded source with explicit physical input subpartitions.
@@ -199,6 +280,20 @@ impl ExecutionEnvironment {
         let source_events = Arc::clone(&events);
         let source: SourceFn = Arc::new(move || Ok(source_events.as_ref().clone()));
         self.add_source(source)
+    }
+
+    fn add_polling_source<T>(&self, source: PollingSourceFn) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        let node_id = self
+            .lock_graph()
+            .add_polling_source::<T>("PollingSource", source);
+        DataStream {
+            environment: self.clone(),
+            node_id,
+            value_type: PhantomData,
+        }
     }
 
     fn add_source<T>(&self, source: SourceFn) -> DataStream<T>
@@ -432,6 +527,189 @@ mod source_element_tests {
         assert_eq!(index.next_timestamp(), Some(10));
         index.delete(10);
         assert_eq!(index.next_timestamp(), None);
+    }
+}
+
+#[cfg(test)]
+mod window_timer_tests {
+    use super::{
+        ProcessingTimeTimerIndex, TriggerContext, TriggerResult, WindowAccumulator, WindowTrigger,
+        WindowTriggerState, fire_due_window_timers, merge_trigger_states,
+    };
+    use crate::graph::RuntimeEvent;
+    use flink_rs_core::TimeWindow;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::sync::Arc;
+
+    struct ReRegisterProcessingTimers;
+
+    impl WindowTrigger<i32> for ReRegisterProcessingTimers {
+        fn on_element(
+            &self,
+            _value: &i32,
+            _timestamp: Option<i64>,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_merge(
+            &self,
+            _window: TimeWindow,
+            context: &mut TriggerContext<'_>,
+        ) -> Result<(), String> {
+            context.register_processing_time_timer(10);
+            context.register_processing_time_timer(30);
+            Ok(())
+        }
+
+        fn on_event_time(
+            &self,
+            _timestamp: i64,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn clear(
+            &self,
+            _window: TimeWindow,
+            context: &mut TriggerContext<'_>,
+        ) -> Result<(), String> {
+            context.delete_processing_time_timer(10);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn merging_processing_timers_keeps_merged_deadlines_and_removes_stale_sources() {
+        let first_window = TimeWindow::new(0, 10).unwrap();
+        let second_window = TimeWindow::new(20, 30).unwrap();
+        let merged_window = TimeWindow::new(0, 30).unwrap();
+        let mut source_states = vec![
+            (first_window, WindowTriggerState::default()),
+            (second_window, WindowTriggerState::default()),
+        ];
+        source_states[0].1.processing_time_timers.extend([10, 20]);
+        source_states[1].1.processing_time_timers.insert(10);
+
+        let mut timer_index = ProcessingTimeTimerIndex::default();
+        timer_index.register(10);
+        timer_index.register(10);
+        timer_index.register(20);
+
+        let merged_state = merge_trigger_states(
+            &ReRegisterProcessingTimers,
+            merged_window,
+            &mut source_states,
+            i64::MIN,
+            0,
+            &mut timer_index,
+            2,
+        )
+        .unwrap_or_else(|error| panic!("merge failed: {}", error.message));
+
+        assert_eq!(
+            merged_state.processing_time_timers,
+            BTreeSet::from([10, 30])
+        );
+        assert_eq!(
+            timer_index.timers_by_timestamp,
+            BTreeMap::from([(10, 1), (30, 1)])
+        );
+    }
+
+    struct CleanupDeletesSharedTimer;
+
+    impl WindowTrigger<i32> for CleanupDeletesSharedTimer {
+        fn on_element(
+            &self,
+            _value: &i32,
+            _timestamp: Option<i64>,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_event_time(
+            &self,
+            _timestamp: i64,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn clear(
+            &self,
+            _window: TimeWindow,
+            context: &mut TriggerContext<'_>,
+        ) -> Result<(), String> {
+            context.delete_processing_time_timer(50);
+            Ok(())
+        }
+    }
+
+    fn accumulator(insertion_order: usize, timers: &[i64]) -> WindowAccumulator<i32> {
+        let mut trigger_state = WindowTriggerState::default();
+        trigger_state
+            .processing_time_timers
+            .extend(timers.iter().copied());
+        WindowAccumulator {
+            value: Some(Arc::new(1)),
+            insertion_order,
+            trigger_state,
+        }
+    }
+
+    #[test]
+    fn event_time_cleanup_preserves_other_windows_shared_timer_count() {
+        let first_window = TimeWindow::new(0, 10).unwrap();
+        let second_window = TimeWindow::new(10, 20).unwrap();
+        let mut state = HashMap::from([
+            (('a', first_window), accumulator(0, &[50, 60])),
+            (('b', second_window), accumulator(1, &[50])),
+        ]);
+        let mut timer_index = ProcessingTimeTimerIndex::default();
+        timer_index.register(50);
+        timer_index.register(50);
+        timer_index.register(60);
+        let mut output = Vec::<RuntimeEvent>::new();
+
+        assert!(
+            fire_due_window_timers(
+                &mut state,
+                &CleanupDeletesSharedTimer,
+                9,
+                0,
+                &mut timer_index,
+                0,
+                &mut output,
+            )
+            .is_ok()
+        );
+
+        assert_eq!(state.len(), 1);
+        assert_eq!(timer_index.timers_by_timestamp, BTreeMap::from([(50, 1)]));
+
+        assert!(
+            fire_due_window_timers(
+                &mut state,
+                &CleanupDeletesSharedTimer,
+                19,
+                0,
+                &mut timer_index,
+                0,
+                &mut output,
+            )
+            .is_ok()
+        );
+
+        assert!(state.is_empty());
+        assert!(timer_index.timers_by_timestamp.is_empty());
     }
 }
 
@@ -1404,7 +1682,7 @@ pub trait WindowTrigger<T>: Send + Sync + 'static {
     ) -> Result<TriggerResult, String>;
 
     /// Called when a registered processing-time timer is due at an input
-    /// checkpoint.
+    /// checkpoint or during a polling-source wait.
     fn on_processing_time(
         &self,
         _timestamp: i64,
@@ -1523,6 +1801,8 @@ pub struct WindowedStream<K, T, A> {
     late_output_tag: Option<String>,
     key_type: PhantomData<fn() -> K>,
 }
+
+type WindowReducer<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 
 struct WindowAccumulator<T> {
     value: Option<Arc<T>>,
@@ -1861,7 +2141,15 @@ where
         let processing_time = Arc::clone(&self.stream.environment.processing_time);
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
-        let reduce: BatchFn = Arc::new(move |events| {
+        let reducer: WindowReducer<T> = Arc::new(move |previous, current| {
+            reducer(previous, current).map_err(|error| error.to_string())
+        });
+        let reduce: IncrementalFactoryFn = Arc::new(move || {
+            let assigner = Arc::clone(&assigner);
+            let trigger = Arc::clone(&trigger);
+            let processing_time = Arc::clone(&processing_time);
+            let reducer = Arc::clone(&reducer);
+            let late_output_tag = late_output_tag.clone();
             let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<T>>::new();
             let mut output = Vec::new();
             let mut late_output = Vec::new();
@@ -1873,292 +2161,312 @@ where
             let mut record_index = 0usize;
             let mut stagger_context = None::<(i64, u64)>;
 
-            for event in events {
-                current_processing_time = current_processing_time.max(processing_time());
-                fire_due_processing_time_timers(
-                    &mut state,
-                    trigger.as_ref(),
-                    current_watermark,
-                    current_processing_time,
-                    &mut processing_time_timer_index,
-                    &mut output,
-                )?;
+            let process = move |command: IncrementalCommand<'_>| {
+                match command {
+                    IncrementalCommand::Event(event) => {
+                        current_processing_time = current_processing_time.max(processing_time());
+                        fire_due_processing_time_timers(
+                            &mut state,
+                            trigger.as_ref(),
+                            current_watermark,
+                            current_processing_time,
+                            &mut processing_time_timer_index,
+                            &mut output,
+                        )?;
 
-                match event {
-                    RuntimeEvent::Record(record) => {
-                        let keyed = record
-                            .value
-                            .as_ref()
-                            .downcast_ref::<KeyedValue<K, T>>()
-                            .ok_or_else(|| BatchError {
-                                record_index: Some(record_index),
-                                message: "runtime value does not match keyed stream type"
-                                    .to_owned(),
-                            })?;
-                        let windows_result = if stagger == WindowStagger::Aligned
-                            || !matches!(record.timestamp, Some(timestamp) if timestamp != i64::MIN)
-                        {
-                            assigner.assign_windows(keyed.value.as_ref(), record.timestamp)
-                        } else {
-                            let (stagger_processing_time, random_sample) = *stagger_context
-                                .get_or_insert_with(|| {
-                                    (current_processing_time, random_stagger_sample())
-                                });
-                            assigner.assign_windows_with_stagger(
-                                keyed.value.as_ref(),
-                                record.timestamp,
-                                stagger,
-                                stagger_processing_time,
-                                random_sample,
-                            )
-                        };
-                        let windows = windows_result.map_err(|error| BatchError {
-                            record_index: Some(record_index),
-                            message: error.to_string(),
-                        })?;
-                        let keyed_key = keyed.key.clone();
-                        let mut is_skipped_element = true;
-                        for window in windows {
-                            let mut merged_windows = Vec::new();
-                            let mut merged_window = window;
-                            if assigner.is_merging() {
-                                loop {
-                                    let mut existing_windows = state
-                                        .keys()
-                                        .filter_map(|(state_key, state_window)| {
-                                            (state_key == &keyed_key
-                                                && !merged_windows.contains(state_window))
-                                            .then_some(*state_window)
-                                        })
-                                        .collect::<Vec<_>>();
-                                    existing_windows
-                                        .sort_by_key(|window| (window.start(), window.end()));
-
-                                    let mut did_merge = false;
-                                    for existing_window in existing_windows {
-                                        if let Some(result) =
-                                            assigner.merge_window(merged_window, existing_window)
-                                        {
-                                            merged_window = result;
-                                            merged_windows.push(existing_window);
-                                            did_merge = true;
-                                        }
-                                    }
-                                    if !did_merge {
-                                        break;
-                                    }
-                                }
-                                merged_windows.sort_by_key(|window| (window.start(), window.end()));
-                            } else if state.contains_key(&(keyed_key.clone(), window)) {
-                                merged_windows.push(window);
-                            }
-
-                            if window_cleanup_time(merged_window, allowed_lateness)
-                                <= current_watermark
-                            {
-                                // A late element does not merge into existing sessions. Keep
-                                // their state and timers intact, and let the late-data path
-                                // below account for the skipped record.
-                                continue;
-                            }
-                            is_skipped_element = false;
-
-                            let mut value = None::<Arc<T>>;
-                            let mut trigger_state = WindowTriggerState::default();
-                            let mut merged_trigger_states = Vec::new();
-                            let mut window_insertion_order = None::<usize>;
-                            for merged_window in merged_windows {
-                                let Some(mut accumulator) =
-                                    state.remove(&(keyed_key.clone(), merged_window))
-                                else {
-                                    continue;
-                                };
-                                window_insertion_order = Some(
-                                    window_insertion_order
-                                        .map_or(accumulator.insertion_order, |order| {
-                                            order.min(accumulator.insertion_order)
-                                        }),
-                                );
-                                if assigner.is_merging() {
-                                    merged_trigger_states.push((
-                                        merged_window,
-                                        std::mem::take(&mut accumulator.trigger_state),
-                                    ));
+                        match event {
+                            RuntimeEvent::Record(record) => {
+                                let keyed = record
+                                    .value
+                                    .as_ref()
+                                    .downcast_ref::<KeyedValue<K, T>>()
+                                    .ok_or_else(|| BatchError {
+                                        record_index: Some(record_index),
+                                        message: "runtime value does not match keyed stream type"
+                                            .to_owned(),
+                                    })?;
+                                let windows_result = if stagger == WindowStagger::Aligned
+                                    || !matches!(record.timestamp, Some(timestamp) if timestamp != i64::MIN)
+                                {
+                                    assigner.assign_windows(keyed.value.as_ref(), record.timestamp)
                                 } else {
-                                    trigger_state = std::mem::take(&mut accumulator.trigger_state);
-                                }
-                                let Some(accumulator_value) = accumulator.value else {
-                                    continue;
-                                };
-                                value = Some(match value {
-                                    Some(previous) => Arc::new(
-                                        reducer(previous.as_ref(), accumulator_value.as_ref())
-                                            .map_err(|error| BatchError {
-                                                record_index: Some(record_index),
-                                                message: error.to_string(),
-                                            })?,
-                                    ),
-                                    None => accumulator_value,
-                                });
-                            }
-                            if !merged_trigger_states.is_empty() {
-                                trigger_state = merge_trigger_states(
-                                    trigger.as_ref(),
-                                    merged_window,
-                                    &mut merged_trigger_states,
-                                    current_watermark,
-                                    current_processing_time,
-                                    &mut processing_time_timer_index,
-                                    record_index,
-                                )?;
-                            }
-
-                            let value = match value {
-                                Some(previous) => Arc::new(
-                                    reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
-                                        |error| BatchError {
-                                            record_index: Some(record_index),
-                                            message: error.to_string(),
-                                        },
-                                    )?,
-                                ),
-                                None => Arc::clone(&keyed.value),
-                            };
-                            let insertion_order = match window_insertion_order {
-                                Some(order) => order,
-                                None => {
-                                    let order = insertion_order;
-                                    insertion_order =
-                                        insertion_order.checked_add(1).ok_or_else(|| {
-                                            BatchError {
-                                                record_index: Some(record_index),
-                                                message: "window insertion order overflowed"
-                                                    .to_owned(),
-                                            }
-                                        })?;
-                                    order
-                                }
-                            };
-                            let key = (keyed_key.clone(), merged_window);
-                            state.insert(
-                                key.clone(),
-                                WindowAccumulator {
-                                    value: Some(value),
-                                    insertion_order,
-                                    trigger_state,
-                                },
-                            );
-                            let result = {
-                                let Some(accumulator) = state.get_mut(&key) else {
-                                    continue;
-                                };
-                                let mut context = TriggerContext {
-                                    window: merged_window,
-                                    current_watermark,
-                                    current_processing_time,
-                                    state: &mut accumulator.trigger_state,
-                                    merge_states: None,
-                                    processing_time_timer_index: &mut processing_time_timer_index,
-                                };
-                                trigger
-                                    .on_element(
+                                    let (stagger_processing_time, random_sample) = *stagger_context
+                                        .get_or_insert_with(|| {
+                                            (current_processing_time, random_stagger_sample())
+                                        });
+                                    assigner.assign_windows_with_stagger(
                                         keyed.value.as_ref(),
                                         record.timestamp,
-                                        merged_window,
-                                        &mut context,
+                                        stagger,
+                                        stagger_processing_time,
+                                        random_sample,
                                     )
-                                    .map_err(|message| BatchError {
-                                        record_index: Some(record_index),
-                                        message,
-                                    })?
-                            };
-                            if let Some(accumulator) = state.get_mut(&key) {
-                                apply_trigger_result(
-                                    accumulator,
-                                    result,
-                                    merged_window,
-                                    &mut output,
-                                );
+                                };
+                                let windows = windows_result.map_err(|error| BatchError {
+                                    record_index: Some(record_index),
+                                    message: error.to_string(),
+                                })?;
+                                let keyed_key = keyed.key.clone();
+                                let mut is_skipped_element = true;
+                                for window in windows {
+                                    let mut merged_windows = Vec::new();
+                                    let mut merged_window = window;
+                                    if assigner.is_merging() {
+                                        loop {
+                                            let mut existing_windows = state
+                                                .keys()
+                                                .filter_map(|(state_key, state_window)| {
+                                                    (state_key == &keyed_key
+                                                        && !merged_windows.contains(state_window))
+                                                    .then_some(*state_window)
+                                                })
+                                                .collect::<Vec<_>>();
+                                            existing_windows.sort_by_key(|window| {
+                                                (window.start(), window.end())
+                                            });
+
+                                            let mut did_merge = false;
+                                            for existing_window in existing_windows {
+                                                if let Some(result) = assigner
+                                                    .merge_window(merged_window, existing_window)
+                                                {
+                                                    merged_window = result;
+                                                    merged_windows.push(existing_window);
+                                                    did_merge = true;
+                                                }
+                                            }
+                                            if !did_merge {
+                                                break;
+                                            }
+                                        }
+                                        merged_windows
+                                            .sort_by_key(|window| (window.start(), window.end()));
+                                    } else if state.contains_key(&(keyed_key.clone(), window)) {
+                                        merged_windows.push(window);
+                                    }
+
+                                    if window_cleanup_time(merged_window, allowed_lateness)
+                                        <= current_watermark
+                                    {
+                                        // A late element does not merge into existing sessions. Keep
+                                        // their state and timers intact, and let the late-data path
+                                        // below account for the skipped record.
+                                        continue;
+                                    }
+                                    is_skipped_element = false;
+
+                                    let mut value = None::<Arc<T>>;
+                                    let mut trigger_state = WindowTriggerState::default();
+                                    let mut merged_trigger_states = Vec::new();
+                                    let mut window_insertion_order = None::<usize>;
+                                    for merged_window in merged_windows {
+                                        let Some(mut accumulator) =
+                                            state.remove(&(keyed_key.clone(), merged_window))
+                                        else {
+                                            continue;
+                                        };
+                                        window_insertion_order = Some(
+                                            window_insertion_order
+                                                .map_or(accumulator.insertion_order, |order| {
+                                                    order.min(accumulator.insertion_order)
+                                                }),
+                                        );
+                                        if assigner.is_merging() {
+                                            merged_trigger_states.push((
+                                                merged_window,
+                                                std::mem::take(&mut accumulator.trigger_state),
+                                            ));
+                                        } else {
+                                            trigger_state =
+                                                std::mem::take(&mut accumulator.trigger_state);
+                                        }
+                                        let Some(accumulator_value) = accumulator.value else {
+                                            continue;
+                                        };
+                                        value = Some(match value {
+                                            Some(previous) => Arc::new(
+                                                reducer(
+                                                    previous.as_ref(),
+                                                    accumulator_value.as_ref(),
+                                                )
+                                                .map_err(|error| BatchError {
+                                                    record_index: Some(record_index),
+                                                    message: error.to_string(),
+                                                })?,
+                                            ),
+                                            None => accumulator_value,
+                                        });
+                                    }
+                                    if !merged_trigger_states.is_empty() {
+                                        trigger_state = merge_trigger_states(
+                                            trigger.as_ref(),
+                                            merged_window,
+                                            &mut merged_trigger_states,
+                                            current_watermark,
+                                            current_processing_time,
+                                            &mut processing_time_timer_index,
+                                            record_index,
+                                        )?;
+                                    }
+
+                                    let value = match value {
+                                        Some(previous) => Arc::new(
+                                            reducer(previous.as_ref(), keyed.value.as_ref())
+                                                .map_err(|error| BatchError {
+                                                    record_index: Some(record_index),
+                                                    message: error.to_string(),
+                                                })?,
+                                        ),
+                                        None => Arc::clone(&keyed.value),
+                                    };
+                                    let insertion_order = match window_insertion_order {
+                                        Some(order) => order,
+                                        None => {
+                                            let order = insertion_order;
+                                            insertion_order = insertion_order
+                                                .checked_add(1)
+                                                .ok_or_else(|| BatchError {
+                                                    record_index: Some(record_index),
+                                                    message: "window insertion order overflowed"
+                                                        .to_owned(),
+                                                })?;
+                                            order
+                                        }
+                                    };
+                                    let key = (keyed_key.clone(), merged_window);
+                                    state.insert(
+                                        key.clone(),
+                                        WindowAccumulator {
+                                            value: Some(value),
+                                            insertion_order,
+                                            trigger_state,
+                                        },
+                                    );
+                                    let result = {
+                                        let Some(accumulator) = state.get_mut(&key) else {
+                                            continue;
+                                        };
+                                        let mut context = TriggerContext {
+                                            window: merged_window,
+                                            current_watermark,
+                                            current_processing_time,
+                                            state: &mut accumulator.trigger_state,
+                                            merge_states: None,
+                                            processing_time_timer_index:
+                                                &mut processing_time_timer_index,
+                                        };
+                                        trigger
+                                            .on_element(
+                                                keyed.value.as_ref(),
+                                                record.timestamp,
+                                                merged_window,
+                                                &mut context,
+                                            )
+                                            .map_err(|message| BatchError {
+                                                record_index: Some(record_index),
+                                                message,
+                                            })?
+                                    };
+                                    if let Some(accumulator) = state.get_mut(&key) {
+                                        apply_trigger_result(
+                                            accumulator,
+                                            result,
+                                            merged_window,
+                                            &mut output,
+                                        );
+                                    }
+                                }
+                                if is_skipped_element {
+                                    if let Some(timestamp) = record.timestamp {
+                                        if timestamp.saturating_add(allowed_lateness)
+                                            <= current_watermark
+                                        {
+                                            if late_output_tag.is_some() {
+                                                late_output.push(RuntimeEvent::Record(
+                                                    RuntimeRecord::new(
+                                                        Arc::clone(&keyed.value) as SharedValue,
+                                                        record.timestamp,
+                                                    ),
+                                                ));
+                                            } else {
+                                                late_records_dropped =
+                                                    late_records_dropped.saturating_add(1);
+                                            }
+                                        }
+                                    }
+                                }
+                                record_index += 1;
                             }
-                        }
-                        if is_skipped_element {
-                            if let Some(timestamp) = record.timestamp {
-                                if timestamp.saturating_add(allowed_lateness) <= current_watermark {
-                                    if late_output_tag.is_some() {
-                                        late_output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                                            Arc::clone(&keyed.value) as SharedValue,
-                                            record.timestamp,
-                                        )));
-                                    } else {
-                                        late_records_dropped =
-                                            late_records_dropped.saturating_add(1);
+                            RuntimeEvent::Watermark(watermark) => {
+                                let timestamp = watermark.timestamp();
+                                if timestamp >= current_watermark {
+                                    let advanced = timestamp > current_watermark;
+                                    if advanced {
+                                        current_watermark = timestamp;
+                                    }
+                                    fire_due_window_timers(
+                                        &mut state,
+                                        trigger.as_ref(),
+                                        current_watermark,
+                                        current_processing_time,
+                                        &mut processing_time_timer_index,
+                                        allowed_lateness,
+                                        &mut output,
+                                    )?;
+
+                                    if advanced {
+                                        output.push(event.clone());
+                                        late_output.push(event.clone());
                                     }
                                 }
                             }
-                        }
-                        record_index += 1;
-                    }
-                    RuntimeEvent::Watermark(watermark) => {
-                        let timestamp = watermark.timestamp();
-                        if timestamp >= current_watermark {
-                            let advanced = timestamp > current_watermark;
-                            if advanced {
-                                current_watermark = timestamp;
-                            }
-                            fire_due_window_timers(
-                                &mut state,
-                                trigger.as_ref(),
-                                current_watermark,
-                                current_processing_time,
-                                &mut processing_time_timer_index,
-                                allowed_lateness,
-                                &mut output,
-                            )?;
-
-                            if advanced {
+                            RuntimeEvent::LatencyMarker(_)
+                            | RuntimeEvent::RecordAttributes(_)
+                            | RuntimeEvent::WatermarkStatus(_) => {
                                 output.push(event.clone());
                                 late_output.push(event.clone());
                             }
                         }
+
+                        current_processing_time = current_processing_time.max(processing_time());
+                        fire_due_processing_time_timers(
+                            &mut state,
+                            trigger.as_ref(),
+                            current_watermark,
+                            current_processing_time,
+                            &mut processing_time_timer_index,
+                            &mut output,
+                        )?;
                     }
-                    RuntimeEvent::LatencyMarker(_)
-                    | RuntimeEvent::RecordAttributes(_)
-                    | RuntimeEvent::WatermarkStatus(_) => {
-                        output.push(event.clone());
-                        late_output.push(event.clone());
+                    IncrementalCommand::ProcessingTime | IncrementalCommand::Finish => {
+                        current_processing_time = current_processing_time.max(processing_time());
+                        fire_due_processing_time_timers(
+                            &mut state,
+                            trigger.as_ref(),
+                            current_watermark,
+                            current_processing_time,
+                            &mut processing_time_timer_index,
+                            &mut output,
+                        )?;
                     }
                 }
 
-                current_processing_time = current_processing_time.max(processing_time());
-                fire_due_processing_time_timers(
-                    &mut state,
-                    trigger.as_ref(),
-                    current_watermark,
+                let mut side_outputs = HashMap::new();
+                if let Some(tag_id) = &late_output_tag {
+                    side_outputs.insert(tag_id.clone(), std::mem::take(&mut late_output));
+                }
+                Ok(IncrementalOutput {
+                    output: OperatorOutput {
+                        main: std::mem::take(&mut output),
+                        side_outputs,
+                        late_records_dropped: std::mem::take(&mut late_records_dropped),
+                    },
                     current_processing_time,
-                    &mut processing_time_timer_index,
-                    &mut output,
-                )?;
-            }
+                    next_processing_time_timer: processing_time_timer_index.next_timestamp(),
+                })
+            };
 
-            current_processing_time = current_processing_time.max(processing_time());
-            fire_due_processing_time_timers(
-                &mut state,
-                trigger.as_ref(),
-                current_watermark,
-                current_processing_time,
-                &mut processing_time_timer_index,
-                &mut output,
-            )?;
-
-            let mut side_outputs = HashMap::new();
-            if let Some(tag_id) = &late_output_tag {
-                side_outputs.insert(tag_id.clone(), late_output);
-            }
-            Ok(OperatorOutput {
-                main: output,
-                side_outputs,
-                late_records_dropped,
-            })
+            Box::new(ClosureIncrementalOperator::new(process))
         });
         let node_id = self
             .stream

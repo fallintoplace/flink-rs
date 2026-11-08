@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
 
@@ -50,12 +51,97 @@ impl OperatorOutput {
 }
 
 pub(crate) type SourceFn = Arc<dyn Fn() -> Result<Vec<RuntimeEvent>, String> + Send + Sync>;
+pub(crate) type PollingSourceFn = Arc<dyn Fn() -> Box<dyn RuntimePollingSource> + Send + Sync>;
+
+pub(crate) enum RuntimeSourcePoll {
+    Event(RuntimeEvent),
+    Pending,
+    Finished,
+}
+
+pub(crate) trait RuntimePollingSource: Send {
+    fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String>;
+}
+
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
 pub(crate) type BatchFn =
     Arc<dyn Fn(&[RuntimeEvent]) -> Result<OperatorOutput, BatchError> + Send + Sync>;
+pub(crate) type IncrementalFactoryFn = Arc<dyn Fn() -> Box<dyn IncrementalOperator> + Send + Sync>;
+
+pub(crate) enum IncrementalCommand<'a> {
+    Event(&'a RuntimeEvent),
+    ProcessingTime,
+    Finish,
+}
+
+pub(crate) struct IncrementalOutput {
+    pub(crate) output: OperatorOutput,
+    pub(crate) current_processing_time: i64,
+    pub(crate) next_processing_time_timer: Option<i64>,
+}
+
+pub(crate) trait IncrementalOperator: Send {
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError>;
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError>;
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError>;
+    fn current_processing_time(&self) -> i64;
+    fn next_processing_time_timer(&self) -> Option<i64>;
+}
+
+type IncrementalProcessFn =
+    dyn for<'a> FnMut(IncrementalCommand<'a>) -> Result<IncrementalOutput, BatchError> + Send;
+
+pub(crate) struct ClosureIncrementalOperator {
+    process: Box<IncrementalProcessFn>,
+    current_processing_time: i64,
+    next_processing_time_timer: Option<i64>,
+}
+
+impl ClosureIncrementalOperator {
+    pub(crate) fn new(
+        process: impl for<'a> FnMut(IncrementalCommand<'a>) -> Result<IncrementalOutput, BatchError>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            process: Box::new(process),
+            current_processing_time: i64::MIN,
+            next_processing_time_timer: None,
+        }
+    }
+
+    fn apply(&mut self, command: IncrementalCommand<'_>) -> Result<IncrementalOutput, BatchError> {
+        let output = (self.process)(command)?;
+        self.current_processing_time = output.current_processing_time;
+        self.next_processing_time_timer = output.next_processing_time_timer;
+        Ok(output)
+    }
+}
+
+impl IncrementalOperator for ClosureIncrementalOperator {
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        self.apply(IncrementalCommand::Event(event))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.apply(IncrementalCommand::ProcessingTime)
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.apply(IncrementalCommand::Finish)
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        self.current_processing_time
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        self.next_processing_time_timer
+    }
+}
 pub(crate) struct BatchError {
     pub(crate) record_index: Option<usize>,
     pub(crate) message: String,
@@ -67,10 +153,12 @@ pub(crate) type SinkCloseFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) enum Operator {
     Source(SourceFn),
+    PollingSource(PollingSourceFn),
     Map(MapFn),
     FlatMap(FlatMapFn),
     Filter(FilterFn),
     Reduce(BatchFn),
+    WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
     Union,
     Sink {
@@ -467,6 +555,23 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_polling_source<T: 'static>(
+        &mut self,
+        name: impl Into<String>,
+        source: PollingSourceFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: name.into(),
+            kind: StreamNodeKind::Source,
+            parents: Vec::new(),
+            input_type_ids: Vec::new(),
+            output_type_id: Some(TypeId::of::<T>()),
+            input_types: Vec::new(),
+            output_type: Some(type_name::<T>()),
+            operator: Operator::PollingSource(source),
+        })
+    }
+
     pub(crate) fn add_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
@@ -558,7 +663,7 @@ impl GraphBuilder {
         &mut self,
         parent: StreamNodeId,
         input_type_name: &'static str,
-        reducer: BatchFn,
+        reducer: IncrementalFactoryFn,
     ) -> StreamNodeId {
         self.add_node(NodeSpec {
             name: "WindowReduce".to_owned(),
@@ -568,7 +673,7 @@ impl GraphBuilder {
             output_type_id: Some(TypeId::of::<O>()),
             input_types: vec![input_type_name],
             output_type: Some(type_name::<O>()),
-            operator: Operator::Reduce(reducer),
+            operator: Operator::WindowReduce(reducer),
         })
     }
 
@@ -818,12 +923,13 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
     matches!(
         (kind, operator),
         (StreamNodeKind::Source, Operator::Source(_))
+            | (StreamNodeKind::Source, Operator::PollingSource(_))
             | (StreamNodeKind::Map, Operator::Map(_))
             | (StreamNodeKind::FlatMap, Operator::FlatMap(_))
             | (StreamNodeKind::Filter, Operator::Filter(_))
             | (StreamNodeKind::KeyBy, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
-            | (StreamNodeKind::WindowReduce, Operator::Reduce(_))
+            | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::SideOutput, Operator::SideOutput(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })

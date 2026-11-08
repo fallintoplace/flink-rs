@@ -27,13 +27,13 @@ behavior, not just a similarly named API.
 - [x] Custom triggers with per-window state, event-time timers, bounded-input
       processing-time timers, fire/purge results, and session-state merging
 - [x] User-defined pairwise window-merging policies for event-time assigners
-- [ ] Processing-time timers that run while inputs are idle (requires incremental
-      source-to-operator execution and timer deadlines in its wait loop)
+- [x] Processing-time window timers during polling-source waits on the
+      source -> key_by -> one window reduction -> sink path
 
 ## DataStream API and execution
 
-- [x] Bounded collection and event sources; typed map, try-map, flat-map,
-      filter, union, and sinks
+- [x] Bounded collection, event, and polling sources; typed map, try-map,
+      flat-map, filter, union, and sinks
 - [x] Validated sink-reachable stream graph and deterministic execution plan
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
 - [x] Local key selection and per-key reductions that emit on each input

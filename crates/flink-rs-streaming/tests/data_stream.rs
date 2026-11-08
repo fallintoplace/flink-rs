@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use flink_rs_streaming::{
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, ExecutionError,
-    GraphValidationError, OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows,
-    StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
-    TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError, WindowError,
-    WindowTrigger,
+    GraphValidationError, OperatorStage, OutputTag, PollingSource, PollingSourcePoll, SinkFunction,
+    SlidingEventTimeWindows, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord,
+    TriggerContext, TriggerResult, TumblingEventTimeWindows, Watermark, WatermarkStatus,
+    WindowConfigurationError, WindowError, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -131,6 +131,66 @@ struct ProcessingTimeTrigger {
     advance_clock_on_clear: Option<Arc<AtomicI64>>,
 }
 
+enum PollingAction<T> {
+    Event(StreamElement<T>),
+    PendingAfterWait,
+    EventAfterWait(StreamElement<T>),
+    Finished,
+}
+
+#[derive(Clone)]
+struct ScriptedPollingSource<T> {
+    actions: Arc<Mutex<std::collections::VecDeque<PollingAction<T>>>>,
+    clock: Arc<AtomicI64>,
+    waits: Arc<Mutex<Vec<Option<Duration>>>>,
+}
+
+impl<T> ScriptedPollingSource<T> {
+    fn new(actions: impl IntoIterator<Item = PollingAction<T>>, clock: Arc<AtomicI64>) -> Self {
+        Self {
+            actions: Arc::new(Mutex::new(actions.into_iter().collect())),
+            clock,
+            waits: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl<T: Send + 'static> PollingSource<T> for ScriptedPollingSource<T> {
+    fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<PollingSourcePoll<T>, String> {
+        self.waits.lock().unwrap().push(max_wait);
+        let action = self
+            .actions
+            .lock()
+            .map_err(|error| error.to_string())?
+            .pop_front()
+            .unwrap_or(PollingAction::Finished);
+        match action {
+            PollingAction::Event(event) => Ok(PollingSourcePoll::Event(event)),
+            PollingAction::PendingAfterWait => {
+                let waited = max_wait.ok_or_else(|| {
+                    "script requested a timeout when none was scheduled".to_owned()
+                })?;
+                self.clock.fetch_add(
+                    i64::try_from(waited.as_millis()).unwrap_or(i64::MAX),
+                    Ordering::Relaxed,
+                );
+                Ok(PollingSourcePoll::Pending)
+            }
+            PollingAction::EventAfterWait(event) => {
+                let waited = max_wait.ok_or_else(|| {
+                    "script requested a timeout when none was scheduled".to_owned()
+                })?;
+                self.clock.fetch_add(
+                    i64::try_from(waited.as_millis()).unwrap_or(i64::MAX),
+                    Ordering::Relaxed,
+                );
+                Ok(PollingSourcePoll::Event(event))
+            }
+            PollingAction::Finished => Ok(PollingSourcePoll::Finished),
+        }
+    }
+}
+
 impl WindowTrigger<(char, i32)> for ProcessingTimeTrigger {
     fn on_element(
         &self,
@@ -195,6 +255,90 @@ impl WindowTrigger<(char, i32)> for ProcessingTimeTrigger {
             clock.store(500, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FailingTriggerCallback {
+    Element,
+    EventTime,
+    ProcessingTime,
+    Merge,
+    Clear,
+}
+
+struct FailingWindowTrigger(FailingTriggerCallback);
+
+impl WindowTrigger<(char, i32)> for FailingWindowTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if self.0 == FailingTriggerCallback::Element {
+            return Err("element callback failed".to_owned());
+        }
+        if self.0 == FailingTriggerCallback::ProcessingTime {
+            let timestamp = context.current_processing_time().saturating_add(5);
+            context.register_processing_time_timer(timestamp);
+        }
+        Ok(TriggerResult::Continue)
+    }
+
+    fn can_merge(&self) -> bool {
+        true
+    }
+
+    fn on_merge(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        if self.0 == FailingTriggerCallback::Merge {
+            Err("merge callback failed".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if self.0 == FailingTriggerCallback::EventTime {
+            Err("event-time callback failed".to_owned())
+        } else {
+            Ok(TriggerResult::Continue)
+        }
+    }
+
+    fn on_processing_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if self.0 == FailingTriggerCallback::ProcessingTime {
+            Err("processing-time callback failed".to_owned())
+        } else {
+            Ok(TriggerResult::Continue)
+        }
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        if self.0 == FailingTriggerCallback::Clear {
+            Err("clear callback failed".to_owned())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -353,6 +497,91 @@ impl WindowTrigger<(char, i32)> for MergeTimerTrigger {
         _context: &mut TriggerContext<'_>,
     ) -> Result<(), String> {
         self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct MergingProcessingTimeTrigger {
+    fired_timestamps: Arc<Mutex<Vec<i64>>>,
+}
+
+impl WindowTrigger<(char, i32)> for MergingProcessingTimeTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        let current_processing_time = context.current_processing_time();
+        let timer_timestamp = {
+            let timer = context
+                .state::<Option<i64>>("processing_timer")
+                .map_err(|error| error.to_string())?;
+            if timer.is_none() {
+                let timestamp = current_processing_time.saturating_add(5);
+                *timer = Some(timestamp);
+                Some(timestamp)
+            } else {
+                None
+            }
+        };
+        if let Some(timestamp) = timer_timestamp {
+            context.register_processing_time_timer(timestamp);
+        }
+        Ok(TriggerResult::Continue)
+    }
+
+    fn can_merge(&self) -> bool {
+        true
+    }
+
+    fn on_merge(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        let timestamp = context.current_processing_time().saturating_add(7);
+        *context
+            .state::<Option<i64>>("processing_timer")
+            .map_err(|error| error.to_string())? = Some(timestamp);
+        context.register_processing_time_timer(timestamp);
+        Ok(())
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_processing_time(
+        &self,
+        timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        self.fired_timestamps
+            .lock()
+            .map_err(|error| error.to_string())?
+            .push(timestamp);
+        Ok(TriggerResult::Fire)
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        let timer_timestamp = *context
+            .state::<Option<i64>>("processing_timer")
+            .map_err(|error| error.to_string())?;
+        if let Some(timestamp) = timer_timestamp {
+            context.delete_processing_time_timer(timestamp);
+        }
         Ok(())
     }
 }
@@ -1133,6 +1362,32 @@ fn fallible_key_selector_reports_the_failing_record() {
             message,
             ..
         }) if node_id == keyed_node && message == "negative key"
+    ));
+}
+
+#[test]
+fn fallible_window_reducer_reports_the_failing_record() {
+    let environment = ExecutionEnvironment::new();
+    let reduced = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 1),
+            StreamRecord::with_timestamp(('x', 2), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .try_reduce(|_previous, _current| Err("window reducer failed"));
+    let window_node = reduced.node_id();
+    reduced.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == window_node && message == "window reducer failed"
     ));
 }
 
@@ -2088,6 +2343,90 @@ fn custom_session_triggers_merge_named_state_and_re_register_timers() {
 }
 
 #[test]
+fn session_merge_re_registers_processing_timer_without_stale_source_timers() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                0,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                20,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 3),
+                10,
+            ))),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let waits = Arc::clone(&source.waits);
+    let source_factory = source.clone();
+    let fired_timestamps = Arc::new(Mutex::new(Vec::new()));
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .trigger(MergingProcessingTimeTrigger {
+            fired_timestamps: Arc::clone(&fired_timestamps),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 6), 29)]
+    );
+    assert_eq!(*fired_timestamps.lock().unwrap(), vec![7]);
+    assert!(
+        waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(7)))
+    );
+}
+
+#[test]
+fn trigger_merge_errors_report_the_record_that_combined_the_windows() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 0),
+            StreamRecord::with_timestamp(('x', 2), 20),
+            StreamRecord::with_timestamp(('x', 3), 10),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .trigger(FailingWindowTrigger(FailingTriggerCallback::Merge))
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(2),
+            message,
+            ..
+        }) if node_id == window_node && message == "merge callback failed"
+    ));
+}
+
+#[test]
 fn late_session_records_do_not_merge_or_clear_existing_windows() {
     let environment = ExecutionEnvironment::new();
     let clear_calls = Arc::new(AtomicUsize::new(0));
@@ -2315,6 +2654,250 @@ fn custom_processing_time_timers_fire_when_the_clock_reaches_them() {
 }
 
 #[test]
+fn polling_source_fires_processing_time_timers_during_an_idle_wait() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::PendingAfterWait,
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Active)),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 3),
+                2,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let waits = Arc::clone(&source.waits);
+    let source_factory = source.clone();
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 5,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(5)))
+    );
+}
+
+#[test]
+fn polling_processing_time_trigger_errors_reach_the_execution_error() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                1,
+            ))),
+            PollingAction::PendingAfterWait,
+        ],
+        Arc::clone(&clock),
+    );
+    let source_factory = source.clone();
+    let windowed = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FailingWindowTrigger(FailingTriggerCallback::ProcessingTime))
+        .unwrap()
+        .reduce(|previous, _| *previous);
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == window_node && message == "processing-time callback failed"
+    ));
+}
+
+#[test]
+fn polling_source_factory_panics_are_returned_as_operator_failures() {
+    let environment = ExecutionEnvironment::new();
+    let source = environment.from_polling_source(|| -> ScriptedPollingSource<(char, i32)> {
+        panic!("source factory failed")
+    });
+    let source_node = source.node_id();
+    let windowed = source
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, _| *previous);
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == source_node && message == "source factory failed"
+    ));
+}
+
+#[test]
+fn polling_source_reports_unsupported_graph_shapes() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::<(char, i32)>::new([PollingAction::Finished], clock);
+    let source_factory = source.clone();
+    environment
+        .from_polling_source(move || source_factory.clone())
+        .map(|value| *value)
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, _| *previous)
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::UnsupportedPollingGraph { reason })
+            if reason.contains("source -> key_by -> window reduce -> sink")
+    ));
+}
+
+#[test]
+fn polling_source_fires_due_timers_before_an_event_at_the_deadline() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::EventAfterWait(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 3),
+                2,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let source_factory = source.clone();
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 5,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_does_not_wait_for_timers_after_it_finishes() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let waits = Arc::clone(&source.waits);
+    let source_factory = source.clone();
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 50,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(clock.load(Ordering::Relaxed), 0);
+    assert!(
+        waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(50)))
+    );
+}
+
+#[test]
 fn custom_processing_time_timers_can_be_deleted_before_they_fire() {
     let clock = Arc::new(AtomicI64::new(100));
     let clock_calls = Arc::clone(&clock);
@@ -2468,6 +3051,87 @@ fn custom_trigger_state_type_conflicts_fail_at_the_current_record() {
             message,
             ..
         }) if node_id == window_node && message.contains("trigger state \"shared\"")
+    ));
+}
+
+#[test]
+fn trigger_element_errors_report_the_current_record() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_records([StreamRecord::with_timestamp(('x', 1), 1)])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FailingWindowTrigger(FailingTriggerCallback::Element))
+        .unwrap()
+        .reduce(|previous, _| *previous);
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        }) if node_id == window_node && message == "element callback failed"
+    ));
+}
+
+#[test]
+fn trigger_event_time_errors_are_returned_during_watermark_processing() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FailingWindowTrigger(FailingTriggerCallback::EventTime))
+        .unwrap()
+        .reduce(|previous, _| *previous);
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == window_node && message == "event-time callback failed"
+    ));
+}
+
+#[test]
+fn trigger_clear_errors_are_returned_during_window_cleanup() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FailingWindowTrigger(FailingTriggerCallback::Clear))
+        .unwrap()
+        .reduce(|previous, _| *previous);
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == window_node && message == "clear callback failed"
     ));
 }
 
