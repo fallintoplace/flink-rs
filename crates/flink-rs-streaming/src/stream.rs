@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flink_rs_core::{
-    SlidingEventTimeWindows, StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
-    Watermark, WatermarkStatus, WindowError, WindowStagger,
+    SlidingEventTimeWindows, StatusWatermarkValve, StreamElement, StreamRecord, TimeWindow,
+    TumblingEventTimeWindows, Watermark, WatermarkStatus, WatermarkValveError,
+    WatermarkValveOutput, WindowError, WindowStagger,
 };
 
 use crate::ExecutionPlan;
@@ -124,13 +125,86 @@ impl ExecutionEnvironment {
         self.add_collection_source(events)
     }
 
+    /// Creates a bounded source with explicit physical input subpartitions.
+    ///
+    /// Each element is paired with the subpartition index that produced it.
+    /// The runtime combines their watermarks before downstream operators
+    /// receive them. The configured indexes describe one shared input channel;
+    /// watermark status events are not supported when it has multiple
+    /// subpartitions. Each subpartition receives a final `MAX` watermark when
+    /// the source completes.
+    pub fn from_subpartitioned_elements<T, I>(
+        &self,
+        input_subpartitions: Vec<usize>,
+        elements: I,
+    ) -> Result<DataStream<T>, StreamBuildError>
+    where
+        T: Send + Sync + 'static,
+        I: IntoIterator<Item = (usize, StreamElement<T>)>,
+    {
+        StatusWatermarkValve::with_subpartitions(vec![input_subpartitions.clone()])
+            .map_err(StreamBuildError::WatermarkValve)?;
+        let configured_subpartitions = input_subpartitions.iter().copied().collect::<HashSet<_>>();
+        let mut source_elements = Vec::new();
+
+        for (subpartition_index, element) in elements {
+            if !configured_subpartitions.contains(&subpartition_index) {
+                return Err(StreamBuildError::WatermarkValve(
+                    WatermarkValveError::InvalidSubpartitionIndex {
+                        channel_index: 0,
+                        subpartition_index,
+                    },
+                ));
+            }
+
+            let event = match element {
+                StreamElement::Record(record) => {
+                    let timestamp = record.timestamp();
+                    RuntimeEvent::Record(RuntimeRecord::new(
+                        Arc::new(record.into_value()),
+                        timestamp,
+                    ))
+                }
+                StreamElement::LatencyMarker(marker) => RuntimeEvent::LatencyMarker(marker),
+                StreamElement::RecordAttributes(attributes) => {
+                    RuntimeEvent::RecordAttributes(attributes)
+                }
+                StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
+                StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
+            };
+            source_elements.push((subpartition_index, event));
+        }
+
+        let source_elements = Arc::new(source_elements);
+        let input_subpartitions = Arc::new(input_subpartitions);
+        let source: SourceFn = Arc::new(move || {
+            finish_subpartitioned_source(&input_subpartitions, &source_elements)
+                .map_err(|error| error.to_string())
+        });
+        Ok(self.add_source(source))
+    }
+
     fn add_collection_source<T>(&self, events: Vec<RuntimeEvent>) -> DataStream<T>
     where
         T: Send + Sync + 'static,
     {
-        let events = Arc::new(finish_bounded_source(events));
+        self.add_prepared_source(finish_bounded_source(events))
+    }
+
+    fn add_prepared_source<T>(&self, events: Vec<RuntimeEvent>) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        let events = Arc::new(events);
         let source_events = Arc::clone(&events);
-        let source: SourceFn = Arc::new(move || source_events.as_ref().clone());
+        let source: SourceFn = Arc::new(move || Ok(source_events.as_ref().clone()));
+        self.add_source(source)
+    }
+
+    fn add_source<T>(&self, source: SourceFn) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+    {
         let node_id = self
             .lock_graph()
             .add_source::<T>("CollectionSource", source);
@@ -194,6 +268,64 @@ fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
     }
     output.push(RuntimeEvent::Watermark(Watermark::MAX));
     output
+}
+
+#[derive(Default)]
+struct SourceWatermarkEvents(Vec<RuntimeEvent>);
+
+impl WatermarkValveOutput for SourceWatermarkEvents {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        self.0.push(RuntimeEvent::Watermark(watermark));
+    }
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) {
+        self.0.push(RuntimeEvent::WatermarkStatus(status));
+    }
+}
+
+fn finish_subpartitioned_source(
+    input_subpartitions: &[usize],
+    elements: &[(usize, RuntimeEvent)],
+) -> Result<Vec<RuntimeEvent>, WatermarkValveError> {
+    let mut valve = StatusWatermarkValve::with_subpartitions(vec![input_subpartitions.to_vec()])?;
+    let mut output = Vec::new();
+    let mut valve_output = SourceWatermarkEvents::default();
+
+    for (subpartition_index, event) in elements {
+        match event {
+            RuntimeEvent::Record(_)
+            | RuntimeEvent::LatencyMarker(_)
+            | RuntimeEvent::RecordAttributes(_) => output.push(event.clone()),
+            RuntimeEvent::Watermark(watermark) => {
+                valve.input_subpartition_watermark(
+                    0,
+                    *subpartition_index,
+                    *watermark,
+                    &mut valve_output,
+                )?;
+            }
+            RuntimeEvent::WatermarkStatus(status) => {
+                valve.input_watermark_status(0, *status, &mut valve_output)?;
+            }
+        }
+        output.append(&mut valve_output.0);
+    }
+
+    if valve.last_output_status().is_idle() {
+        valve.input_watermark_status(0, WatermarkStatus::Active, &mut valve_output)?;
+        output.append(&mut valve_output.0);
+    }
+    for subpartition_index in input_subpartitions {
+        valve.input_subpartition_watermark(
+            0,
+            *subpartition_index,
+            Watermark::MAX,
+            &mut valve_output,
+        )?;
+        output.append(&mut valve_output.0);
+    }
+
+    Ok(output)
 }
 
 fn system_processing_time_millis() -> i64 {
@@ -1945,6 +2077,8 @@ impl std::error::Error for CollectionError {}
 pub enum StreamBuildError {
     /// Streams from different environments cannot be merged.
     DifferentEnvironments,
+    /// A physical subpartition input configuration or event was invalid.
+    WatermarkValve(WatermarkValveError),
 }
 
 impl fmt::Display for StreamBuildError {
@@ -1956,11 +2090,21 @@ impl fmt::Display for StreamBuildError {
                     "streams from different environments cannot be merged"
                 )
             }
+            Self::WatermarkValve(error) => {
+                write!(formatter, "invalid subpartition input: {error}")
+            }
         }
     }
 }
 
-impl std::error::Error for StreamBuildError {}
+impl std::error::Error for StreamBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::DifferentEnvironments => None,
+            Self::WatermarkValve(error) => Some(error),
+        }
+    }
+}
 
 /// Stateful user sink callbacks for the bounded local runtime.
 ///

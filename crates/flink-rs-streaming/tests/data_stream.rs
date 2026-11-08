@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use flink_rs_streaming::{
     EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, GraphValidationError,
-    OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows, StreamElement, StreamNodeKind,
-    StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows, Watermark,
-    WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
+    OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows, StreamBuildError,
+    StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
+    TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError, WindowError,
+    WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -332,6 +333,170 @@ fn union_round_robins_inputs_and_keeps_timestamps() {
             StreamRecord::with_timestamp("second", 2),
             StreamRecord::new("third"),
         ]
+    );
+}
+
+#[test]
+fn subpartitioned_source_waits_for_each_subpartition_watermark() {
+    let environment = ExecutionEnvironment::new();
+    let source = environment
+        .from_subpartitioned_elements(
+            vec![2, 7],
+            [
+                (
+                    2,
+                    StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+                ),
+                (2, StreamElement::Watermark(Watermark::new(9))),
+                (
+                    7,
+                    StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 2)),
+                ),
+                (7, StreamElement::Watermark(Watermark::new(20))),
+                (
+                    2,
+                    StreamElement::Record(StreamRecord::with_timestamp(('x', 4), 3)),
+                ),
+            ],
+        )
+        .unwrap();
+    let window_node = source
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node_id = window_node.node_id();
+    let collected = window_node.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+    assert_eq!(
+        report
+            .metrics_for(window_node_id)
+            .unwrap()
+            .late_records_dropped(),
+        1
+    );
+}
+
+#[test]
+fn subpartitioned_source_sends_the_final_watermark_to_every_subpartition() {
+    let environment = ExecutionEnvironment::new();
+    let source = environment
+        .from_subpartitioned_elements(
+            vec![2, 7],
+            [
+                (
+                    2,
+                    StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+                ),
+                (
+                    7,
+                    StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 2)),
+                ),
+            ],
+        )
+        .unwrap();
+    let collected = source
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+}
+
+#[test]
+fn subpartitioned_source_rejects_invalid_topology_and_shared_statuses() {
+    let environment = ExecutionEnvironment::new();
+
+    assert!(matches!(
+        environment.from_subpartitioned_elements::<i32, _>(
+            vec![],
+            std::iter::empty::<(usize, StreamElement<i32>)>(),
+        ),
+        Err(StreamBuildError::WatermarkValve(
+            flink_rs_streaming::WatermarkValveError::EmptyInputChannel { channel_index: 0 }
+        ))
+    ));
+    assert!(matches!(
+        environment.from_subpartitioned_elements::<i32, _>(
+            vec![2, 2],
+            std::iter::empty::<(usize, StreamElement<i32>)>(),
+        ),
+        Err(StreamBuildError::WatermarkValve(
+            flink_rs_streaming::WatermarkValveError::DuplicateSubpartitionIndex {
+                channel_index: 0,
+                subpartition_index: 2
+            }
+        ))
+    ));
+    assert!(matches!(
+        environment.from_subpartitioned_elements(
+            vec![2, 7],
+            [(3, StreamElement::Record(StreamRecord::new(1)))],
+        ),
+        Err(StreamBuildError::WatermarkValve(
+            flink_rs_streaming::WatermarkValveError::InvalidSubpartitionIndex {
+                channel_index: 0,
+                subpartition_index: 3
+            }
+        ))
+    ));
+    let status_source = environment
+        .from_subpartitioned_elements::<i32, _>(
+            vec![2, 7],
+            [(2, StreamElement::WatermarkStatus(WatermarkStatus::Idle))],
+        )
+        .unwrap();
+    status_source.collect();
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            operator,
+            message,
+            ..
+        }) if operator == "CollectionSource"
+            && message.contains("watermark status events are unsupported")
+    ));
+}
+
+#[test]
+fn single_subpartition_source_keeps_watermark_status_support() {
+    let environment = ExecutionEnvironment::new();
+    let source = environment
+        .from_subpartitioned_elements(
+            vec![9],
+            [
+                (
+                    9,
+                    StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+                ),
+                (9, StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+                (9, StreamElement::Watermark(Watermark::new(20))),
+            ],
+        )
+        .unwrap();
+    let collected = source
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
     );
 }
 

@@ -18,7 +18,8 @@ behavior, not just a similarly named API.
 - [x] Tumbling-window staggering with aligned, random, and natural policies
 - [x] Source idleness detection for watermark generators
 - [x] Core watermark aggregation for multiple subpartitions per input channel
-- [ ] Runtime routing for physical input subpartitions
+- [x] Bounded-source routing for physical input subpartitions through the
+      watermark valve
 - [x] Default event-time triggers and keyed window state for tumbling/sliding
       reductions, allowed lateness, cleanup, late refiring, and typed late-data
       side outputs

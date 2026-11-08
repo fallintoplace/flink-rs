@@ -275,7 +275,7 @@ fn run_source(
     node: &OperatorNode,
     source: &crate::graph::SourceFn,
 ) -> Result<Vec<RuntimeEvent>, ExecutionError> {
-    callback(node, OperatorStage::Process, None, || Ok(source()))
+    callback(node, OperatorStage::Process, None, || source())
 }
 
 fn run_map(
@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn map_preserves_latency_and_record_attribute_events() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let mapped = builder.add_map::<i32, i32>(
             source,
             Arc::new(|record| {
@@ -656,8 +656,8 @@ mod tests {
     #[test]
     fn union_forwards_latency_markers_and_combines_backlog_attributes() {
         let mut builder = GraphBuilder::new();
-        let left = builder.add_source::<i32>("left", Arc::new(Vec::new));
-        let right = builder.add_source::<i32>("right", Arc::new(Vec::new));
+        let left = builder.add_source::<i32>("left", Arc::new(|| Ok(Vec::new())));
+        let right = builder.add_source::<i32>("right", Arc::new(|| Ok(Vec::new())));
         let union = builder.add_union::<i32>(vec![left, right]);
         builder.add_sink::<i32>(
             union,

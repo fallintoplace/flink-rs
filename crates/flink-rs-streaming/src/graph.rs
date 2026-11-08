@@ -49,7 +49,7 @@ impl OperatorOutput {
     }
 }
 
-pub(crate) type SourceFn = Arc<dyn Fn() -> Vec<RuntimeEvent> + Send + Sync>;
+pub(crate) type SourceFn = Arc<dyn Fn() -> Result<Vec<RuntimeEvent>, String> + Send + Sync>;
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn graph_without_a_sink_is_rejected() {
         let mut builder = GraphBuilder::new();
-        builder.add_source::<i32>("source", Arc::new(Vec::new));
+        builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
 
         assert_eq!(validation_error(&builder), GraphValidationError::NoSinks);
     }
@@ -861,7 +861,7 @@ mod tests {
     #[test]
     fn graph_without_a_source_on_the_sink_path_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let union = builder.add_union::<i32>(vec![source, source]);
         no_op_sink::<i32>(&mut builder, union);
         builder.nodes[union.index()].parents = vec![union, union];
@@ -872,7 +872,7 @@ mod tests {
     #[test]
     fn graph_with_a_cycle_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let union = builder.add_union::<i32>(vec![source, source]);
         let map = builder.add_map::<i32, i32>(union, Arc::new(|_| Ok(Arc::new(0_i32))));
         no_op_sink::<i32>(&mut builder, map);
@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn graph_with_an_invalid_input_arity_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let map = builder.add_map::<i32, i64>(source, Arc::new(|_| Ok(Arc::new(0_i64))));
         no_op_sink::<i64>(&mut builder, map);
         builder.nodes[map.index()].parents.clear();
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn graph_with_a_missing_input_node_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let sink = no_op_sink::<i32>(&mut builder, source);
         builder.nodes[sink.index()].parents[0] = StreamNodeId(usize::MAX);
 
@@ -918,7 +918,7 @@ mod tests {
     #[test]
     fn graph_with_a_mismatched_input_type_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
         no_op_sink::<i32>(&mut builder, filter);
         builder.nodes[filter.index()].input_type_ids[0] = TypeId::of::<String>();
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn graph_with_inconsistent_type_metadata_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let sink = no_op_sink::<i32>(&mut builder, source);
         builder.nodes[sink.index()].descriptor.input_types.clear();
 
@@ -951,7 +951,7 @@ mod tests {
     #[test]
     fn graph_with_an_inconsistent_type_name_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
         no_op_sink::<i32>(&mut builder, filter);
         builder.nodes[filter.index()].descriptor.input_types[0] = type_name::<String>();
@@ -970,7 +970,7 @@ mod tests {
     #[test]
     fn graph_with_a_node_id_mismatch_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
         no_op_sink::<i32>(&mut builder, filter);
         builder.nodes[filter.index()].descriptor.id = StreamNodeId(99);
@@ -987,7 +987,7 @@ mod tests {
     #[test]
     fn graph_with_a_mismatched_operator_implementation_is_rejected() {
         let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(Vec::new));
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
         let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
         no_op_sink::<i32>(&mut builder, filter);
         builder.nodes[filter.index()].operator = Operator::Map(Arc::new(|_| Ok(Arc::new(2_i32))));

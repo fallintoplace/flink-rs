@@ -20,6 +20,9 @@ sinks, a validated execution plan, and a synchronous local executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
 watermarks, and idle/active status changes.
 Bounded sources reactivate before completion and emit a final `MAX` watermark.
+Use `from_subpartitioned_elements` when one bounded input channel carries
+multiple physical subpartitions; pair each element with its subpartition index
+so the runtime can combine their watermarks before forwarding them.
 Transformations preserve control events and record timestamps; unions merge
 inputs in round-robin order, advance watermarks across active inputs, and combine
 backlog attributes so any backlogged input marks the output as backlogged.
