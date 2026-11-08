@@ -15,15 +15,20 @@ behavior, not just a similarly named API.
 - [x] Negative timestamp, boundary, fan-out, and integer-overflow handling
 - [ ] Latency markers, record attributes, and tumbling-window staggering
 - [ ] Source idleness detection and multi-subpartition input handling
-- [ ] Event-time timers, triggers, late data, and window state
+- [x] Default event-time triggers and keyed window state for tumbling/sliding
+      reductions, including zero-lateness late-record dropping
+- [ ] Allowed lateness, late-data side outputs, custom triggers, and merging
+      windows
 
 ## DataStream API and execution
 
-- [x] Bounded collection and timestamped-record sources; typed map, try-map,
-      flat-map, filter, union, and sinks
+- [x] Bounded collection and event sources; typed map, try-map, flat-map,
+      filter, union, and sinks
 - [x] Validated sink-reachable stream graph and deterministic execution plan
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
 - [x] Local key selection and per-key reductions that emit on each input
+- [x] Watermark/status propagation through transforms, round-robin union with
+      multi-input watermark alignment, and keyed event-time window reductions
 - [ ] Physical key partitioning, side outputs, rich transforms, value
       serializers, and task-edge copy semantics
 - [ ] Operator lifecycle for every transform, task chaining, and incremental

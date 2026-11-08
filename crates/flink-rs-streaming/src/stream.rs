@@ -9,12 +9,15 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use flink_rs_core::StreamRecord;
+use flink_rs_core::{
+    SlidingEventTimeWindows, StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
+    Watermark, WatermarkStatus, WindowError,
+};
 
 use crate::ExecutionPlan;
 use crate::graph::{
-    BatchError, BatchFn, FilterFn, FlatMapFn, GraphBuilder, MapFn, RuntimeRecord, SharedValue,
-    SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
+    BatchError, BatchFn, FilterFn, FlatMapFn, GraphBuilder, MapFn, RuntimeEvent, RuntimeRecord,
+    SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
@@ -52,7 +55,7 @@ impl ExecutionEnvironment {
     {
         let records = values
             .into_iter()
-            .map(|value| RuntimeRecord::new(Arc::new(value), None))
+            .map(|value| RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), None)))
             .collect::<Vec<_>>();
         self.add_collection_source(records)
     }
@@ -67,19 +70,47 @@ impl ExecutionEnvironment {
             .into_iter()
             .map(|record| {
                 let timestamp = record.timestamp();
-                RuntimeRecord::new(Arc::new(record.into_value()), timestamp)
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(record.into_value()), timestamp))
             })
             .collect::<Vec<_>>();
         self.add_collection_source(records)
     }
 
-    fn add_collection_source<T>(&self, records: Vec<RuntimeRecord>) -> DataStream<T>
+    /// Creates a bounded source from records and explicit event-time controls.
+    ///
+    /// A final `MAX` watermark is emitted when the bounded source completes.
+    /// An idle source is reactivated first, matching Flink's bounded source
+    /// completion behavior. Watermarks emitted while the source is idle are
+    /// ignored, and repeated status changes are deduplicated.
+    pub fn from_elements<T, I>(&self, elements: I) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+        I: IntoIterator<Item = StreamElement<T>>,
+    {
+        let events = elements
+            .into_iter()
+            .map(|element| match element {
+                StreamElement::Record(record) => {
+                    let timestamp = record.timestamp();
+                    RuntimeEvent::Record(RuntimeRecord::new(
+                        Arc::new(record.into_value()),
+                        timestamp,
+                    ))
+                }
+                StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
+                StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
+            })
+            .collect::<Vec<_>>();
+        self.add_collection_source(events)
+    }
+
+    fn add_collection_source<T>(&self, events: Vec<RuntimeEvent>) -> DataStream<T>
     where
         T: Send + Sync + 'static,
     {
-        let records = Arc::new(records);
-        let source_records = Arc::clone(&records);
-        let source: SourceFn = Arc::new(move || source_records.as_ref().clone());
+        let events = Arc::new(finish_bounded_source(events));
+        let source_events = Arc::clone(&events);
+        let source: SourceFn = Arc::new(move || source_events.as_ref().clone());
         let node_id = self
             .lock_graph()
             .add_source::<T>("CollectionSource", source);
@@ -118,6 +149,29 @@ impl ExecutionEnvironment {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
+    let mut status = WatermarkStatus::Active;
+    let mut output = Vec::with_capacity(events.len() + 2);
+    for event in events {
+        match event {
+            RuntimeEvent::Record(_) => output.push(event),
+            RuntimeEvent::Watermark(_) if status.is_idle() => {}
+            RuntimeEvent::Watermark(_) => output.push(event),
+            RuntimeEvent::WatermarkStatus(next_status) if status != next_status => {
+                status = next_status;
+                output.push(RuntimeEvent::WatermarkStatus(next_status));
+            }
+            RuntimeEvent::WatermarkStatus(_) => {}
+        }
+    }
+
+    if status.is_idle() {
+        output.push(RuntimeEvent::WatermarkStatus(WatermarkStatus::Active));
+    }
+    output.push(RuntimeEvent::Watermark(Watermark::MAX));
+    output
 }
 
 /// A typed handle to one node in a stream execution environment.
@@ -251,9 +305,10 @@ where
 
     /// Merges this stream with streams from the same environment.
     ///
-    /// The runtime emits records in the order of the streams passed to this
-    /// method. The source stream is first. Passing no other streams returns a
-    /// clone of this handle without adding a graph node.
+    /// The local runtime merges input events in deterministic round-robin
+    /// order and combines watermarks across active inputs. The source stream
+    /// is first. Passing no other streams returns a clone of this handle
+    /// without adding a graph node.
     pub fn union<I>(&self, others: I) -> Result<DataStream<T>, StreamBuildError>
     where
         I: IntoIterator<Item = DataStream<T>>,
@@ -509,10 +564,15 @@ where
         F: Fn(&T, &T) -> Result<T, E> + Send + Sync + 'static,
         E: fmt::Display,
     {
-        let reduce: BatchFn = Arc::new(move |records| {
+        let reduce: BatchFn = Arc::new(move |events| {
             let mut state = HashMap::<K, Arc<T>>::new();
-            let mut output = Vec::with_capacity(records.len());
-            for (record_index, record) in records.iter().enumerate() {
+            let mut output = Vec::with_capacity(events.len());
+            let mut record_index = 0;
+            for event in events {
+                let RuntimeEvent::Record(record) = event else {
+                    output.push(event.clone());
+                    continue;
+                };
                 let keyed = record
                     .value
                     .as_ref()
@@ -539,7 +599,11 @@ where
                         aggregate
                     }
                 };
-                output.push(RuntimeRecord::new(aggregate, record.timestamp));
+                output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                    aggregate,
+                    record.timestamp,
+                )));
+                record_index += 1;
             }
             Ok(output)
         });
@@ -548,6 +612,180 @@ where
             .environment
             .lock_graph()
             .add_reduce::<KeyedValue<K, T>, T>(
+                self.stream.node_id,
+                type_name::<KeyedStream<K, T>>(),
+                reduce,
+            );
+        self.stream.stream_for_node(node_id)
+    }
+
+    /// Groups keyed records into event-time windows.
+    pub fn window<A>(&self, assigner: A) -> WindowedStream<K, T, A>
+    where
+        A: EventTimeWindowAssigner,
+    {
+        WindowedStream {
+            stream: self.stream.clone(),
+            assigner: Arc::new(assigner),
+            key_type: PhantomData,
+        }
+    }
+}
+
+/// Assigns a record timestamp to one or more event-time windows.
+pub trait EventTimeWindowAssigner: Send + Sync + 'static {
+    /// Returns all windows containing the timestamp, or a timestamp/bounds error.
+    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError>;
+}
+
+impl EventTimeWindowAssigner for TumblingEventTimeWindows {
+    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_window(timestamp).map(|window| vec![window])
+    }
+}
+
+impl EventTimeWindowAssigner for SlidingEventTimeWindows {
+    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
+        SlidingEventTimeWindows::assign_windows(*self, timestamp)
+    }
+}
+
+/// A keyed stream after event-time window assignment has been configured.
+pub struct WindowedStream<K, T, A> {
+    stream: DataStream<KeyedValue<K, T>>,
+    assigner: Arc<A>,
+    key_type: PhantomData<fn() -> K>,
+}
+
+struct WindowAccumulator<T> {
+    value: Arc<T>,
+    insertion_order: usize,
+}
+
+impl<K, T, A> WindowedStream<K, T, A>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    A: EventTimeWindowAssigner,
+{
+    /// Reduces each key and event-time window, emitting one result when its
+    /// end is reached by a watermark. Window state is local to one execution.
+    pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
+    where
+        F: Fn(&T, &T) -> T + Send + Sync + 'static,
+    {
+        self.try_reduce(move |previous, current| Ok::<T, Infallible>(reducer(previous, current)))
+    }
+
+    /// Fallibly reduces each key and event-time window.
+    ///
+    /// With the default zero allowed lateness, records assigned to windows
+    /// whose maximum timestamp has already been reached are dropped. For
+    /// sliding windows, a record can still update a later, unexpired window.
+    pub fn try_reduce<F, E>(&self, reducer: F) -> DataStream<T>
+    where
+        F: Fn(&T, &T) -> Result<T, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        let assigner = Arc::clone(&self.assigner);
+        let reduce: BatchFn = Arc::new(move |events| {
+            let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<T>>::new();
+            let mut output = Vec::new();
+            let mut current_watermark = i64::MIN;
+            let mut insertion_order = 0usize;
+            let mut record_index = 0usize;
+
+            for event in events {
+                match event {
+                    RuntimeEvent::Record(record) => {
+                        let keyed = record
+                            .value
+                            .as_ref()
+                            .downcast_ref::<KeyedValue<K, T>>()
+                            .ok_or_else(|| BatchError {
+                                record_index: Some(record_index),
+                                message: "runtime value does not match keyed stream type"
+                                    .to_owned(),
+                            })?;
+                        let windows =
+                            assigner.assign_windows(record.timestamp).map_err(|error| {
+                                BatchError {
+                                    record_index: Some(record_index),
+                                    message: error.to_string(),
+                                }
+                            })?;
+                        for window in windows {
+                            if window.max_timestamp() <= current_watermark {
+                                continue;
+                            }
+                            let key = (keyed.key.clone(), window);
+                            if let Some(previous) = state.get_mut(&key) {
+                                previous.value = Arc::new(
+                                    reducer(previous.value.as_ref(), keyed.value.as_ref())
+                                        .map_err(|error| BatchError {
+                                            record_index: Some(record_index),
+                                            message: error.to_string(),
+                                        })?,
+                                );
+                            } else {
+                                state.insert(
+                                    key,
+                                    WindowAccumulator {
+                                        value: Arc::clone(&keyed.value),
+                                        insertion_order,
+                                    },
+                                );
+                                insertion_order =
+                                    insertion_order.checked_add(1).ok_or_else(|| BatchError {
+                                        record_index: Some(record_index),
+                                        message: "window insertion order overflowed".to_owned(),
+                                    })?;
+                            }
+                        }
+                        record_index += 1;
+                    }
+                    RuntimeEvent::Watermark(watermark) => {
+                        let timestamp = watermark.timestamp();
+                        if timestamp > current_watermark {
+                            current_watermark = timestamp;
+                            let mut due = state
+                                .iter()
+                                .filter(|((_, window), _)| {
+                                    window.max_timestamp() <= current_watermark
+                                })
+                                .map(|((key, window), accumulator)| {
+                                    (
+                                        window.max_timestamp(),
+                                        accumulator.insertion_order,
+                                        key.clone(),
+                                        *window,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            due.sort_by_key(|(max_timestamp, order, _, _)| {
+                                (*max_timestamp, *order)
+                            });
+                            for (max_timestamp, _, key, window) in due {
+                                if let Some(accumulator) = state.remove(&(key, window)) {
+                                    output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                                        accumulator.value,
+                                        Some(max_timestamp),
+                                    )));
+                                }
+                            }
+                            output.push(event.clone());
+                        }
+                    }
+                    RuntimeEvent::WatermarkStatus(_) => output.push(event.clone()),
+                }
+            }
+            Ok(output)
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_window_reduce::<KeyedValue<K, T>, T>(
                 self.stream.node_id,
                 type_name::<KeyedStream<K, T>>(),
                 reduce,

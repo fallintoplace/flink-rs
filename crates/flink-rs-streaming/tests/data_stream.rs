@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use flink_rs_core::StreamRecord;
 use flink_rs_streaming::{
     ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, SinkFunction,
-    StreamNodeKind,
+    SlidingEventTimeWindows, StreamElement, StreamNodeKind, StreamRecord, TumblingEventTimeWindows,
+    Watermark, WatermarkStatus,
 };
 
 #[test]
@@ -98,7 +98,7 @@ fn timestamp_aware_sink_receives_missing_timestamp_as_none() {
 }
 
 #[test]
-fn union_merges_streams_in_argument_order_and_keeps_timestamps() {
+fn union_round_robins_inputs_and_keeps_timestamps() {
     let environment = ExecutionEnvironment::new();
     let first = environment.from_records([StreamRecord::with_timestamp("first", 1)]);
     let second = environment.from_records([StreamRecord::with_timestamp("second", 2)]);
@@ -128,7 +128,7 @@ fn union_with_a_repeated_input_duplicates_its_records() {
 
     environment.execute().unwrap();
 
-    assert_eq!(collected.values().unwrap(), vec![7, 8, 7, 8, 7, 8]);
+    assert_eq!(collected.values().unwrap(), vec![7, 7, 7, 8, 8, 8]);
 }
 
 #[test]
@@ -656,4 +656,406 @@ fn one_environment_rejects_overlapping_executions() {
     ));
     release.wait();
     assert!(background.join().unwrap().is_ok());
+}
+
+#[test]
+fn bounded_sources_emit_a_final_watermark_and_fire_tumbling_windows() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 9),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+}
+
+#[test]
+fn controls_pass_through_map_filter_flat_map_key_by_and_keyed_reduce() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 9)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 100), 5)),
+        ])
+        .map(|value| *value)
+        .filter(|_| true)
+        .flat_map(|value| [*value])
+        .key_by(|(key, _)| *key)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1), 9)]
+    );
+    assert!(
+        report
+            .plan()
+            .graph()
+            .nodes()
+            .iter()
+            .any(|node| node.kind() == StreamNodeKind::WindowReduce)
+    );
+}
+
+#[test]
+fn windows_fire_at_max_timestamp_and_drop_records_that_are_already_late() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+            StreamElement::Watermark(Watermark::new(8)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 8)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 100), 8)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+}
+
+#[test]
+fn sliding_windows_keep_late_records_for_unexpired_assignments() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 7)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 10), 8)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(SlidingEventTimeWindows::new(10, 5, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 9),
+            StreamRecord::with_timestamp(('x', 11), 14),
+        ]
+    );
+}
+
+#[test]
+fn union_waits_for_every_active_input_before_firing_windows() {
+    let environment = ExecutionEnvironment::new();
+    let left = environment.from_elements([
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+        StreamElement::Watermark(Watermark::new(9)),
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 3)),
+        StreamElement::Watermark(Watermark::new(19)),
+    ]);
+    let right = environment.from_elements([
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 2)),
+        StreamElement::Watermark(Watermark::new(4)),
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 4), 11)),
+        StreamElement::Watermark(Watermark::new(19)),
+    ]);
+    let collected = left
+        .union([right])
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 6), 9),
+            StreamRecord::with_timestamp(('x', 4), 19),
+        ]
+    );
+}
+
+#[test]
+fn idle_union_input_does_not_hold_back_window_firing() {
+    let environment = ExecutionEnvironment::new();
+    let idle = environment.from_elements([
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+        StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+    ]);
+    let active = environment.from_elements([
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 2)),
+        StreamElement::Watermark(Watermark::new(9)),
+    ]);
+    let collected = idle
+        .union([active])
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 9)]
+    );
+}
+
+#[test]
+fn source_ignores_watermarks_while_idle_and_reactivates_before_completion() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::WatermarkStatus(WatermarkStatus::Active),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 8)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 9)]
+    );
+}
+
+#[test]
+fn tumbling_window_boundaries_and_negative_timestamps_sort_by_timer_time() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 10),
+            StreamRecord::with_timestamp(('x', 2), -1),
+            StreamRecord::with_timestamp(('x', 3), 9),
+            StreamRecord::with_timestamp(('x', 4), 0),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), -1),
+            StreamRecord::with_timestamp(('x', 7), 9),
+            StreamRecord::with_timestamp(('x', 1), 19),
+        ]
+    );
+}
+
+#[test]
+fn tumbling_windows_apply_nonzero_offset_to_boundaries() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 11),
+            StreamRecord::with_timestamp(('x', 2), 12),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 2).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 11),
+            StreamRecord::with_timestamp(('x', 2), 21),
+        ]
+    );
+}
+
+#[test]
+fn sliding_assigner_can_emit_no_window_when_size_is_smaller_than_slide() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 1),
+            StreamRecord::with_timestamp(('x', 100), 6),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(SlidingEventTimeWindows::new(5, 10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1), 4)]
+    );
+}
+
+#[test]
+fn window_results_use_first_seen_key_order_for_equal_timers() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('b', 2), 1),
+            StreamRecord::with_timestamp(('a', 3), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('b', 2), 9),
+            StreamRecord::with_timestamp(('a', 3), 9),
+        ]
+    );
+}
+
+#[test]
+fn event_time_window_errors_report_missing_sentinel_and_overflow_timestamps() {
+    let cases = [None, Some(i64::MIN), Some(i64::MAX)];
+    for timestamp in cases {
+        let environment = ExecutionEnvironment::new();
+        let record = match timestamp {
+            Some(timestamp) => StreamRecord::with_timestamp(('x', 1), timestamp),
+            None => StreamRecord::new(('x', 1)),
+        };
+        let keyed = environment
+            .from_records([record])
+            .key_by(|(key, _)| *key)
+            .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+            .reduce(|previous, _| *previous);
+        let window_node = keyed.node_id();
+        keyed.collect();
+
+        assert!(matches!(
+            environment.execute(),
+            Err(ExecutionError::OperatorFailed {
+                node_id,
+                record_index: Some(0),
+                ..
+            }) if node_id == window_node
+        ));
+    }
+}
+
+#[test]
+fn empty_window_input_emits_no_results_and_repeated_execution_resets_state() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+    environment.execute().unwrap();
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+
+    let empty = ExecutionEnvironment::new();
+    let no_windows = empty
+        .from_records::<(char, i32), _>([])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, _| *previous)
+        .collect();
+    empty.execute().unwrap();
+    assert!(no_windows.values().unwrap().is_empty());
+}
+
+#[test]
+fn fallible_window_reducer_reports_record_index_across_watermarks() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', i32::MAX), 1)),
+            StreamElement::Watermark(Watermark::new(5)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .try_reduce(|previous, current| {
+            previous
+                .1
+                .checked_add(current.1)
+                .map(|sum| (previous.0, sum))
+                .ok_or("sum overflow")
+        });
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == window_node && message == "sum overflow"
+    ));
+}
+
+#[test]
+fn control_events_do_not_count_as_records_in_node_metrics() {
+    let environment = ExecutionEnvironment::new();
+    let source = environment.from_elements([
+        StreamElement::Record(StreamRecord::with_timestamp(7, 1)),
+        StreamElement::Watermark(Watermark::new(1)),
+        StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+    ]);
+    let source_node = source.node_id();
+    let mapped = source.map(|value| value * 2);
+    let mapped_node = mapped.node_id();
+    let collected = mapped.collect();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![14]);
+    assert_eq!(report.metrics_for(source_node).unwrap().records_out(), 1);
+    assert_eq!(report.metrics_for(mapped_node).unwrap().records_in(), 1);
+    assert_eq!(report.metrics_for(mapped_node).unwrap().records_out(), 1);
 }

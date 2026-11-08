@@ -13,13 +13,20 @@ and aligned tumbling and sliding event-time window assigners. Window assignment
 follows Flink's offset and negative-timestamp semantics, with checked errors at
 integer boundaries.
 
-`flink-rs-streaming` provides typed bounded collection sources, `map`,
-`try_map`, `flat_map`, `filter`, `key_by`, per-key `reduce`, `union`, sinks, a
-validated execution plan, and a synchronous local executor. Keyed reductions
-emit an updated aggregate for each input record. Record timestamps survive
-transformations, and multiple branches share each upstream result.
-Transformation callbacks should treat values as immutable, including values
-with interior mutability.
+`flink-rs-streaming` provides typed bounded collection and event sources,
+`map`, `try_map`, `flat_map`, `filter`, `key_by`, per-key `reduce`, `union`,
+sinks, a validated execution plan, and a synchronous local executor. Use
+`from_elements` to supply records, watermarks, and idle/active status changes.
+Bounded sources reactivate before completion and emit a final `MAX` watermark.
+Transformations preserve control events and record timestamps; unions merge
+inputs in round-robin order and advance watermarks across active inputs.
+
+Keyed streams support tumbling and sliding event-time window reductions.
+Windows fire when their maximum timestamp is reached, and their output records
+use that timestamp. The current window operator uses zero allowed lateness, so
+it drops records assigned to windows that have already fired. Transformation
+callbacks should treat values as immutable, including values with interior
+mutability.
 
 ```rust
 use flink_rs_streaming::ExecutionEnvironment;
@@ -38,9 +45,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Event-time windows use the same bounded executor:
+
+```rust
+use flink_rs_streaming::{ExecutionEnvironment, StreamRecord, TumblingEventTimeWindows};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(("shop-1", 2), 1_000),
+            StreamRecord::with_timestamp(("shop-1", 3), 1_500),
+        ])
+        .key_by(|(shop, _)| *shop)
+        .window(TumblingEventTimeWindows::new(1_000, 0)?)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute()?;
+    assert_eq!(
+        result.values()?,
+        vec![StreamRecord::with_timestamp(("shop-1", 5), 1_999)]
+    );
+    Ok(())
+}
+```
+
 The local executor keeps bounded edge outputs in memory and runs one job at a
 time per environment. It does not provide parallel execution, unbounded
-sources, durable keyed state, checkpointing, or distributed scheduling yet.
+sources, allowed lateness, side outputs, durable keyed state, checkpointing, or
+distributed scheduling yet.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

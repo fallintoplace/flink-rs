@@ -7,12 +7,16 @@ mod graph;
 mod runtime;
 mod stream;
 
+pub use flink_rs_core::{
+    SlidingEventTimeWindows, StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
+    Watermark, WatermarkStatus, WindowError,
+};
 pub use graph::{
     ExecutionPlan, GraphValidationError, StreamEdge, StreamGraph, StreamNode, StreamNodeId,
     StreamNodeKind,
 };
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
-    CollectionError, CollectionHandle, DataStream, DataStreamSink, ExecutionEnvironment,
-    KeyedStream, SinkFunction, StreamBuildError,
+    CollectionError, CollectionHandle, DataStream, DataStreamSink, EventTimeWindowAssigner,
+    ExecutionEnvironment, KeyedStream, SinkFunction, StreamBuildError, WindowedStream,
 };

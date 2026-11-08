@@ -5,7 +5,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::graph::{BatchFn, ExecutableGraph, Operator, OperatorNode, RuntimeRecord, StreamNodeId};
+use flink_rs_core::{StatusWatermarkValve, Watermark, WatermarkStatus, WatermarkValveOutput};
+
+use crate::graph::{
+    BatchFn, ExecutableGraph, Operator, OperatorNode, RuntimeEvent, RuntimeRecord, StreamNodeId,
+};
 use crate::{ExecutionPlan, GraphValidationError};
 
 /// The lifecycle stage in which a local operator failed.
@@ -63,6 +67,13 @@ pub enum ExecutionError {
         /// The node whose input count overflowed.
         node_id: StreamNodeId,
     },
+    /// A multi-input watermark valve rejected an input event.
+    WatermarkValveFailed {
+        /// The union node whose input was rejected.
+        node_id: StreamNodeId,
+        /// The valve error.
+        message: String,
+    },
 }
 
 impl fmt::Display for ExecutionError {
@@ -98,6 +109,12 @@ impl fmt::Display for ExecutionError {
             Self::RecordCountOverflow { node_id } => {
                 write!(formatter, "input record count overflowed at node {node_id}")
             }
+            Self::WatermarkValveFailed { node_id, message } => {
+                write!(
+                    formatter,
+                    "watermark valve at node {node_id} failed: {message}"
+                )
+            }
         }
     }
 }
@@ -110,7 +127,8 @@ impl std::error::Error for ExecutionError {
             | Self::ExecutionLockPoisoned
             | Self::OperatorFailed { .. }
             | Self::MissingInput { .. }
-            | Self::RecordCountOverflow { .. } => None,
+            | Self::RecordCountOverflow { .. }
+            | Self::WatermarkValveFailed { .. } => None,
         }
     }
 }
@@ -175,7 +193,7 @@ impl ExecutionReport {
 
 pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
     let ExecutableGraph { plan, nodes } = graph;
-    let mut outputs = HashMap::<StreamNodeId, Vec<RuntimeRecord>>::with_capacity(nodes.len());
+    let mut outputs = HashMap::<StreamNodeId, Vec<RuntimeEvent>>::with_capacity(nodes.len());
     let mut metrics = Vec::with_capacity(plan.topological_order().len());
 
     for node_id in plan.topological_order() {
@@ -194,7 +212,9 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
             .collect::<Result<Vec<_>, _>>()?;
         let records_in = input_outputs
             .iter()
-            .try_fold(0usize, |total, records| total.checked_add(records.len()))
+            .try_fold(0usize, |total, events| {
+                total.checked_add(record_count(events))
+            })
             .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?;
 
         let output = match &node.operator {
@@ -203,10 +223,7 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
             Operator::FlatMap(mapper) => run_flat_map(node, input_outputs[0], mapper)?,
             Operator::Filter(predicate) => run_filter(node, input_outputs[0], predicate)?,
             Operator::Reduce(reducer) => run_batch(node, input_outputs[0], reducer)?,
-            Operator::Union => input_outputs
-                .into_iter()
-                .flat_map(|records| records.iter().cloned())
-                .collect(),
+            Operator::Union => run_union(node, &input_outputs)?,
             Operator::Sink {
                 open,
                 invoke,
@@ -220,7 +237,7 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
         metrics.push(NodeMetrics {
             node_id: *node_id,
             records_in,
-            records_out: output.len(),
+            records_out: record_count(&output),
         });
         outputs.insert(*node_id, output);
     }
@@ -234,58 +251,84 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
 fn run_source(
     node: &OperatorNode,
     source: &crate::graph::SourceFn,
-) -> Result<Vec<RuntimeRecord>, ExecutionError> {
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     callback(node, OperatorStage::Process, None, || Ok(source()))
 }
 
 fn run_map(
     node: &OperatorNode,
-    input: &[RuntimeRecord],
+    input: &[RuntimeEvent],
     mapper: &crate::graph::MapFn,
-) -> Result<Vec<RuntimeRecord>, ExecutionError> {
-    input
-        .iter()
-        .enumerate()
-        .map(|(record_index, record)| {
-            let value = callback(node, OperatorStage::Process, Some(record_index), || {
-                mapper(record)
-            })?;
-            Ok(RuntimeRecord::new(value, record.timestamp))
-        })
-        .collect()
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut record_index = 0;
+    for event in input {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let value = callback(node, OperatorStage::Process, Some(record_index), || {
+                    mapper(record)
+                })?;
+                output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                    value,
+                    record.timestamp,
+                )));
+                record_index += 1;
+            }
+            RuntimeEvent::Watermark(_) | RuntimeEvent::WatermarkStatus(_) => {
+                output.push(event.clone());
+            }
+        }
+    }
+    Ok(output)
 }
 
 fn run_flat_map(
     node: &OperatorNode,
-    input: &[RuntimeRecord],
+    input: &[RuntimeEvent],
     mapper: &crate::graph::FlatMapFn,
-) -> Result<Vec<RuntimeRecord>, ExecutionError> {
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     let mut output = Vec::new();
-    for (record_index, record) in input.iter().enumerate() {
-        let values = callback(node, OperatorStage::Process, Some(record_index), || {
-            mapper(record)
-        })?;
-        output.extend(
-            values
-                .into_iter()
-                .map(|value| RuntimeRecord::new(value, record.timestamp)),
-        );
+    let mut record_index = 0;
+    for event in input {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let values = callback(node, OperatorStage::Process, Some(record_index), || {
+                    mapper(record)
+                })?;
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
+                }));
+                record_index += 1;
+            }
+            RuntimeEvent::Watermark(_) | RuntimeEvent::WatermarkStatus(_) => {
+                output.push(event.clone());
+            }
+        }
     }
     Ok(output)
 }
 
 fn run_filter(
     node: &OperatorNode,
-    input: &[RuntimeRecord],
+    input: &[RuntimeEvent],
     predicate: &crate::graph::FilterFn,
-) -> Result<Vec<RuntimeRecord>, ExecutionError> {
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     let mut output = Vec::new();
-    for (record_index, record) in input.iter().enumerate() {
-        let keep = callback(node, OperatorStage::Process, Some(record_index), || {
-            predicate(record)
-        })?;
-        if keep {
-            output.push(record.clone());
+    let mut record_index = 0;
+    for event in input {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let keep = callback(node, OperatorStage::Process, Some(record_index), || {
+                    predicate(record)
+                })?;
+                if keep {
+                    output.push(event.clone());
+                }
+                record_index += 1;
+            }
+            RuntimeEvent::Watermark(_) | RuntimeEvent::WatermarkStatus(_) => {
+                output.push(event.clone());
+            }
         }
     }
     Ok(output)
@@ -293,9 +336,9 @@ fn run_filter(
 
 fn run_batch(
     node: &OperatorNode,
-    input: &[RuntimeRecord],
+    input: &[RuntimeEvent],
     operation: &BatchFn,
-) -> Result<Vec<RuntimeRecord>, ExecutionError> {
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     match catch_unwind(AssertUnwindSafe(|| operation(input))) {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(ExecutionError::OperatorFailed {
@@ -317,7 +360,7 @@ fn run_batch(
 
 fn run_sink(
     node: &OperatorNode,
-    input: &[RuntimeRecord],
+    input: &[RuntimeEvent],
     open: &crate::graph::SinkOpenFn,
     invoke: &crate::graph::SinkFn,
     close: &crate::graph::SinkCloseFn,
@@ -325,7 +368,11 @@ fn run_sink(
     callback(node, OperatorStage::Open, None, || open())?;
 
     let mut process_result = Ok(());
-    for (record_index, record) in input.iter().enumerate() {
+    let mut record_index = 0;
+    for event in input {
+        let RuntimeEvent::Record(record) = event else {
+            continue;
+        };
         match callback(node, OperatorStage::Process, Some(record_index), || {
             invoke(record)
         }) {
@@ -335,10 +382,73 @@ fn run_sink(
                 break;
             }
         }
+        record_index += 1;
     }
 
     let close_result = callback(node, OperatorStage::Close, None, || close());
     process_result.and(close_result)
+}
+
+fn record_count(events: &[RuntimeEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, RuntimeEvent::Record(_)))
+        .count()
+}
+
+fn run_union(
+    node: &OperatorNode,
+    inputs: &[&Vec<RuntimeEvent>],
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let mut positions = vec![0usize; inputs.len()];
+    let mut valve = StatusWatermarkValve::new(inputs.len());
+    let mut output = Vec::new();
+    let mut valve_output = CollectedWatermarks::default();
+
+    loop {
+        let mut advanced = false;
+        for (channel, events) in inputs.iter().enumerate() {
+            let Some(event) = events.get(positions[channel]) else {
+                continue;
+            };
+            positions[channel] += 1;
+            advanced = true;
+            match event {
+                RuntimeEvent::Record(_) => output.push(event.clone()),
+                RuntimeEvent::Watermark(watermark) => valve
+                    .input_watermark(channel, *watermark, &mut valve_output)
+                    .map_err(|error| ExecutionError::WatermarkValveFailed {
+                        node_id: node.descriptor.id,
+                        message: error.to_string(),
+                    })?,
+                RuntimeEvent::WatermarkStatus(status) => valve
+                    .input_watermark_status(channel, *status, &mut valve_output)
+                    .map_err(|error| ExecutionError::WatermarkValveFailed {
+                        node_id: node.descriptor.id,
+                        message: error.to_string(),
+                    })?,
+            }
+            output.append(&mut valve_output.0);
+        }
+        if !advanced {
+            break;
+        }
+    }
+
+    Ok(output)
+}
+
+#[derive(Default)]
+struct CollectedWatermarks(Vec<RuntimeEvent>);
+
+impl WatermarkValveOutput for CollectedWatermarks {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        self.0.push(RuntimeEvent::Watermark(watermark));
+    }
+
+    fn emit_watermark_status(&mut self, status: WatermarkStatus) {
+        self.0.push(RuntimeEvent::WatermarkStatus(status));
+    }
 }
 
 fn callback<T>(

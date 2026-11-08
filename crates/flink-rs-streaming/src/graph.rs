@@ -7,6 +7,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use flink_rs_core::{Watermark, WatermarkStatus};
+
 pub(crate) type SharedValue = Arc<dyn Any + Send + Sync>;
 
 #[derive(Clone)]
@@ -21,13 +23,20 @@ impl RuntimeRecord {
     }
 }
 
-pub(crate) type SourceFn = Arc<dyn Fn() -> Vec<RuntimeRecord> + Send + Sync>;
+#[derive(Clone)]
+pub(crate) enum RuntimeEvent {
+    Record(RuntimeRecord),
+    Watermark(Watermark),
+    WatermarkStatus(WatermarkStatus),
+}
+
+pub(crate) type SourceFn = Arc<dyn Fn() -> Vec<RuntimeEvent> + Send + Sync>;
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
 pub(crate) type BatchFn =
-    Arc<dyn Fn(&[RuntimeRecord]) -> Result<Vec<RuntimeRecord>, BatchError> + Send + Sync>;
+    Arc<dyn Fn(&[RuntimeEvent]) -> Result<Vec<RuntimeEvent>, BatchError> + Send + Sync>;
 pub(crate) struct BatchError {
     pub(crate) record_index: Option<usize>,
     pub(crate) message: String,
@@ -103,6 +112,8 @@ pub enum StreamNodeKind {
     KeyBy,
     /// A stateful per-key reduction.
     Reduce,
+    /// A keyed event-time window reduction.
+    WindowReduce,
     /// A multi-input stream merge.
     Union,
     /// A terminal consumer of records.
@@ -119,6 +130,7 @@ impl StreamNodeKind {
             Self::Filter => "Filter",
             Self::KeyBy => "KeyBy",
             Self::Reduce => "KeyedReduce",
+            Self::WindowReduce => "WindowReduce",
             Self::Union => "Union",
             Self::Sink => "Sink",
         }
@@ -127,9 +139,13 @@ impl StreamNodeKind {
     fn input_arity(self) -> InputArity {
         match self {
             Self::Source => InputArity::Exact(0),
-            Self::Map | Self::FlatMap | Self::Filter | Self::KeyBy | Self::Reduce | Self::Sink => {
-                InputArity::Exact(1)
-            }
+            Self::Map
+            | Self::FlatMap
+            | Self::Filter
+            | Self::KeyBy
+            | Self::Reduce
+            | Self::WindowReduce
+            | Self::Sink => InputArity::Exact(1),
             Self::Union => InputArity::AtLeast(2),
         }
     }
@@ -514,6 +530,24 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_window_reduce<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        input_type_name: &'static str,
+        reducer: BatchFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "WindowReduce".to_owned(),
+            kind: StreamNodeKind::WindowReduce,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![input_type_name],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::Reduce(reducer),
+        })
+    }
+
     pub(crate) fn add_union<T: 'static>(&mut self, parents: Vec<StreamNodeId>) -> StreamNodeId {
         let input_type_ids = vec![TypeId::of::<T>(); parents.len()];
         let input_types = vec![type_name::<T>(); parents.len()];
@@ -748,6 +782,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::Filter, Operator::Filter(_))
             | (StreamNodeKind::KeyBy, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
+            | (StreamNodeKind::WindowReduce, Operator::Reduce(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })
     )
