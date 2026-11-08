@@ -27,7 +27,8 @@ behavior, not just a similarly named API.
 - [x] Custom triggers with per-window state, event-time timers, bounded-input
       processing-time timers, fire/purge results, and session-state merging
 - [x] User-defined pairwise window-merging policies for event-time assigners
-- [ ] Processing-time timers that run while inputs are idle
+- [ ] Processing-time timers that run while inputs are idle (requires incremental
+      source-to-operator execution and timer deadlines in its wait loop)
 
 ## DataStream API and execution
 
