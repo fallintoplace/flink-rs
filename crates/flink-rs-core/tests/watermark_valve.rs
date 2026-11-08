@@ -40,6 +40,19 @@ fn watermark(
     collector.take()
 }
 
+fn subpartition_watermark(
+    valve: &mut StatusWatermarkValve,
+    collector: &mut Collector,
+    channel: usize,
+    subpartition: usize,
+    timestamp: i64,
+) -> Vec<Event> {
+    valve
+        .input_subpartition_watermark(channel, subpartition, Watermark::new(timestamp), collector)
+        .unwrap();
+    collector.take()
+}
+
 fn status(
     valve: &mut StatusWatermarkValve,
     collector: &mut Collector,
@@ -135,6 +148,87 @@ fn multiple_inputs_wait_for_the_slowest_active_channel() {
     assert_eq!(
         watermark(&mut valve, &mut collector, 1, 18),
         watermark_event(17)
+    );
+}
+
+#[test]
+fn shared_input_channels_track_each_subpartition_watermark_independently() {
+    let mut valve = StatusWatermarkValve::with_subpartitions(vec![vec![2, 7], vec![4]]).unwrap();
+    let mut collector = Collector::default();
+
+    assert_eq!(valve.input_channel_count(), 2);
+    assert_eq!(valve.input_subpartition_count(), 3);
+    assert!(subpartition_watermark(&mut valve, &mut collector, 0, 2, 20).is_empty());
+    assert!(subpartition_watermark(&mut valve, &mut collector, 0, 7, 30).is_empty());
+    assert_eq!(
+        subpartition_watermark(&mut valve, &mut collector, 1, 4, 18),
+        watermark_event(18)
+    );
+    assert!(subpartition_watermark(&mut valve, &mut collector, 0, 2, 25).is_empty());
+    assert_eq!(
+        subpartition_watermark(&mut valve, &mut collector, 1, 4, 26),
+        watermark_event(25)
+    );
+    assert_eq!(
+        subpartition_watermark(&mut valve, &mut collector, 0, 7, 24),
+        watermark_event(24)
+    );
+}
+
+#[test]
+fn shared_input_channels_require_subpartition_watermarks_and_reject_statuses() {
+    let mut valve = StatusWatermarkValve::with_subpartitions(vec![vec![2, 7], vec![4]]).unwrap();
+    let mut collector = Collector::default();
+
+    assert_eq!(
+        valve.input_watermark(0, Watermark::new(20), &mut collector),
+        Err(WatermarkValveError::SubpartitionIndexRequired {
+            channel_index: 0,
+            subpartition_count: 2,
+        })
+    );
+    assert_eq!(
+        valve.input_subpartition_watermark(0, 8, Watermark::new(20), &mut collector),
+        Err(WatermarkValveError::InvalidSubpartitionIndex {
+            channel_index: 0,
+            subpartition_index: 8,
+        })
+    );
+    assert_eq!(
+        valve.input_watermark_status(1, WatermarkStatus::Idle, &mut collector),
+        Err(WatermarkValveError::WatermarkStatusUnsupportedForSharedInput)
+    );
+    assert!(collector.0.is_empty());
+}
+
+#[test]
+fn subpartition_configuration_rejects_empty_and_duplicate_indexes() {
+    assert!(matches!(
+        StatusWatermarkValve::with_subpartitions(vec![vec![], vec![3]]),
+        Err(WatermarkValveError::EmptyInputChannel { channel_index: 0 })
+    ));
+    assert!(matches!(
+        StatusWatermarkValve::with_subpartitions(vec![vec![3, 3]]),
+        Err(WatermarkValveError::DuplicateSubpartitionIndex {
+            channel_index: 0,
+            subpartition_index: 3,
+        })
+    ));
+    assert!(StatusWatermarkValve::with_subpartitions(vec![vec![3], vec![3]]).is_ok());
+}
+
+#[test]
+fn single_subpartition_channels_keep_channel_level_apis() {
+    let mut valve = StatusWatermarkValve::with_subpartitions(vec![vec![9]]).unwrap();
+    let mut collector = Collector::default();
+
+    assert_eq!(
+        watermark(&mut valve, &mut collector, 0, 25),
+        watermark_event(25)
+    );
+    assert_eq!(
+        status(&mut valve, &mut collector, 0, WatermarkStatus::Idle),
+        vec![Event::Status(WatermarkStatus::Idle)]
     );
 }
 
