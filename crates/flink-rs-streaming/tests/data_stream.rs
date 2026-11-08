@@ -7,9 +7,148 @@ use std::time::Duration;
 use flink_rs_streaming::{
     EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, GraphValidationError,
     OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows, StreamElement, StreamNodeKind,
-    StreamRecord, TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
-    WindowError,
+    StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows, Watermark,
+    WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
 };
+
+struct EveryTwoElements;
+
+impl WindowTrigger<(char, i32)> for EveryTwoElements {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        let count = context
+            .state::<usize>("count")
+            .map_err(|error| error.to_string())?;
+        *count += 1;
+        Ok(if *count % 2 == 0 {
+            TriggerResult::Fire
+        } else {
+            TriggerResult::Continue
+        })
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+}
+
+struct TimerTrigger {
+    timer_timestamp: i64,
+    register_on_timestamp: Option<i64>,
+    clear_calls: Arc<AtomicUsize>,
+}
+
+impl WindowTrigger<(char, i32)> for TimerTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if self
+            .register_on_timestamp
+            .is_none_or(|expected| timestamp == Some(expected))
+        {
+            context.register_event_time_timer(self.timer_timestamp);
+        }
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        assert!(context.current_watermark() >= timestamp);
+        Ok(if timestamp == self.timer_timestamp {
+            TriggerResult::Fire
+        } else {
+            TriggerResult::Continue
+        })
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        context.delete_event_time_timer(5);
+        self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct PurgeThenFire;
+
+impl WindowTrigger<(char, i32)> for PurgeThenFire {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        let count = context
+            .state::<usize>("count")
+            .map_err(|error| error.to_string())?;
+        *count += 1;
+        Ok(match *count {
+            2 => TriggerResult::Purge,
+            4 => TriggerResult::FireAndPurge,
+            _ => TriggerResult::Continue,
+        })
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+}
+
+struct MismatchedStateTypes;
+
+impl WindowTrigger<(char, i32)> for MismatchedStateTypes {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        context
+            .state::<usize>("shared")
+            .map_err(|error| error.to_string())?;
+        context
+            .state::<String>("shared")
+            .map_err(|error| error.to_string())?;
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+}
 
 #[test]
 fn bounded_source_map_filter_flat_map_and_collect_run_in_order() {
@@ -1441,4 +1580,165 @@ fn dynamic_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
         windows.assign_window(&Duration::from_millis(10), Some(i64::MAX - 9)),
         Err(WindowError::ArithmeticOverflow)
     );
+}
+
+#[test]
+fn custom_count_triggers_keep_state_per_window_and_fire_without_purging() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+            StreamRecord::with_timestamp(('x', 4), 3),
+            StreamRecord::with_timestamp(('x', 5), 4),
+            StreamRecord::with_timestamp(('x', 6), 11),
+            StreamRecord::with_timestamp(('x', 7), 12),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(EveryTwoElements)
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 5), 9),
+            StreamRecord::with_timestamp(('x', 14), 9),
+            StreamRecord::with_timestamp(('x', 13), 19),
+        ]
+    );
+}
+
+#[test]
+fn custom_event_time_timers_fire_and_clear_trigger_state_on_cleanup() {
+    let environment = ExecutionEnvironment::new();
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+            StreamElement::Watermark(Watermark::new(4)),
+            StreamElement::Watermark(Watermark::new(5)),
+            StreamElement::Watermark(Watermark::new(14)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .trigger(TimerTrigger {
+            timer_timestamp: 5,
+            register_on_timestamp: None,
+            clear_calls: Arc::clone(&clear_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn timers_registered_behind_a_watermark_fire_on_the_next_watermark() {
+    let environment = ExecutionEnvironment::new();
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+            StreamElement::Watermark(Watermark::new(4)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 2)),
+            StreamElement::Watermark(Watermark::new(4)),
+            StreamElement::Watermark(Watermark::new(14)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .trigger(TimerTrigger {
+            timer_timestamp: 3,
+            register_on_timestamp: Some(2),
+            clear_calls: Arc::clone(&clear_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn custom_triggers_support_purge_and_fire_and_purge() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 1),
+            StreamRecord::with_timestamp(('x', 2), 2),
+            StreamRecord::with_timestamp(('x', 3), 3),
+            StreamRecord::with_timestamp(('x', 4), 4),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(PurgeThenFire)
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 7), 9)]
+    );
+}
+
+#[test]
+fn custom_trigger_state_type_conflicts_fail_at_the_current_record() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_records([StreamRecord::with_timestamp(('x', 1), 1)])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(MismatchedStateTypes)
+        .unwrap()
+        .reduce(|previous, _| *previous);
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            record_index: Some(0),
+            message,
+            ..
+        }) if node_id == window_node && message.contains("trigger state \"shared\"")
+    ));
+}
+
+#[test]
+fn custom_triggers_are_rejected_for_merging_session_windows() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_records([StreamRecord::with_timestamp(('x', 1), 1)])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap());
+
+    assert!(matches!(
+        windowed.trigger(EveryTwoElements),
+        Err(WindowConfigurationError::CustomTriggerOnMergingAssigner)
+    ));
 }

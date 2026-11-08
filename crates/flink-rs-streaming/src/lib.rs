@@ -19,5 +19,6 @@ pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
     CollectionError, CollectionHandle, DataStream, DataStreamSink, DynamicEventTimeSessionWindows,
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag,
-    SinkFunction, StreamBuildError, WindowConfigurationError, WindowedStream,
+    SinkFunction, StreamBuildError, TriggerContext, TriggerResult, TriggerStateError,
+    WindowConfigurationError, WindowTrigger, WindowedStream,
 };

@@ -29,6 +29,10 @@ watermark; accepted late records update and emit the window again. Use a typed
 Fixed-gap and value-dependent event-time sessions merge per key when their
 intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or
 `KeyedStream::window_with_dynamic_session_gap` to choose the session gap.
+Non-merging windows also support custom event-time triggers with named
+per-window state, event-time timers, and fire/purge results. Trigger state is
+cleared when the window expires. Custom triggers for merging sessions and
+user-defined merging policies are not supported yet.
 Transformation callbacks should treat values as immutable, including values
 with interior mutability.
 
@@ -86,8 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The local executor keeps bounded edge outputs in memory and runs one job at a
 time per environment. It does not provide parallel execution, unbounded
-sources, custom triggers, custom merging assigners, durable keyed state,
-checkpointing, or distributed scheduling yet.
+sources, processing-time triggers, custom session trigger state merging,
+user-defined merging assigners, durable keyed state, checkpointing, or
+distributed scheduling yet.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

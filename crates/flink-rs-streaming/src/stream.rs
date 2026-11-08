@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Typed stream handles and graph-building APIs.
 
-use std::any::type_name;
-use std::collections::HashMap;
+use std::any::{Any, type_name};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::hash::Hash;
@@ -670,6 +670,7 @@ where
         WindowedStream {
             stream: self.stream.clone(),
             assigner: Arc::new(assigner),
+            trigger: Arc::new(DefaultEventTimeTrigger),
             allowed_lateness: 0,
             late_output_tag: None,
             key_type: PhantomData,
@@ -838,6 +839,185 @@ where
     }
 }
 
+/// Action requested by a window trigger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TriggerResult {
+    /// Keep the window contents and wait for another event or timer.
+    Continue,
+    /// Emit the current window result and keep its contents.
+    Fire,
+    /// Emit the current window result and clear its contents.
+    FireAndPurge,
+    /// Clear the window contents without emitting a result.
+    Purge,
+}
+
+impl TriggerResult {
+    const fn should_fire(self) -> bool {
+        matches!(self, Self::Fire | Self::FireAndPurge)
+    }
+
+    const fn should_purge(self) -> bool {
+        matches!(self, Self::Purge | Self::FireAndPurge)
+    }
+}
+
+#[derive(Default)]
+struct WindowTriggerState {
+    event_time_timers: BTreeSet<i64>,
+    user_state: HashMap<String, Box<dyn Any + Send + Sync>>,
+}
+
+/// State and timer access available to one window trigger callback.
+pub struct TriggerContext<'a> {
+    window: TimeWindow,
+    current_watermark: i64,
+    state: &'a mut WindowTriggerState,
+}
+
+impl TriggerContext<'_> {
+    /// Returns the window currently being evaluated.
+    pub const fn window(&self) -> TimeWindow {
+        self.window
+    }
+
+    /// Returns the latest watermark observed by this operator.
+    pub const fn current_watermark(&self) -> i64 {
+        self.current_watermark
+    }
+
+    /// Registers a callback when a watermark at or beyond `timestamp` is processed.
+    pub fn register_event_time_timer(&mut self, timestamp: i64) {
+        self.state.event_time_timers.insert(timestamp);
+    }
+
+    /// Removes a previously registered event-time timer.
+    pub fn delete_event_time_timer(&mut self, timestamp: i64) {
+        self.state.event_time_timers.remove(&timestamp);
+    }
+
+    /// Returns a typed state value for this window, inserting its default value
+    /// on first access.
+    pub fn state<T>(&mut self, name: &str) -> Result<&mut T, TriggerStateError>
+    where
+        T: Any + Default + Send + Sync + 'static,
+    {
+        let value = self
+            .state
+            .user_state
+            .entry(name.to_owned())
+            .or_insert_with(|| Box::<T>::default());
+        value
+            .downcast_mut::<T>()
+            .ok_or_else(|| TriggerStateError::StateTypeMismatch {
+                name: name.to_owned(),
+            })
+    }
+
+    /// Removes and returns a typed state value for this window.
+    pub fn remove_state<T>(&mut self, name: &str) -> Option<T>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        if !self.state.user_state.get(name)?.is::<T>() {
+            return None;
+        }
+        self.state
+            .user_state
+            .remove(name)?
+            .downcast::<T>()
+            .ok()
+            .map(|value| *value)
+    }
+}
+
+/// A trigger requested state under a name using a different type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TriggerStateError {
+    /// The state name already belongs to another Rust type.
+    StateTypeMismatch {
+        /// The conflicting state name.
+        name: String,
+    },
+}
+
+impl fmt::Display for TriggerStateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StateTypeMismatch { name } => {
+                write!(
+                    formatter,
+                    "trigger state {name:?} was used with another type"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TriggerStateError {}
+
+/// Decides when an event-time window should emit or purge its contents.
+pub trait WindowTrigger<T>: Send + Sync + 'static {
+    /// Called after an input value has been added to a window.
+    fn on_element(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+        window: TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String>;
+
+    /// Called when a registered timer or the window cleanup timer fires.
+    fn on_event_time(
+        &self,
+        timestamp: i64,
+        window: TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String>;
+
+    /// Clears trigger state when the window is removed.
+    fn clear(&self, _window: TimeWindow, _context: &mut TriggerContext<'_>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct DefaultEventTimeTrigger;
+
+impl<T> WindowTrigger<T> for DefaultEventTimeTrigger {
+    fn on_element(
+        &self,
+        _value: &T,
+        _timestamp: Option<i64>,
+        window: TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if window.max_timestamp() <= context.current_watermark() {
+            Ok(TriggerResult::Fire)
+        } else {
+            context.register_event_time_timer(window.max_timestamp());
+            Ok(TriggerResult::Continue)
+        }
+    }
+
+    fn on_event_time(
+        &self,
+        timestamp: i64,
+        window: TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(if timestamp == window.max_timestamp() {
+            TriggerResult::Fire
+        } else {
+            TriggerResult::Continue
+        })
+    }
+
+    fn clear(&self, window: TimeWindow, context: &mut TriggerContext<'_>) -> Result<(), String> {
+        context.delete_event_time_timer(window.max_timestamp());
+        Ok(())
+    }
+}
+
 /// A window configuration is invalid for event-time processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowConfigurationError {
@@ -853,6 +1033,8 @@ pub enum WindowConfigurationError {
         /// The requested lateness after conversion to milliseconds.
         milliseconds: u128,
     },
+    /// Custom triggers cannot be used with an assigner that merges windows.
+    CustomTriggerOnMergingAssigner,
 }
 
 impl fmt::Display for WindowConfigurationError {
@@ -872,6 +1054,10 @@ impl fmt::Display for WindowConfigurationError {
                 formatter,
                 "allowed lateness {milliseconds}ms exceeds the i64 event-time range"
             ),
+            Self::CustomTriggerOnMergingAssigner => write!(
+                formatter,
+                "custom triggers are not supported by window assigners that merge windows"
+            ),
         }
     }
 }
@@ -882,15 +1068,16 @@ impl std::error::Error for WindowConfigurationError {}
 pub struct WindowedStream<K, T, A> {
     stream: DataStream<KeyedValue<K, T>>,
     assigner: Arc<A>,
+    trigger: Arc<dyn WindowTrigger<T>>,
     allowed_lateness: i64,
     late_output_tag: Option<String>,
     key_type: PhantomData<fn() -> K>,
 }
 
 struct WindowAccumulator<T> {
-    value: Arc<T>,
+    value: Option<Arc<T>>,
     insertion_order: usize,
-    fired: bool,
+    trigger_state: WindowTriggerState,
 }
 
 fn window_cleanup_time(window: TimeWindow, allowed_lateness: i64) -> i64 {
@@ -900,12 +1087,130 @@ fn window_cleanup_time(window: TimeWindow, allowed_lateness: i64) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
+fn apply_trigger_result<T: Send + Sync + 'static>(
+    accumulator: &mut WindowAccumulator<T>,
+    result: TriggerResult,
+    window: TimeWindow,
+    output: &mut Vec<RuntimeEvent>,
+) {
+    if result.should_fire() {
+        if let Some(value) = &accumulator.value {
+            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::clone(value) as SharedValue,
+                Some(window.max_timestamp()),
+            )));
+        }
+    }
+    if result.should_purge() {
+        accumulator.value = None;
+    }
+}
+
+fn fire_due_window_timers<K, T>(
+    state: &mut HashMap<(K, TimeWindow), WindowAccumulator<T>>,
+    trigger: &dyn WindowTrigger<T>,
+    current_watermark: i64,
+    allowed_lateness: i64,
+    output: &mut Vec<RuntimeEvent>,
+) -> Result<(), BatchError>
+where
+    K: Clone + Eq + Hash,
+    T: Send + Sync + 'static,
+{
+    let mut handled = HashSet::new();
+    loop {
+        let mut due = Vec::new();
+        for ((key, window), accumulator) in state.iter() {
+            let cleanup_time = window_cleanup_time(*window, allowed_lateness);
+            let mut timestamps = accumulator.trigger_state.event_time_timers.clone();
+            if cleanup_time != i64::MAX {
+                timestamps.insert(cleanup_time);
+            }
+            for timestamp in timestamps {
+                if timestamp <= current_watermark
+                    && !handled.contains(&(key.clone(), *window, timestamp))
+                {
+                    due.push((
+                        timestamp,
+                        accumulator.insertion_order,
+                        key.clone(),
+                        *window,
+                        cleanup_time != i64::MAX && timestamp == cleanup_time,
+                    ));
+                }
+            }
+        }
+        due.sort_by_key(|(timestamp, order, _, _, _)| (*timestamp, *order));
+        let Some((timestamp, _, key, window, is_cleanup)) = due.into_iter().next() else {
+            break;
+        };
+        handled.insert((key.clone(), window, timestamp));
+
+        let Some(accumulator) = state.get_mut(&(key.clone(), window)) else {
+            continue;
+        };
+        accumulator
+            .trigger_state
+            .event_time_timers
+            .remove(&timestamp);
+        let result = {
+            let mut context = TriggerContext {
+                window,
+                current_watermark,
+                state: &mut accumulator.trigger_state,
+            };
+            trigger
+                .on_event_time(timestamp, window, &mut context)
+                .map_err(|message| BatchError {
+                    record_index: None,
+                    message,
+                })?
+        };
+        apply_trigger_result(accumulator, result, window, output);
+
+        if is_cleanup {
+            {
+                let mut context = TriggerContext {
+                    window,
+                    current_watermark,
+                    state: &mut accumulator.trigger_state,
+                };
+                trigger
+                    .clear(window, &mut context)
+                    .map_err(|message| BatchError {
+                        record_index: None,
+                        message,
+                    })?;
+            }
+            accumulator.trigger_state.event_time_timers.clear();
+            accumulator.trigger_state.user_state.clear();
+            state.remove(&(key, window));
+        }
+    }
+    Ok(())
+}
+
 impl<K, T, A> WindowedStream<K, T, A>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
     A: EventTimeWindowAssigner<T>,
 {
+    /// Replaces the default event-time trigger.
+    ///
+    /// Custom triggers can be attached to non-merging assigners. Triggers on
+    /// session windows need a state-merge callback, which is not available yet.
+    pub fn trigger<G>(mut self, trigger: G) -> Result<Self, WindowConfigurationError>
+    where
+        G: WindowTrigger<T>,
+    {
+        if self.assigner.is_merging() {
+            return Err(WindowConfigurationError::CustomTriggerOnMergingAssigner);
+        }
+        self.trigger = Arc::new(trigger);
+        Ok(self)
+    }
+
     /// Sets how long a window accepts records after its maximum timestamp.
     ///
     /// Durations are converted to whole milliseconds. Flink's event-time
@@ -928,8 +1233,8 @@ where
         self
     }
 
-    /// Reduces each key and event-time window, emitting one result when its
-    /// end is reached by a watermark. Window state is local to one execution.
+    /// Reduces each key and event-time window, emitting results when its
+    /// configured trigger fires. Window state is local to one execution.
     pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
     where
         F: Fn(&T, &T) -> T + Send + Sync + 'static,
@@ -948,6 +1253,7 @@ where
         E: fmt::Display,
     {
         let assigner = Arc::clone(&self.assigner);
+        let trigger = Arc::clone(&self.trigger);
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
         let reduce: BatchFn = Arc::new(move |events| {
@@ -1019,9 +1325,10 @@ where
                             is_skipped_element = false;
 
                             let mut value = None::<Arc<T>>;
+                            let mut trigger_state = WindowTriggerState::default();
                             let mut window_insertion_order = None::<usize>;
                             for merged_window in merged_windows {
-                                let Some(accumulator) =
+                                let Some(mut accumulator) =
                                     state.remove(&(keyed_key.clone(), merged_window))
                                 else {
                                     continue;
@@ -1032,15 +1339,21 @@ where
                                             order.min(accumulator.insertion_order)
                                         }),
                                 );
+                                if !assigner.is_merging() {
+                                    trigger_state = std::mem::take(&mut accumulator.trigger_state);
+                                }
+                                let Some(accumulator_value) = accumulator.value else {
+                                    continue;
+                                };
                                 value = Some(match value {
                                     Some(previous) => Arc::new(
-                                        reducer(previous.as_ref(), accumulator.value.as_ref())
+                                        reducer(previous.as_ref(), accumulator_value.as_ref())
                                             .map_err(|error| BatchError {
                                                 record_index: Some(record_index),
                                                 message: error.to_string(),
                                             })?,
                                     ),
-                                    None => accumulator.value,
+                                    None => accumulator_value,
                                 });
                             }
 
@@ -1074,20 +1387,39 @@ where
                             state.insert(
                                 key.clone(),
                                 WindowAccumulator {
-                                    value,
+                                    value: Some(value),
                                     insertion_order,
-                                    fired: false,
+                                    trigger_state,
                                 },
                             );
-
-                            if merged_window.max_timestamp() <= current_watermark {
-                                if let Some(accumulator) = state.get_mut(&key) {
-                                    accumulator.fired = true;
-                                    output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                                        Arc::clone(&accumulator.value) as SharedValue,
-                                        Some(merged_window.max_timestamp()),
-                                    )));
-                                }
+                            let result = {
+                                let Some(accumulator) = state.get_mut(&key) else {
+                                    continue;
+                                };
+                                let mut context = TriggerContext {
+                                    window: merged_window,
+                                    current_watermark,
+                                    state: &mut accumulator.trigger_state,
+                                };
+                                trigger
+                                    .on_element(
+                                        keyed.value.as_ref(),
+                                        record.timestamp,
+                                        merged_window,
+                                        &mut context,
+                                    )
+                                    .map_err(|message| BatchError {
+                                        record_index: Some(record_index),
+                                        message,
+                                    })?
+                            };
+                            if let Some(accumulator) = state.get_mut(&key) {
+                                apply_trigger_result(
+                                    accumulator,
+                                    result,
+                                    merged_window,
+                                    &mut output,
+                                );
                             }
                         }
                         if is_skipped_element {
@@ -1109,60 +1441,23 @@ where
                     }
                     RuntimeEvent::Watermark(watermark) => {
                         let timestamp = watermark.timestamp();
-                        if timestamp > current_watermark {
-                            current_watermark = timestamp;
-                            let mut due = state
-                                .iter()
-                                .filter(|((_, window), accumulator)| {
-                                    !accumulator.fired
-                                        && window.max_timestamp() <= current_watermark
-                                })
-                                .map(|((key, window), accumulator)| {
-                                    (
-                                        window.max_timestamp(),
-                                        accumulator.insertion_order,
-                                        key.clone(),
-                                        *window,
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            due.sort_by_key(|(max_timestamp, order, _, _)| {
-                                (*max_timestamp, *order)
-                            });
-                            for (max_timestamp, _, key, window) in due {
-                                if let Some(accumulator) = state.get_mut(&(key, window)) {
-                                    accumulator.fired = true;
-                                    output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                                        Arc::clone(&accumulator.value) as SharedValue,
-                                        Some(max_timestamp),
-                                    )));
-                                }
+                        if timestamp >= current_watermark {
+                            let advanced = timestamp > current_watermark;
+                            if advanced {
+                                current_watermark = timestamp;
                             }
+                            fire_due_window_timers(
+                                &mut state,
+                                trigger.as_ref(),
+                                current_watermark,
+                                allowed_lateness,
+                                &mut output,
+                            )?;
 
-                            let mut expired = state
-                                .iter()
-                                .filter_map(|((key, window), accumulator)| {
-                                    let cleanup_time =
-                                        window_cleanup_time(*window, allowed_lateness);
-                                    (cleanup_time != i64::MAX && cleanup_time <= current_watermark)
-                                        .then(|| {
-                                            (
-                                                cleanup_time,
-                                                accumulator.insertion_order,
-                                                key.clone(),
-                                                *window,
-                                            )
-                                        })
-                                })
-                                .collect::<Vec<_>>();
-                            expired
-                                .sort_by_key(|(cleanup_time, order, _, _)| (*cleanup_time, *order));
-                            for (_, _, key, window) in expired {
-                                state.remove(&(key, window));
+                            if advanced {
+                                output.push(event.clone());
+                                late_output.push(event.clone());
                             }
-
-                            output.push(event.clone());
-                            late_output.push(event.clone());
                         }
                     }
                     RuntimeEvent::WatermarkStatus(_) => {
