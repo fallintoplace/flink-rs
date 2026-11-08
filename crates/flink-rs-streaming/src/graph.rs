@@ -7,7 +7,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use flink_rs_core::{Watermark, WatermarkStatus};
+use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
 
 pub(crate) type SharedValue = Arc<dyn Any + Send + Sync>;
 
@@ -26,6 +26,8 @@ impl RuntimeRecord {
 #[derive(Clone)]
 pub(crate) enum RuntimeEvent {
     Record(RuntimeRecord),
+    LatencyMarker(LatencyMarker),
+    RecordAttributes(RecordAttributes),
     Watermark(Watermark),
     WatermarkStatus(WatermarkStatus),
 }

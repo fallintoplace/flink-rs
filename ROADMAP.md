@@ -13,7 +13,9 @@ behavior, not just a similarly named API.
       and reactivation catch-up
 - [x] Half-open time windows and offset-aware tumbling/sliding assignment
 - [x] Negative timestamp, boundary, fan-out, and integer-overflow handling
-- [ ] Latency markers, record attributes, and tumbling-window staggering
+- [x] Latency markers and backlog record attributes through transforms and
+      union combination
+- [ ] Tumbling-window staggering
 - [ ] Source idleness detection and multi-subpartition input handling
 - [x] Default event-time triggers and keyed window state for tumbling/sliding
       reductions, allowed lateness, cleanup, late refiring, and typed late-data
@@ -31,9 +33,9 @@ behavior, not just a similarly named API.
 - [x] Validated sink-reachable stream graph and deterministic execution plan
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
 - [x] Local key selection and per-key reductions that emit on each input
-- [x] Watermark/status propagation through transforms, round-robin union with
-      multi-input watermark alignment, keyed event-time window reductions, and
-      fixed-gap and dynamic-gap session merging, and tagged side-output streams
+- [x] Watermark/status, latency-marker, and record-attribute propagation
+      through transforms; round-robin unions with watermark alignment and
+      backlog combination; keyed windows, session merging, and tagged side outputs
 - [ ] Physical key partitioning, network side-output routing, rich transforms,
       value serializers, and task-edge copy semantics
 - [ ] Operator lifecycle for every transform, task chaining, and incremental

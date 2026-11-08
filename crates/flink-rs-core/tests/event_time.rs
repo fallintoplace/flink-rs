@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use flink_rs_core::{
-    MAX_WINDOW_NUM, SlidingEventTimeWindows, StreamElement, StreamRecord, TimeWindow,
-    TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowError, window_start_with_offset,
+    LatencyMarker, MAX_WINDOW_NUM, RecordAttributes, SlidingEventTimeWindows, StreamElement,
+    StreamRecord, TimeWindow, TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowError,
+    window_start_with_offset,
 };
 
 fn window(start: i64, end: i64) -> TimeWindow {
@@ -17,6 +18,27 @@ fn record_map_preserves_timestamp_and_missing_timestamp() {
     let record = StreamRecord::new(4).map(|value| value + 1);
     assert_eq!(record.value(), &5);
     assert_eq!(record.timestamp(), None);
+}
+
+#[test]
+fn latency_markers_and_record_attributes_keep_their_metadata() {
+    let marker = LatencyMarker::new(123, u128::MAX, 7);
+    assert_eq!(marker.marked_time(), 123);
+    assert_eq!(marker.operator_id(), u128::MAX);
+    assert_eq!(marker.subtask_index(), 7);
+    assert_eq!(
+        StreamElement::<i32>::LatencyMarker(marker),
+        StreamElement::LatencyMarker(LatencyMarker::new(123, u128::MAX, 7))
+    );
+
+    let backlog = RecordAttributes::new(true);
+    let current = RecordAttributes::new(false);
+    assert!(backlog.is_backlog());
+    assert!(!current.is_backlog());
+    assert_eq!(
+        StreamElement::<i32>::RecordAttributes(backlog),
+        StreamElement::RecordAttributes(RecordAttributes::new(true))
+    );
 }
 
 #[test]

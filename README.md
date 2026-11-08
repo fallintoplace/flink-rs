@@ -7,19 +7,21 @@ reference snapshot is `4fb928ed93fcb24b58beba1b5e5d55b8168b1752`.
 
 ## Current scope
 
-`flink-rs-core` provides timestamped stream records, periodic bounded and
-ascending watermark generators, multi-input watermark handling, time windows,
-and aligned tumbling and sliding event-time window assigners. Window assignment
-follows Flink's offset and negative-timestamp semantics, with checked errors at
-integer boundaries.
+`flink-rs-core` provides timestamped stream records, latency markers, backlog
+attributes, periodic bounded and ascending watermark generators, multi-input
+watermark handling, time windows, and aligned tumbling and sliding event-time
+window assigners. Window assignment follows Flink's offset and negative-timestamp
+semantics, with checked errors at integer boundaries.
 
 `flink-rs-streaming` provides typed bounded collection and event sources,
 `map`, `try_map`, `flat_map`, `filter`, `key_by`, per-key `reduce`, `union`,
 sinks, a validated execution plan, and a synchronous local executor. Use
-`from_elements` to supply records, watermarks, and idle/active status changes.
+`from_elements` to supply records, latency markers, backlog attributes,
+watermarks, and idle/active status changes.
 Bounded sources reactivate before completion and emit a final `MAX` watermark.
 Transformations preserve control events and record timestamps; unions merge
-inputs in round-robin order and advance watermarks across active inputs.
+inputs in round-robin order, advance watermarks across active inputs, and combine
+backlog attributes so any backlogged input marks the output as backlogged.
 
 Keyed streams support tumbling and sliding event-time window reductions.
 Windows fire when their maximum timestamp is reached, and their output records

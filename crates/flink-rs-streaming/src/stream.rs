@@ -77,7 +77,7 @@ impl ExecutionEnvironment {
         self.add_collection_source(records)
     }
 
-    /// Creates a bounded source from records and explicit event-time controls.
+    /// Creates a bounded source from records and explicit control events.
     ///
     /// A final `MAX` watermark is emitted when the bounded source completes.
     /// An idle source is reactivated first, matching Flink's bounded source
@@ -97,6 +97,10 @@ impl ExecutionEnvironment {
                         Arc::new(record.into_value()),
                         timestamp,
                     ))
+                }
+                StreamElement::LatencyMarker(marker) => RuntimeEvent::LatencyMarker(marker),
+                StreamElement::RecordAttributes(attributes) => {
+                    RuntimeEvent::RecordAttributes(attributes)
                 }
                 StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
                 StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
@@ -157,7 +161,9 @@ fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
     let mut output = Vec::with_capacity(events.len() + 2);
     for event in events {
         match event {
-            RuntimeEvent::Record(_) => output.push(event),
+            RuntimeEvent::Record(_)
+            | RuntimeEvent::LatencyMarker(_)
+            | RuntimeEvent::RecordAttributes(_) => output.push(event),
             RuntimeEvent::Watermark(_) if status.is_idle() => {}
             RuntimeEvent::Watermark(_) => output.push(event),
             RuntimeEvent::WatermarkStatus(next_status) if status != next_status => {
@@ -173,6 +179,45 @@ fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
     }
     output.push(RuntimeEvent::Watermark(Watermark::MAX));
     output
+}
+
+#[cfg(test)]
+mod source_element_tests {
+    use super::finish_bounded_source;
+    use crate::graph::RuntimeEvent;
+    use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
+
+    #[test]
+    fn bounded_source_preserves_latency_and_backlog_events_while_idle() {
+        let marker = LatencyMarker::new(123, 456, 7);
+        let attributes = RecordAttributes::new(true);
+        let output = finish_bounded_source(vec![
+            RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle),
+            RuntimeEvent::Watermark(Watermark::new(10)),
+            RuntimeEvent::LatencyMarker(marker),
+            RuntimeEvent::RecordAttributes(attributes),
+            RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
+            RuntimeEvent::Watermark(Watermark::new(11)),
+        ]);
+
+        assert_eq!(output.len(), 6);
+        assert!(matches!(
+            &output[0],
+            RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle)
+        ));
+        assert!(matches!(&output[1], RuntimeEvent::LatencyMarker(value) if *value == marker));
+        assert!(
+            matches!(&output[2], RuntimeEvent::RecordAttributes(value) if *value == attributes)
+        );
+        assert!(matches!(
+            &output[3],
+            RuntimeEvent::WatermarkStatus(WatermarkStatus::Active)
+        ));
+        assert!(
+            matches!(&output[4], RuntimeEvent::Watermark(value) if *value == Watermark::new(11))
+        );
+        assert!(matches!(&output[5], RuntimeEvent::Watermark(value) if *value == Watermark::MAX));
+    }
 }
 
 /// A typed handle to one node in a stream execution environment.
@@ -1462,7 +1507,9 @@ where
                             }
                         }
                     }
-                    RuntimeEvent::WatermarkStatus(_) => {
+                    RuntimeEvent::LatencyMarker(_)
+                    | RuntimeEvent::RecordAttributes(_)
+                    | RuntimeEvent::WatermarkStatus(_) => {
                         output.push(event.clone());
                         late_output.push(event.clone());
                     }

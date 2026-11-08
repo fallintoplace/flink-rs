@@ -8,7 +8,9 @@ pub mod watermark_generator;
 pub mod watermark_valve;
 pub mod window;
 
-pub use stream::{StreamElement, StreamRecord, Watermark, WatermarkStatus};
+pub use stream::{
+    LatencyMarker, RecordAttributes, StreamElement, StreamRecord, Watermark, WatermarkStatus,
+};
 pub use watermark_generator::{
     AscendingTimestampsWatermarks, BoundedOutOfOrdernessWatermarks, WatermarkGenerator,
     WatermarkGeneratorError, WatermarkGeneratorOutput,

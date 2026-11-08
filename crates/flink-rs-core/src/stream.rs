@@ -49,6 +49,58 @@ impl<T> StreamRecord<T> {
     }
 }
 
+/// A marker used to measure latency from a source through a stream graph.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LatencyMarker {
+    marked_time: i64,
+    operator_id: u128,
+    subtask_index: u32,
+}
+
+impl LatencyMarker {
+    /// Creates a marker with its source time, 128-bit operator ID, and subtask index.
+    pub const fn new(marked_time: i64, operator_id: u128, subtask_index: u32) -> Self {
+        Self {
+            marked_time,
+            operator_id,
+            subtask_index,
+        }
+    }
+
+    /// Returns the timestamp marked by this event, in milliseconds.
+    pub const fn marked_time(self) -> i64 {
+        self.marked_time
+    }
+
+    /// Returns the ID of the operator that created this event.
+    pub const fn operator_id(self) -> u128 {
+        self.operator_id
+    }
+
+    /// Returns the zero-based subtask that created this event.
+    pub const fn subtask_index(self) -> u32 {
+        self.subtask_index
+    }
+}
+
+/// Describes whether records following this event are backlog data.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RecordAttributes {
+    is_backlog: bool,
+}
+
+impl RecordAttributes {
+    /// Creates attributes that apply until the next attribute event.
+    pub const fn new(is_backlog: bool) -> Self {
+        Self { is_backlog }
+    }
+
+    /// Returns whether records following this event are backlog data.
+    pub const fn is_backlog(self) -> bool {
+        self.is_backlog
+    }
+}
+
 /// A point in event time. Operators use watermarks to know when event-time work
 /// can be considered complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +156,10 @@ impl WatermarkStatus {
 pub enum StreamElement<T> {
     /// A data record.
     Record(StreamRecord<T>),
+    /// A latency measurement marker.
+    LatencyMarker(LatencyMarker),
+    /// Attributes that apply to records following this event.
+    RecordAttributes(RecordAttributes),
     /// An event-time progress marker.
     Watermark(Watermark),
     /// An input activity signal.

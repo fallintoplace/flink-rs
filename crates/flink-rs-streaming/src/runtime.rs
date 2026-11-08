@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use flink_rs_core::{StatusWatermarkValve, Watermark, WatermarkStatus, WatermarkValveOutput};
+use flink_rs_core::{
+    RecordAttributes, StatusWatermarkValve, Watermark, WatermarkStatus, WatermarkValveOutput,
+};
 
 use crate::graph::{
     BatchFn, ExecutableGraph, Operator, OperatorNode, OperatorOutput, RuntimeEvent, RuntimeRecord,
@@ -295,9 +297,7 @@ fn run_map(
                 )));
                 record_index += 1;
             }
-            RuntimeEvent::Watermark(_) | RuntimeEvent::WatermarkStatus(_) => {
-                output.push(event.clone());
-            }
+            event => output.push(event.clone()),
         }
     }
     Ok(output)
@@ -321,9 +321,7 @@ fn run_flat_map(
                 }));
                 record_index += 1;
             }
-            RuntimeEvent::Watermark(_) | RuntimeEvent::WatermarkStatus(_) => {
-                output.push(event.clone());
-            }
+            event => output.push(event.clone()),
         }
     }
     Ok(output)
@@ -347,9 +345,7 @@ fn run_filter(
                 }
                 record_index += 1;
             }
-            RuntimeEvent::Watermark(_) | RuntimeEvent::WatermarkStatus(_) => {
-                output.push(event.clone());
-            }
+            event => output.push(event.clone()),
         }
     }
     Ok(output)
@@ -434,6 +430,7 @@ fn run_union(
 ) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     let mut positions = vec![0usize; inputs.len()];
     let mut valve = StatusWatermarkValve::new(inputs.len());
+    let mut record_attributes = RecordAttributesCombiner::new(inputs.len());
     let mut output = Vec::new();
     let mut valve_output = CollectedWatermarks::default();
 
@@ -447,6 +444,16 @@ fn run_union(
             advanced = true;
             match event {
                 RuntimeEvent::Record(_) => output.push(event.clone()),
+                RuntimeEvent::LatencyMarker(marker) => {
+                    output.push(RuntimeEvent::LatencyMarker(*marker));
+                }
+                RuntimeEvent::RecordAttributes(attributes) => {
+                    if let Some(attributes) =
+                        record_attributes.input_record_attributes(channel, *attributes)
+                    {
+                        output.push(RuntimeEvent::RecordAttributes(attributes));
+                    }
+                }
                 RuntimeEvent::Watermark(watermark) => valve
                     .input_watermark(channel, *watermark, &mut valve_output)
                     .map_err(|error| ExecutionError::WatermarkValveFailed {
@@ -468,6 +475,225 @@ fn run_union(
     }
 
     Ok(output)
+}
+
+struct RecordAttributesCombiner {
+    input_attributes: Vec<Option<RecordAttributes>>,
+    backlog_inputs: usize,
+    undefined_inputs: usize,
+    last_output: Option<RecordAttributes>,
+}
+
+impl RecordAttributesCombiner {
+    fn new(input_count: usize) -> Self {
+        Self {
+            input_attributes: vec![None; input_count],
+            backlog_inputs: 0,
+            undefined_inputs: input_count,
+            last_output: None,
+        }
+    }
+
+    fn input_record_attributes(
+        &mut self,
+        channel: usize,
+        attributes: RecordAttributes,
+    ) -> Option<RecordAttributes> {
+        let previous = self.input_attributes[channel];
+        if previous == Some(attributes) {
+            return None;
+        }
+
+        match previous {
+            Some(previous) if previous.is_backlog() != attributes.is_backlog() => {
+                if attributes.is_backlog() {
+                    self.backlog_inputs += 1;
+                } else {
+                    self.backlog_inputs -= 1;
+                }
+            }
+            None => {
+                self.undefined_inputs -= 1;
+                if attributes.is_backlog() {
+                    self.backlog_inputs += 1;
+                }
+            }
+            Some(_) => {}
+        }
+        self.input_attributes[channel] = Some(attributes);
+
+        let is_backlog = if self.backlog_inputs > 0 {
+            true
+        } else if self.undefined_inputs == 0 {
+            false
+        } else {
+            return None;
+        };
+        let combined = RecordAttributes::new(is_backlog);
+        if self.last_output == Some(combined) {
+            return None;
+        }
+
+        self.last_output = Some(combined);
+        Some(combined)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RecordAttributesCombiner, run_map, run_union};
+    use crate::graph::{
+        GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord, SharedValue,
+    };
+    use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
+    use std::sync::Arc;
+
+    #[test]
+    fn waits_for_all_inputs_before_emitting_false_backlog() {
+        let mut combiner = RecordAttributesCombiner::new(2);
+
+        assert_eq!(
+            combiner.input_record_attributes(0, RecordAttributes::new(false)),
+            None
+        );
+        assert_eq!(
+            combiner.input_record_attributes(1, RecordAttributes::new(false)),
+            Some(RecordAttributes::new(false))
+        );
+    }
+
+    #[test]
+    fn emits_only_backlog_changes_across_active_inputs() {
+        let mut combiner = RecordAttributesCombiner::new(2);
+
+        assert_eq!(
+            combiner.input_record_attributes(0, RecordAttributes::new(true)),
+            Some(RecordAttributes::new(true))
+        );
+        assert_eq!(
+            combiner.input_record_attributes(0, RecordAttributes::new(true)),
+            None
+        );
+        assert_eq!(
+            combiner.input_record_attributes(0, RecordAttributes::new(false)),
+            None
+        );
+        assert_eq!(
+            combiner.input_record_attributes(1, RecordAttributes::new(false)),
+            Some(RecordAttributes::new(false))
+        );
+        assert_eq!(
+            combiner.input_record_attributes(1, RecordAttributes::new(true)),
+            Some(RecordAttributes::new(true))
+        );
+        assert_eq!(
+            combiner.input_record_attributes(0, RecordAttributes::new(true)),
+            None
+        );
+        assert_eq!(
+            combiner.input_record_attributes(1, RecordAttributes::new(false)),
+            None
+        );
+        assert_eq!(
+            combiner.input_record_attributes(0, RecordAttributes::new(false)),
+            Some(RecordAttributes::new(false))
+        );
+    }
+
+    #[test]
+    fn map_preserves_latency_and_record_attribute_events() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add_source::<i32>("source", Arc::new(|| Vec::new()));
+        let mapped = builder.add_map::<i32, i32>(
+            source,
+            Arc::new(|record| {
+                let value = record.value.downcast_ref::<i32>().unwrap();
+                Ok(Arc::new(value + 1) as SharedValue)
+            }),
+        );
+        builder.add_sink::<i32>(
+            mapped,
+            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
+            Arc::new(|| Ok(())),
+        );
+        let graph = builder.executable_graph().unwrap();
+        let node = graph.nodes.get(&mapped).unwrap();
+        let Operator::Map(mapper) = &node.operator else {
+            unreachable!();
+        };
+
+        let marker = LatencyMarker::new(123, 456, 7);
+        let attributes = RecordAttributes::new(true);
+        let input = vec![
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(4), Some(17))),
+            RuntimeEvent::LatencyMarker(marker),
+            RuntimeEvent::RecordAttributes(attributes),
+            RuntimeEvent::Watermark(Watermark::new(18)),
+            RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle),
+        ];
+
+        let output = run_map(node, &input, mapper).unwrap();
+
+        assert_eq!(output.len(), 5);
+        let RuntimeEvent::Record(record) = &output[0] else {
+            panic!("the first output should be a record");
+        };
+        assert_eq!(*record.value.downcast_ref::<i32>().unwrap(), 5);
+        assert_eq!(record.timestamp, Some(17));
+        assert!(matches!(&output[1], RuntimeEvent::LatencyMarker(value) if *value == marker));
+        assert!(
+            matches!(&output[2], RuntimeEvent::RecordAttributes(value) if *value == attributes)
+        );
+        assert!(
+            matches!(&output[3], RuntimeEvent::Watermark(value) if *value == Watermark::new(18))
+        );
+        assert!(
+            matches!(&output[4], RuntimeEvent::WatermarkStatus(value) if *value == WatermarkStatus::Idle)
+        );
+    }
+
+    #[test]
+    fn union_forwards_latency_markers_and_combines_backlog_attributes() {
+        let mut builder = GraphBuilder::new();
+        let left = builder.add_source::<i32>("left", Arc::new(|| Vec::new()));
+        let right = builder.add_source::<i32>("right", Arc::new(|| Vec::new()));
+        let union = builder.add_union::<i32>(vec![left, right]);
+        builder.add_sink::<i32>(
+            union,
+            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
+            Arc::new(|| Ok(())),
+        );
+        let graph = builder.executable_graph().unwrap();
+        let node = graph.nodes.get(&union).unwrap();
+        let marker = LatencyMarker::new(123, 456, 7);
+        let left_output = OperatorOutput::main(vec![
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(1), Some(10))),
+            RuntimeEvent::RecordAttributes(RecordAttributes::new(true)),
+            RuntimeEvent::LatencyMarker(marker),
+            RuntimeEvent::RecordAttributes(RecordAttributes::new(false)),
+        ]);
+        let right_output = OperatorOutput::main(vec![
+            RuntimeEvent::RecordAttributes(RecordAttributes::new(false)),
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(2), Some(20))),
+        ]);
+
+        let output = run_union(node, &[&left_output, &right_output]).unwrap();
+
+        assert_eq!(output.len(), 5);
+        let RuntimeEvent::Record(first) = &output[0] else {
+            panic!("the first output should be a record");
+        };
+        assert_eq!(*first.value.downcast_ref::<i32>().unwrap(), 1);
+        assert!(matches!(&output[1], RuntimeEvent::RecordAttributes(value) if value.is_backlog()));
+        let RuntimeEvent::Record(second) = &output[2] else {
+            panic!("the third output should be a record");
+        };
+        assert_eq!(*second.value.downcast_ref::<i32>().unwrap(), 2);
+        assert!(matches!(&output[3], RuntimeEvent::LatencyMarker(value) if *value == marker));
+        assert!(matches!(&output[4], RuntimeEvent::RecordAttributes(value) if !value.is_backlog()));
+    }
 }
 
 #[derive(Default)]
