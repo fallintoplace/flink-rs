@@ -4,10 +4,15 @@
 #![deny(missing_docs)]
 
 pub mod stream;
+pub mod watermark_generator;
 pub mod watermark_valve;
 pub mod window;
 
 pub use stream::{StreamElement, StreamRecord, Watermark, WatermarkStatus};
+pub use watermark_generator::{
+    AscendingTimestampsWatermarks, BoundedOutOfOrdernessWatermarks, WatermarkGenerator,
+    WatermarkGeneratorError, WatermarkGeneratorOutput,
+};
 pub use watermark_valve::{StatusWatermarkValve, WatermarkValveError, WatermarkValveOutput};
 pub use window::{
     MAX_WINDOW_NUM, SlidingEventTimeWindows, TimeWindow, TumblingEventTimeWindows, WindowError,

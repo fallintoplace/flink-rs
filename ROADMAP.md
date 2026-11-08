@@ -8,13 +8,13 @@ behavior, not just a similarly named API.
 
 - [x] Timestamped records with explicit missing timestamps
 - [x] Watermarks and active/idle status signals
+- [x] Periodic bounded-out-of-orderness and ascending timestamp generators
 - [x] Multi-input watermark valve with idle unblocking, max-watermark flush,
       and reactivation catch-up
 - [x] Half-open time windows and offset-aware tumbling/sliding assignment
 - [x] Negative timestamp, boundary, fan-out, and integer-overflow handling
 - [ ] Latency markers, record attributes, and tumbling-window staggering
-- [ ] Watermark generators, periodic emission, source idleness detection, and
-      multi-subpartition input handling
+- [ ] Source idleness detection and multi-subpartition input handling
 - [ ] Event-time timers, triggers, late data, and window state
 
 ## DataStream API and execution
