@@ -18,7 +18,8 @@ behavior, not just a similarly named API.
 - [x] Default event-time triggers and keyed window state for tumbling/sliding
       reductions, allowed lateness, cleanup, late refiring, and typed late-data
       side outputs
-- [ ] Custom triggers and merging windows
+- [x] Fixed-gap event-time session assignment with per-key merging
+- [ ] Custom triggers, dynamic-gap sessions, and user-defined merging assigners
 
 ## DataStream API and execution
 
@@ -29,7 +30,7 @@ behavior, not just a similarly named API.
 - [x] Local key selection and per-key reductions that emit on each input
 - [x] Watermark/status propagation through transforms, round-robin union with
       multi-input watermark alignment, keyed event-time window reductions, and
-      tagged side-output streams
+      fixed-gap session merging and tagged side-output streams
 - [ ] Physical key partitioning, network side-output routing, rich transforms,
       value serializers, and task-edge copy semantics
 - [ ] Operator lifecycle for every transform, task chaining, and incremental

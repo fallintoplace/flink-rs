@@ -5,9 +5,10 @@ use std::thread;
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, OutputTag,
-    SinkFunction, SlidingEventTimeWindows, StreamElement, StreamNodeKind, StreamRecord,
-    TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
+    EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, GraphValidationError,
+    OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows, StreamElement, StreamNodeKind,
+    StreamRecord, TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
+    WindowError,
 };
 
 #[test]
@@ -1278,5 +1279,118 @@ fn saturated_cleanup_time_does_not_wrap_past_max_watermark() {
     assert_eq!(
         late_results.values().unwrap(),
         vec![StreamRecord::with_timestamp(('x', 99), 1)]
+    );
+}
+
+#[test]
+fn fixed_gap_sessions_merge_touching_windows_per_key_and_keep_gaps_separate() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 0)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 20)),
+            StreamElement::Record(StreamRecord::with_timestamp(('y', 4), 10)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 10)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 5), 31)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('y', 4), 19),
+            StreamRecord::with_timestamp(('x', 6), 29),
+            StreamRecord::with_timestamp(('x', 5), 40),
+        ]
+    );
+}
+
+#[test]
+fn fixed_gap_sessions_merge_late_data_until_cleanup_and_side_output_after_cleanup() {
+    let environment = ExecutionEnvironment::new();
+    let late_tag = OutputTag::<(char, i32)>::new("late-sessions");
+    let main = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 0)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 20)),
+            StreamElement::Watermark(Watermark::new(29)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 10)),
+            StreamElement::Watermark(Watermark::new(58)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 4), 15)),
+            StreamElement::Watermark(Watermark::new(59)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 5), 10)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .allowed_lateness(Duration::from_millis(30))
+        .unwrap()
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = main.node_id();
+    let main_results = main.collect_records();
+    let late_results = main.get_side_output(&late_tag).collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        main_results.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 9),
+            StreamRecord::with_timestamp(('x', 3), 29),
+            StreamRecord::with_timestamp(('x', 6), 29),
+            StreamRecord::with_timestamp(('x', 10), 29),
+        ]
+    );
+    assert_eq!(
+        late_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5), 10)]
+    );
+    assert_eq!(
+        report
+            .metrics_for(window_node)
+            .unwrap()
+            .late_records_dropped(),
+        0
+    );
+}
+
+#[test]
+fn fixed_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
+    assert_eq!(
+        EventTimeSessionWindows::with_gap(Duration::ZERO),
+        Err(WindowConfigurationError::InvalidSessionGap)
+    );
+    assert_eq!(
+        EventTimeSessionWindows::with_gap(Duration::from_nanos(999_999)),
+        Err(WindowConfigurationError::InvalidSessionGap)
+    );
+    assert!(matches!(
+        EventTimeSessionWindows::with_gap(Duration::from_millis(i64::MAX as u64 + 1)),
+        Err(WindowConfigurationError::SessionGapOutOfRange { .. })
+    ));
+
+    let windows = EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap();
+    assert_eq!(windows.gap_millis(), 10);
+    assert_eq!(
+        windows.assign_window(None),
+        Err(WindowError::MissingTimestamp)
+    );
+    assert_eq!(
+        windows.assign_window(Some(i64::MIN)),
+        Err(WindowError::MissingTimestamp)
+    );
+    assert_eq!(
+        windows.assign_window(Some(i64::MAX - 10)),
+        Ok(flink_rs_core::TimeWindow::new(i64::MAX - 10, i64::MAX).unwrap())
+    );
+    assert_eq!(
+        windows.assign_window(Some(i64::MAX - 9)),
+        Err(WindowError::ArithmeticOverflow)
     );
 }

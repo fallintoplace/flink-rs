@@ -26,6 +26,8 @@ Windows fire when their maximum timestamp is reached, and their output records
 use that timestamp. `allowed_lateness` retains window state until its cleanup
 watermark; accepted late records update and emit the window again. Use a typed
 `OutputTag` to collect records that are late for every assigned window.
+Fixed-gap event-time sessions merge per key when their intervals overlap or
+touch; create them with `EventTimeSessionWindows::with_gap`.
 Transformation callbacks should treat values as immutable, including values
 with interior mutability.
 
@@ -83,8 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The local executor keeps bounded edge outputs in memory and runs one job at a
 time per environment. It does not provide parallel execution, unbounded
-sources, custom triggers, merging windows, durable keyed state, checkpointing,
-or distributed scheduling yet.
+sources, custom triggers, custom merging assigners, durable keyed state,
+checkpointing, or distributed scheduling yet.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

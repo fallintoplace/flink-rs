@@ -681,6 +681,14 @@ where
 pub trait EventTimeWindowAssigner: Send + Sync + 'static {
     /// Returns all windows containing the timestamp, or a timestamp/bounds error.
     fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError>;
+
+    /// Returns whether overlapping or boundary-adjacent windows merge per key.
+    ///
+    /// The local runtime merges their contents using [`TimeWindow::intersects`]
+    /// and [`TimeWindow::cover`].
+    fn is_merging(&self) -> bool {
+        false
+    }
 }
 
 impl EventTimeWindowAssigner for TumblingEventTimeWindows {
@@ -695,9 +703,66 @@ impl EventTimeWindowAssigner for SlidingEventTimeWindows {
     }
 }
 
-/// The requested window configuration cannot be represented by event-time milliseconds.
+/// Assigns events to fixed-gap event-time sessions.
+///
+/// Sessions for the same key merge when their intervals overlap or touch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventTimeSessionWindows {
+    gap_millis: i64,
+}
+
+impl EventTimeSessionWindows {
+    /// Creates a session assigner with a positive gap.
+    ///
+    /// Durations are converted to whole milliseconds, truncating sub-millisecond
+    /// precision like Flink's event-time timers.
+    pub fn with_gap(gap: Duration) -> Result<Self, WindowConfigurationError> {
+        let milliseconds = gap.as_millis();
+        let gap_millis = i64::try_from(milliseconds)
+            .map_err(|_| WindowConfigurationError::SessionGapOutOfRange { milliseconds })?;
+        if gap_millis <= 0 {
+            return Err(WindowConfigurationError::InvalidSessionGap);
+        }
+        Ok(Self { gap_millis })
+    }
+
+    /// Returns the session gap in milliseconds.
+    pub const fn gap_millis(self) -> i64 {
+        self.gap_millis
+    }
+
+    /// Assigns one event timestamp to its session interval.
+    pub fn assign_window(self, timestamp: Option<i64>) -> Result<TimeWindow, WindowError> {
+        let Some(timestamp) = timestamp.filter(|timestamp| *timestamp != i64::MIN) else {
+            return Err(WindowError::MissingTimestamp);
+        };
+        let end = timestamp
+            .checked_add(self.gap_millis)
+            .ok_or(WindowError::ArithmeticOverflow)?;
+        TimeWindow::new(timestamp, end)
+    }
+}
+
+impl EventTimeWindowAssigner for EventTimeSessionWindows {
+    fn assign_windows(&self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_window(timestamp).map(|window| vec![window])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+}
+
+/// A window configuration is invalid for event-time processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowConfigurationError {
+    /// The configured session gap is zero after millisecond conversion.
+    InvalidSessionGap,
+    /// The session gap exceeds the supported event-time millisecond range.
+    SessionGapOutOfRange {
+        /// The requested gap after conversion to milliseconds.
+        milliseconds: u128,
+    },
     /// Allowed lateness exceeds the supported event-time millisecond range.
     AllowedLatenessOutOfRange {
         /// The requested lateness after conversion to milliseconds.
@@ -708,6 +773,16 @@ pub enum WindowConfigurationError {
 impl fmt::Display for WindowConfigurationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidSessionGap => {
+                write!(
+                    formatter,
+                    "event-time session gap must be at least one millisecond"
+                )
+            }
+            Self::SessionGapOutOfRange { milliseconds } => write!(
+                formatter,
+                "event-time session gap {milliseconds}ms exceeds the i64 timestamp range"
+            ),
             Self::AllowedLatenessOutOfRange { milliseconds } => write!(
                 formatter,
                 "allowed lateness {milliseconds}ms exceeds the i64 event-time range"
@@ -818,43 +893,115 @@ where
                                     message: error.to_string(),
                                 }
                             })?;
+                        let keyed_key = keyed.key.clone();
                         let mut is_skipped_element = true;
                         for window in windows {
-                            if window_cleanup_time(window, allowed_lateness) <= current_watermark {
+                            let mut merged_windows = Vec::new();
+                            let mut merged_window = window;
+                            if assigner.is_merging() {
+                                loop {
+                                    let mut overlapping = state
+                                        .keys()
+                                        .filter_map(|(state_key, state_window)| {
+                                            (state_key == &keyed_key
+                                                && state_window.intersects(merged_window)
+                                                && !merged_windows.contains(state_window))
+                                            .then_some(*state_window)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    overlapping
+                                        .sort_by_key(|window| (window.start(), window.end()));
+                                    if overlapping.is_empty() {
+                                        break;
+                                    }
+                                    for overlapping_window in overlapping {
+                                        merged_window = merged_window.cover(overlapping_window);
+                                        merged_windows.push(overlapping_window);
+                                    }
+                                }
+                                merged_windows.sort_by_key(|window| (window.start(), window.end()));
+                            } else if state.contains_key(&(keyed_key.clone(), window)) {
+                                merged_windows.push(window);
+                            }
+
+                            if window_cleanup_time(merged_window, allowed_lateness)
+                                <= current_watermark
+                            {
+                                for merged_window in merged_windows {
+                                    state.remove(&(keyed_key.clone(), merged_window));
+                                }
                                 continue;
                             }
                             is_skipped_element = false;
-                            let key = (keyed.key.clone(), window);
-                            if let Some(accumulator) = state.get_mut(&key) {
-                                accumulator.value = Arc::new(
-                                    reducer(accumulator.value.as_ref(), keyed.value.as_ref())
-                                        .map_err(|error| BatchError {
-                                            record_index: Some(record_index),
-                                            message: error.to_string(),
-                                        })?,
+
+                            let mut value = None::<Arc<T>>;
+                            let mut window_insertion_order = None::<usize>;
+                            for merged_window in merged_windows {
+                                let Some(accumulator) =
+                                    state.remove(&(keyed_key.clone(), merged_window))
+                                else {
+                                    continue;
+                                };
+                                window_insertion_order = Some(
+                                    window_insertion_order
+                                        .map_or(accumulator.insertion_order, |order| {
+                                            order.min(accumulator.insertion_order)
+                                        }),
                                 );
-                            } else {
-                                state.insert(
-                                    key.clone(),
-                                    WindowAccumulator {
-                                        value: Arc::clone(&keyed.value),
-                                        insertion_order,
-                                        fired: false,
-                                    },
-                                );
-                                insertion_order =
-                                    insertion_order.checked_add(1).ok_or_else(|| BatchError {
-                                        record_index: Some(record_index),
-                                        message: "window insertion order overflowed".to_owned(),
-                                    })?;
+                                value = Some(match value {
+                                    Some(previous) => Arc::new(
+                                        reducer(previous.as_ref(), accumulator.value.as_ref())
+                                            .map_err(|error| BatchError {
+                                                record_index: Some(record_index),
+                                                message: error.to_string(),
+                                            })?,
+                                    ),
+                                    None => accumulator.value,
+                                });
                             }
 
-                            if window.max_timestamp() <= current_watermark {
+                            let value = match value {
+                                Some(previous) => Arc::new(
+                                    reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
+                                        |error| BatchError {
+                                            record_index: Some(record_index),
+                                            message: error.to_string(),
+                                        },
+                                    )?,
+                                ),
+                                None => Arc::clone(&keyed.value),
+                            };
+                            let insertion_order = match window_insertion_order {
+                                Some(order) => order,
+                                None => {
+                                    let order = insertion_order;
+                                    insertion_order =
+                                        insertion_order.checked_add(1).ok_or_else(|| {
+                                            BatchError {
+                                                record_index: Some(record_index),
+                                                message: "window insertion order overflowed"
+                                                    .to_owned(),
+                                            }
+                                        })?;
+                                    order
+                                }
+                            };
+                            let key = (keyed_key.clone(), merged_window);
+                            state.insert(
+                                key.clone(),
+                                WindowAccumulator {
+                                    value,
+                                    insertion_order,
+                                    fired: false,
+                                },
+                            );
+
+                            if merged_window.max_timestamp() <= current_watermark {
                                 if let Some(accumulator) = state.get_mut(&key) {
                                     accumulator.fired = true;
                                     output.push(RuntimeEvent::Record(RuntimeRecord::new(
                                         Arc::clone(&accumulator.value) as SharedValue,
-                                        Some(window.max_timestamp()),
+                                        Some(merged_window.max_timestamp()),
                                     )));
                                 }
                             }
