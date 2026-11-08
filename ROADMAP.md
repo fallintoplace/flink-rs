@@ -16,7 +16,8 @@ behavior, not just a similarly named API.
 - [x] Latency markers and backlog record attributes through transforms and
       union combination
 - [x] Tumbling-window staggering with aligned, random, and natural policies
-- [ ] Source idleness detection and multi-subpartition input handling
+- [x] Source idleness detection for watermark generators
+- [ ] Multi-subpartition input handling
 - [x] Default event-time triggers and keyed window state for tumbling/sliding
       reductions, allowed lateness, cleanup, late refiring, and typed late-data
       side outputs

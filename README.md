@@ -8,10 +8,11 @@ reference snapshot is `4fb928ed93fcb24b58beba1b5e5d55b8168b1752`.
 ## Current scope
 
 `flink-rs-core` provides timestamped stream records, latency markers, backlog
-attributes, periodic bounded and ascending watermark generators, multi-input
-watermark handling, time windows, and aligned tumbling and sliding event-time
-window assigners. Window assignment follows Flink's offset and negative-timestamp
-semantics, with checked errors at integer boundaries.
+attributes, periodic bounded and ascending watermark generators with source
+idleness detection, multi-input watermark handling, time windows, and aligned
+tumbling and sliding event-time window assigners. Window assignment follows
+Flink's offset and negative-timestamp semantics, with checked errors at integer
+boundaries.
 
 `flink-rs-streaming` provides typed bounded collection and event sources,
 `map`, `try_map`, `flat_map`, `filter`, `key_by`, per-key `reduce`, `union`,

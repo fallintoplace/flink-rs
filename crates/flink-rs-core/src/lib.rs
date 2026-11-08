@@ -13,7 +13,7 @@ pub use stream::{
 };
 pub use watermark_generator::{
     AscendingTimestampsWatermarks, BoundedOutOfOrdernessWatermarks, WatermarkGenerator,
-    WatermarkGeneratorError, WatermarkGeneratorOutput,
+    WatermarkGeneratorError, WatermarkGeneratorOutput, WatermarksWithIdleness,
 };
 pub use watermark_valve::{StatusWatermarkValve, WatermarkValveError, WatermarkValveOutput};
 pub use window::{
