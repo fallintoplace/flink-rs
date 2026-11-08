@@ -5,14 +5,44 @@ use std::thread;
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, GraphValidationError,
-    OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows, StreamBuildError,
-    StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
+    EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, ExecutionError,
+    GraphValidationError, OperatorStage, OutputTag, SinkFunction, SlidingEventTimeWindows,
+    StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
     TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError, WindowError,
     WindowTrigger,
 };
 
 struct EveryTwoElements;
+
+struct NearbyStartMergingAssigner;
+
+impl EventTimeWindowAssigner<(char, i32)> for NearbyStartMergingAssigner {
+    fn assign_windows(
+        &self,
+        _value: &(char, i32),
+        timestamp: Option<i64>,
+    ) -> Result<Vec<flink_rs_core::TimeWindow>, WindowError> {
+        let Some(timestamp) = timestamp.filter(|timestamp| *timestamp != i64::MIN) else {
+            return Err(WindowError::MissingTimestamp);
+        };
+        let end = timestamp
+            .checked_add(2)
+            .ok_or(WindowError::ArithmeticOverflow)?;
+        Ok(vec![flink_rs_core::TimeWindow::new(timestamp, end)?])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+
+    fn merge_window(
+        &self,
+        candidate: flink_rs_core::TimeWindow,
+        existing: flink_rs_core::TimeWindow,
+    ) -> Option<flink_rs_core::TimeWindow> {
+        (candidate.start().abs_diff(existing.start()) <= 3).then(|| candidate.cover(existing))
+    }
+}
 
 impl WindowTrigger<(char, i32)> for EveryTwoElements {
     fn on_element(
@@ -1894,6 +1924,27 @@ fn fixed_gap_sessions_merge_touching_windows_per_key_and_keep_gaps_separate() {
             StreamRecord::with_timestamp(('x', 6), 29),
             StreamRecord::with_timestamp(('x', 5), 40),
         ]
+    );
+}
+
+#[test]
+fn custom_window_assigner_controls_its_pairwise_merge_policy() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 0),
+            StreamRecord::with_timestamp(('x', 2), 3),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(NearbyStartMergingAssigner)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 4)]
     );
 }
 

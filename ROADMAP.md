@@ -26,8 +26,8 @@ behavior, not just a similarly named API.
 - [x] Fixed-gap and dynamic-gap event-time sessions with per-key merging
 - [x] Custom triggers with per-window state, event-time timers, bounded-input
       processing-time timers, fire/purge results, and session-state merging
-- [ ] Processing-time timers that run while inputs are idle and user-defined
-      window merging policies
+- [x] User-defined pairwise window-merging policies for event-time assigners
+- [ ] Processing-time timers that run while inputs are idle
 
 ## DataStream API and execution
 

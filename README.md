@@ -42,7 +42,7 @@ Window triggers support named per-window state, event-time timers, and
 fire/purge results. Session triggers can opt into merging, fold named state,
 and re-register timers in `on_merge`; selected state carries forward while
 old-window state is cleared. Trigger state is also cleared when windows expire.
-User-defined merging policies are not supported yet.
+Custom assigners can define their own pairwise window-merging policies.
 Transformation callbacks should treat values as immutable, including values
 with interior mutability.
 

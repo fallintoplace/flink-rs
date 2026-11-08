@@ -976,12 +976,22 @@ pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
         self.assign_windows(value, timestamp)
     }
 
-    /// Returns whether overlapping or boundary-adjacent windows merge per key.
-    ///
-    /// The local runtime merges their contents using [`TimeWindow::intersects`]
-    /// and [`TimeWindow::cover`].
+    /// Returns whether this assigner merges windows per key.
     fn is_merging(&self) -> bool {
         false
+    }
+
+    /// Returns the result of merging `candidate` with `existing`, if the
+    /// assigner's policy combines them.
+    ///
+    /// The runtime checks existing windows in start/end order and repeats the
+    /// scan when a merge expands the candidate. Merging assigners can override
+    /// this method to define a custom policy. By default, overlapping or
+    /// boundary-adjacent windows merge into their covering window.
+    fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
+        candidate
+            .intersects(existing)
+            .then(|| candidate.cover(existing))
     }
 }
 
@@ -1913,23 +1923,29 @@ where
                             let mut merged_window = window;
                             if assigner.is_merging() {
                                 loop {
-                                    let mut overlapping = state
+                                    let mut existing_windows = state
                                         .keys()
                                         .filter_map(|(state_key, state_window)| {
                                             (state_key == &keyed_key
-                                                && state_window.intersects(merged_window)
                                                 && !merged_windows.contains(state_window))
                                             .then_some(*state_window)
                                         })
                                         .collect::<Vec<_>>();
-                                    overlapping
+                                    existing_windows
                                         .sort_by_key(|window| (window.start(), window.end()));
-                                    if overlapping.is_empty() {
-                                        break;
+
+                                    let mut did_merge = false;
+                                    for existing_window in existing_windows {
+                                        if let Some(result) =
+                                            assigner.merge_window(merged_window, existing_window)
+                                        {
+                                            merged_window = result;
+                                            merged_windows.push(existing_window);
+                                            did_merge = true;
+                                        }
                                     }
-                                    for overlapping_window in overlapping {
-                                        merged_window = merged_window.cover(overlapping_window);
-                                        merged_windows.push(overlapping_window);
+                                    if !did_merge {
+                                        break;
                                     }
                                 }
                                 merged_windows.sort_by_key(|window| (window.start(), window.end()));
