@@ -51,7 +51,6 @@ impl TimeWindow {
     }
 
     /// Returns the smallest window covering both windows.
-    /// Returns the smallest window covering both windows.
     pub const fn cover(self, other: Self) -> Self {
         Self {
             start: if self.start < other.start {

@@ -1123,6 +1123,8 @@ where
         for ((key, window), accumulator) in state.iter() {
             let cleanup_time = window_cleanup_time(*window, allowed_lateness);
             let mut timestamps = accumulator.trigger_state.event_time_timers.clone();
+            // Flink does not schedule cleanup at end-of-time, but an existing
+            // trigger timer there still runs the cleanup callback.
             if cleanup_time != i64::MAX {
                 timestamps.insert(cleanup_time);
             }
@@ -1135,7 +1137,7 @@ where
                         accumulator.insertion_order,
                         key.clone(),
                         *window,
-                        cleanup_time != i64::MAX && timestamp == cleanup_time,
+                        timestamp == cleanup_time,
                     ));
                 }
             }

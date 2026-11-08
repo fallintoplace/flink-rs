@@ -1422,6 +1422,67 @@ fn saturated_cleanup_time_does_not_wrap_past_max_watermark() {
 }
 
 #[test]
+fn cleanup_at_max_watermark_clears_trigger_state() {
+    for allowed_lateness_millis in [1, 2] {
+        let environment = ExecutionEnvironment::new();
+        let clear_calls = Arc::new(AtomicUsize::new(0));
+        let collected = environment
+            .from_elements([
+                StreamElement::Record(StreamRecord::with_timestamp(('x', 1), i64::MAX - 2)),
+                StreamElement::Watermark(Watermark::MAX),
+            ])
+            .key_by(|(key, _)| *key)
+            .window(TumblingEventTimeWindows::new(10, 7).unwrap())
+            .allowed_lateness(Duration::from_millis(allowed_lateness_millis))
+            .unwrap()
+            .trigger(TimerTrigger {
+                timer_timestamp: i64::MAX,
+                register_on_timestamp: None,
+                clear_calls: Arc::clone(&clear_calls),
+            })
+            .unwrap()
+            .reduce(|previous, current| (previous.0, previous.1 + current.1))
+            .collect_records();
+
+        environment.execute().unwrap();
+
+        assert_eq!(
+            collected.values().unwrap(),
+            vec![StreamRecord::with_timestamp(('x', 1), i64::MAX - 1)]
+        );
+        assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn max_cleanup_time_is_not_scheduled_without_an_existing_max_timer() {
+    let environment = ExecutionEnvironment::new();
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), i64::MAX - 2)),
+            StreamElement::Watermark(Watermark::MAX),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 7).unwrap())
+        .allowed_lateness(Duration::from_millis(1))
+        .unwrap()
+        .trigger(TimerTrigger {
+            timer_timestamp: i64::MAX,
+            register_on_timestamp: Some(i64::MIN),
+            clear_calls: Arc::clone(&clear_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn fixed_gap_sessions_merge_touching_windows_per_key_and_keep_gaps_separate() {
     let environment = ExecutionEnvironment::new();
     let collected = environment
