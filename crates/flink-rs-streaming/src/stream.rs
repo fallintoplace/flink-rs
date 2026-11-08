@@ -8,6 +8,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
 
 use flink_rs_core::{
     SlidingEventTimeWindows, StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
@@ -16,8 +17,8 @@ use flink_rs_core::{
 
 use crate::ExecutionPlan;
 use crate::graph::{
-    BatchError, BatchFn, FilterFn, FlatMapFn, GraphBuilder, MapFn, RuntimeEvent, RuntimeRecord,
-    SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
+    BatchError, BatchFn, FilterFn, FlatMapFn, GraphBuilder, MapFn, OperatorOutput, RuntimeEvent,
+    RuntimeRecord, SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
@@ -181,6 +182,36 @@ pub struct DataStream<T> {
     value_type: PhantomData<fn() -> T>,
 }
 
+/// Identifier for values emitted to an operator side output.
+pub struct OutputTag<T> {
+    id: Arc<str>,
+    value_type: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for OutputTag<T> {
+    fn clone(&self) -> Self {
+        Self {
+            id: Arc::clone(&self.id),
+            value_type: PhantomData,
+        }
+    }
+}
+
+impl<T> OutputTag<T> {
+    /// Creates a side-output identifier.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: Arc::from(id.into()),
+            value_type: PhantomData,
+        }
+    }
+
+    /// Returns this tag's identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl<T> Clone for DataStream<T> {
     fn clone(&self) -> Self {
         Self {
@@ -198,6 +229,18 @@ where
     /// Returns the graph node that produces this stream.
     pub const fn node_id(&self) -> StreamNodeId {
         self.node_id
+    }
+
+    /// Creates a stream handle for values emitted with `output_tag`.
+    ///
+    /// If the operator does not emit that tag, the resulting stream contains
+    /// no records but still receives the operator's watermarks and statuses.
+    pub fn get_side_output(&self, output_tag: &OutputTag<T>) -> DataStream<T> {
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_side_output::<T>(self.node_id, output_tag.id().to_owned());
+        self.stream_for_node(node_id)
     }
 
     /// Maps each input value to one output value and preserves its timestamp.
@@ -605,7 +648,7 @@ where
                 )));
                 record_index += 1;
             }
-            Ok(output)
+            Ok(OperatorOutput::main(output))
         });
         let node_id = self
             .stream
@@ -627,6 +670,8 @@ where
         WindowedStream {
             stream: self.stream.clone(),
             assigner: Arc::new(assigner),
+            allowed_lateness: 0,
+            late_output_tag: None,
             key_type: PhantomData,
         }
     }
@@ -650,16 +695,49 @@ impl EventTimeWindowAssigner for SlidingEventTimeWindows {
     }
 }
 
+/// The requested window configuration cannot be represented by event-time milliseconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowConfigurationError {
+    /// Allowed lateness exceeds the supported event-time millisecond range.
+    AllowedLatenessOutOfRange {
+        /// The requested lateness after conversion to milliseconds.
+        milliseconds: u128,
+    },
+}
+
+impl fmt::Display for WindowConfigurationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllowedLatenessOutOfRange { milliseconds } => write!(
+                formatter,
+                "allowed lateness {milliseconds}ms exceeds the i64 event-time range"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WindowConfigurationError {}
+
 /// A keyed stream after event-time window assignment has been configured.
 pub struct WindowedStream<K, T, A> {
     stream: DataStream<KeyedValue<K, T>>,
     assigner: Arc<A>,
+    allowed_lateness: i64,
+    late_output_tag: Option<String>,
     key_type: PhantomData<fn() -> K>,
 }
 
 struct WindowAccumulator<T> {
     value: Arc<T>,
     insertion_order: usize,
+    fired: bool,
+}
+
+fn window_cleanup_time(window: TimeWindow, allowed_lateness: i64) -> i64 {
+    window
+        .max_timestamp()
+        .checked_add(allowed_lateness)
+        .unwrap_or(i64::MAX)
 }
 
 impl<K, T, A> WindowedStream<K, T, A>
@@ -668,6 +746,28 @@ where
     T: Send + Sync + 'static,
     A: EventTimeWindowAssigner,
 {
+    /// Sets how long a window accepts records after its maximum timestamp.
+    ///
+    /// Durations are converted to whole milliseconds. Flink's event-time
+    /// timers use millisecond timestamps, so sub-millisecond precision is
+    /// truncated. A window is cleaned up when its maximum timestamp plus this
+    /// duration is reached by the watermark.
+    pub fn allowed_lateness(
+        mut self,
+        lateness: Duration,
+    ) -> Result<Self, WindowConfigurationError> {
+        let milliseconds = lateness.as_millis();
+        self.allowed_lateness = i64::try_from(milliseconds)
+            .map_err(|_| WindowConfigurationError::AllowedLatenessOutOfRange { milliseconds })?;
+        Ok(self)
+    }
+
+    /// Sends records that are late for every assigned window to `output_tag`.
+    pub fn side_output_late_data(mut self, output_tag: &OutputTag<T>) -> Self {
+        self.late_output_tag = Some(output_tag.id().to_owned());
+        self
+    }
+
     /// Reduces each key and event-time window, emitting one result when its
     /// end is reached by a watermark. Window state is local to one execution.
     pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
@@ -688,9 +788,13 @@ where
         E: fmt::Display,
     {
         let assigner = Arc::clone(&self.assigner);
+        let allowed_lateness = self.allowed_lateness;
+        let late_output_tag = self.late_output_tag.clone();
         let reduce: BatchFn = Arc::new(move |events| {
             let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<T>>::new();
             let mut output = Vec::new();
+            let mut late_output = Vec::new();
+            let mut late_records_dropped = 0usize;
             let mut current_watermark = i64::MIN;
             let mut insertion_order = 0usize;
             let mut record_index = 0usize;
@@ -714,14 +818,16 @@ where
                                     message: error.to_string(),
                                 }
                             })?;
+                        let mut is_skipped_element = true;
                         for window in windows {
-                            if window.max_timestamp() <= current_watermark {
+                            if window_cleanup_time(window, allowed_lateness) <= current_watermark {
                                 continue;
                             }
+                            is_skipped_element = false;
                             let key = (keyed.key.clone(), window);
-                            if let Some(previous) = state.get_mut(&key) {
-                                previous.value = Arc::new(
-                                    reducer(previous.value.as_ref(), keyed.value.as_ref())
+                            if let Some(accumulator) = state.get_mut(&key) {
+                                accumulator.value = Arc::new(
+                                    reducer(accumulator.value.as_ref(), keyed.value.as_ref())
                                         .map_err(|error| BatchError {
                                             record_index: Some(record_index),
                                             message: error.to_string(),
@@ -729,10 +835,11 @@ where
                                 );
                             } else {
                                 state.insert(
-                                    key,
+                                    key.clone(),
                                     WindowAccumulator {
                                         value: Arc::clone(&keyed.value),
                                         insertion_order,
+                                        fired: false,
                                     },
                                 );
                                 insertion_order =
@@ -740,6 +847,31 @@ where
                                         record_index: Some(record_index),
                                         message: "window insertion order overflowed".to_owned(),
                                     })?;
+                            }
+
+                            if window.max_timestamp() <= current_watermark {
+                                if let Some(accumulator) = state.get_mut(&key) {
+                                    accumulator.fired = true;
+                                    output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                                        Arc::clone(&accumulator.value) as SharedValue,
+                                        Some(window.max_timestamp()),
+                                    )));
+                                }
+                            }
+                        }
+                        if is_skipped_element {
+                            if let Some(timestamp) = record.timestamp {
+                                if timestamp.saturating_add(allowed_lateness) <= current_watermark {
+                                    if late_output_tag.is_some() {
+                                        late_output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                                            Arc::clone(&keyed.value) as SharedValue,
+                                            record.timestamp,
+                                        )));
+                                    } else {
+                                        late_records_dropped =
+                                            late_records_dropped.saturating_add(1);
+                                    }
+                                }
                             }
                         }
                         record_index += 1;
@@ -750,8 +882,9 @@ where
                             current_watermark = timestamp;
                             let mut due = state
                                 .iter()
-                                .filter(|((_, window), _)| {
-                                    window.max_timestamp() <= current_watermark
+                                .filter(|((_, window), accumulator)| {
+                                    !accumulator.fired
+                                        && window.max_timestamp() <= current_watermark
                                 })
                                 .map(|((key, window), accumulator)| {
                                     (
@@ -766,20 +899,57 @@ where
                                 (*max_timestamp, *order)
                             });
                             for (max_timestamp, _, key, window) in due {
-                                if let Some(accumulator) = state.remove(&(key, window)) {
+                                if let Some(accumulator) = state.get_mut(&(key, window)) {
+                                    accumulator.fired = true;
                                     output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                                        accumulator.value,
+                                        Arc::clone(&accumulator.value) as SharedValue,
                                         Some(max_timestamp),
                                     )));
                                 }
                             }
+
+                            let mut expired = state
+                                .iter()
+                                .filter_map(|((key, window), accumulator)| {
+                                    let cleanup_time =
+                                        window_cleanup_time(*window, allowed_lateness);
+                                    (cleanup_time != i64::MAX && cleanup_time <= current_watermark)
+                                        .then(|| {
+                                            (
+                                                cleanup_time,
+                                                accumulator.insertion_order,
+                                                key.clone(),
+                                                *window,
+                                            )
+                                        })
+                                })
+                                .collect::<Vec<_>>();
+                            expired
+                                .sort_by_key(|(cleanup_time, order, _, _)| (*cleanup_time, *order));
+                            for (_, _, key, window) in expired {
+                                state.remove(&(key, window));
+                            }
+
                             output.push(event.clone());
+                            late_output.push(event.clone());
                         }
                     }
-                    RuntimeEvent::WatermarkStatus(_) => output.push(event.clone()),
+                    RuntimeEvent::WatermarkStatus(_) => {
+                        output.push(event.clone());
+                        late_output.push(event.clone());
+                    }
                 }
             }
-            Ok(output)
+
+            let mut side_outputs = HashMap::new();
+            if let Some(tag_id) = &late_output_tag {
+                side_outputs.insert(tag_id.clone(), late_output);
+            }
+            Ok(OperatorOutput {
+                main: output,
+                side_outputs,
+                late_records_dropped,
+            })
         });
         let node_id = self
             .stream

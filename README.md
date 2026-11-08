@@ -23,10 +23,11 @@ inputs in round-robin order and advance watermarks across active inputs.
 
 Keyed streams support tumbling and sliding event-time window reductions.
 Windows fire when their maximum timestamp is reached, and their output records
-use that timestamp. The current window operator uses zero allowed lateness, so
-it drops records assigned to windows that have already fired. Transformation
-callbacks should treat values as immutable, including values with interior
-mutability.
+use that timestamp. `allowed_lateness` retains window state until its cleanup
+watermark; accepted late records update and emit the window again. Use a typed
+`OutputTag` to collect records that are late for every assigned window.
+Transformation callbacks should treat values as immutable, including values
+with interior mutability.
 
 ```rust
 use flink_rs_streaming::ExecutionEnvironment;
@@ -48,10 +49,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Event-time windows use the same bounded executor:
 
 ```rust
-use flink_rs_streaming::{ExecutionEnvironment, StreamRecord, TumblingEventTimeWindows};
+use std::time::Duration;
+
+use flink_rs_streaming::{
+    ExecutionEnvironment, OutputTag, StreamRecord, TumblingEventTimeWindows,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let environment = ExecutionEnvironment::new();
+    let late_tag = OutputTag::<(&str, i32)>::new("late-records");
     let result = environment
         .from_records([
             StreamRecord::with_timestamp(("shop-1", 2), 1_000),
@@ -59,22 +65,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .key_by(|(shop, _)| *shop)
         .window(TumblingEventTimeWindows::new(1_000, 0)?)
+        .allowed_lateness(Duration::from_secs(5))?
+        .side_output_late_data(&late_tag)
         .reduce(|previous, current| (previous.0, previous.1 + current.1))
         .collect_records();
+    let late = result.get_side_output(&late_tag).collect_records();
 
     environment.execute()?;
     assert_eq!(
         result.values()?,
         vec![StreamRecord::with_timestamp(("shop-1", 5), 1_999)]
     );
+    assert!(late.values()?.is_empty());
     Ok(())
 }
 ```
 
 The local executor keeps bounded edge outputs in memory and runs one job at a
 time per environment. It does not provide parallel execution, unbounded
-sources, allowed lateness, side outputs, durable keyed state, checkpointing, or
-distributed scheduling yet.
+sources, custom triggers, merging windows, durable keyed state, checkpointing,
+or distributed scheduling yet.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

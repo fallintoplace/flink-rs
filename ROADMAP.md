@@ -16,9 +16,9 @@ behavior, not just a similarly named API.
 - [ ] Latency markers, record attributes, and tumbling-window staggering
 - [ ] Source idleness detection and multi-subpartition input handling
 - [x] Default event-time triggers and keyed window state for tumbling/sliding
-      reductions, including zero-lateness late-record dropping
-- [ ] Allowed lateness, late-data side outputs, custom triggers, and merging
-      windows
+      reductions, allowed lateness, cleanup, late refiring, and typed late-data
+      side outputs
+- [ ] Custom triggers and merging windows
 
 ## DataStream API and execution
 
@@ -28,9 +28,10 @@ behavior, not just a similarly named API.
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
 - [x] Local key selection and per-key reductions that emit on each input
 - [x] Watermark/status propagation through transforms, round-robin union with
-      multi-input watermark alignment, and keyed event-time window reductions
-- [ ] Physical key partitioning, side outputs, rich transforms, value
-      serializers, and task-edge copy semantics
+      multi-input watermark alignment, keyed event-time window reductions, and
+      tagged side-output streams
+- [ ] Physical key partitioning, network side-output routing, rich transforms,
+      value serializers, and task-edge copy semantics
 - [ ] Operator lifecycle for every transform, task chaining, and incremental
       input processing
 - [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics

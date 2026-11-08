@@ -68,7 +68,7 @@ impl TimeWindow {
     }
 }
 
-/// Configuration or timestamp errors raised by event-time window assignment.
+/// Configuration or timestamp errors raised by event-time window operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
     /// A tumbling or sliding window has a non-positive size.

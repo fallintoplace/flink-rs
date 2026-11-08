@@ -2,11 +2,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use flink_rs_streaming::{
-    ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, SinkFunction,
-    SlidingEventTimeWindows, StreamElement, StreamNodeKind, StreamRecord, TumblingEventTimeWindows,
-    Watermark, WatermarkStatus,
+    ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, OutputTag,
+    SinkFunction, SlidingEventTimeWindows, StreamElement, StreamNodeKind, StreamRecord,
+    TumblingEventTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
 };
 
 #[test]
@@ -717,7 +718,7 @@ fn controls_pass_through_map_filter_flat_map_key_by_and_keyed_reduce() {
 #[test]
 fn windows_fire_at_max_timestamp_and_drop_records_that_are_already_late() {
     let environment = ExecutionEnvironment::new();
-    let collected = environment
+    let windowed = environment
         .from_elements([
             StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
             StreamElement::Watermark(Watermark::new(8)),
@@ -727,14 +728,22 @@ fn windows_fire_at_max_timestamp_and_drop_records_that_are_already_late() {
         ])
         .key_by(|(key, _)| *key)
         .window(TumblingEventTimeWindows::new(10, 0).unwrap())
-        .reduce(|previous, current| (previous.0, previous.1 + current.1))
-        .collect_records();
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = windowed.node_id();
+    let collected = windowed.collect_records();
 
-    environment.execute().unwrap();
+    let report = environment.execute().unwrap();
 
     assert_eq!(
         collected.values().unwrap(),
         vec![StreamRecord::with_timestamp(('x', 5), 9)]
+    );
+    assert_eq!(
+        report
+            .metrics_for(window_node)
+            .unwrap()
+            .late_records_dropped(),
+        1
     );
 }
 
@@ -1058,4 +1067,216 @@ fn control_events_do_not_count_as_records_in_node_metrics() {
     assert_eq!(report.metrics_for(source_node).unwrap().records_out(), 1);
     assert_eq!(report.metrics_for(mapped_node).unwrap().records_in(), 1);
     assert_eq!(report.metrics_for(mapped_node).unwrap().records_out(), 1);
+}
+
+#[test]
+fn allowed_lateness_refires_windows_for_accepted_late_records() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 2)),
+            StreamElement::Watermark(Watermark::new(13)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 4), 3)),
+            StreamElement::Watermark(Watermark::new(14)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 100), 4)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = windowed.node_id();
+    let collected = windowed.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), 9),
+            StreamRecord::with_timestamp(('x', 5), 9),
+            StreamRecord::with_timestamp(('x', 9), 9),
+        ]
+    );
+    assert_eq!(
+        report
+            .metrics_for(window_node)
+            .unwrap()
+            .late_records_dropped(),
+        1
+    );
+}
+
+#[test]
+fn too_late_records_are_available_from_a_typed_side_output() {
+    let environment = ExecutionEnvironment::new();
+    let late_tag = OutputTag::<(char, i32)>::new("late-records");
+    let main = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(14)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 99), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = main.node_id();
+    let main_results = main.collect_records();
+    let late_stream = main.get_side_output(&late_tag);
+    let late_node = late_stream.node_id();
+    let late_results = late_stream.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        main_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1), 9)]
+    );
+    assert_eq!(
+        late_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 99), 2)]
+    );
+    assert_eq!(report.metrics_for(window_node).unwrap().records_out(), 1);
+    assert_eq!(
+        report
+            .metrics_for(window_node)
+            .unwrap()
+            .late_records_dropped(),
+        0
+    );
+    assert_eq!(report.metrics_for(late_node).unwrap().records_in(), 1);
+    assert_eq!(report.metrics_for(late_node).unwrap().records_out(), 1);
+
+    let replay_environment = ExecutionEnvironment::new();
+    let replay_late_tag = OutputTag::<(char, i32)>::new("late-records");
+    let replay_source = replay_environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(14)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 99), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .side_output_late_data(&replay_late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let replayed_late = replay_source
+        .get_side_output(&replay_late_tag)
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect();
+
+    replay_environment.execute().unwrap();
+
+    assert!(replayed_late.values().unwrap().is_empty());
+}
+
+#[test]
+fn sliding_window_side_output_only_receives_records_late_for_every_window() {
+    let environment = ExecutionEnvironment::new();
+    let late_tag = OutputTag::<(char, i32)>::new("late-records");
+    let main = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 7)),
+            StreamElement::Watermark(Watermark::new(14)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 10), 8)),
+            StreamElement::Watermark(Watermark::new(19)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 100), 7)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(SlidingEventTimeWindows::new(10, 5, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let main_results = main.collect_records();
+    let late_results = main.get_side_output(&late_tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main_results.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 9),
+            StreamRecord::with_timestamp(('x', 1), 14),
+            StreamRecord::with_timestamp(('x', 11), 14),
+        ]
+    );
+    assert_eq!(
+        late_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 100), 7)]
+    );
+}
+
+#[test]
+fn allowed_lateness_uses_whole_milliseconds_and_rejects_unrepresentable_durations() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(10)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 100), 1)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_nanos(1_999_999))
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1), 9)]
+    );
+
+    let too_large = Duration::from_millis(i64::MAX as u64 + 1);
+    let empty = ExecutionEnvironment::new();
+    let keyed = empty
+        .from_records::<(char, i32), _>([])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap());
+    assert!(matches!(
+        keyed.allowed_lateness(too_large),
+        Err(WindowConfigurationError::AllowedLatenessOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn saturated_cleanup_time_does_not_wrap_past_max_watermark() {
+    let environment = ExecutionEnvironment::new();
+    let late_tag = OutputTag::<(char, i32)>::new("late-records");
+    let main = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::MAX),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 99), 1)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(i64::MAX as u64))
+        .unwrap()
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let main_results = main.collect_records();
+    let late_results = main.get_side_output(&late_tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1), 9)]
+    );
+    assert_eq!(
+        late_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 99), 1)]
+    );
 }

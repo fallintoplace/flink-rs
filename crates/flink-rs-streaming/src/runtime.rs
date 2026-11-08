@@ -8,7 +8,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use flink_rs_core::{StatusWatermarkValve, Watermark, WatermarkStatus, WatermarkValveOutput};
 
 use crate::graph::{
-    BatchFn, ExecutableGraph, Operator, OperatorNode, RuntimeEvent, RuntimeRecord, StreamNodeId,
+    BatchFn, ExecutableGraph, Operator, OperatorNode, OperatorOutput, RuntimeEvent, RuntimeRecord,
+    StreamNodeId,
 };
 use crate::{ExecutionPlan, GraphValidationError};
 
@@ -145,6 +146,7 @@ pub struct NodeMetrics {
     node_id: StreamNodeId,
     records_in: usize,
     records_out: usize,
+    late_records_dropped: usize,
 }
 
 impl NodeMetrics {
@@ -161,6 +163,11 @@ impl NodeMetrics {
     /// Returns the number of output records emitted by the operator.
     pub const fn records_out(self) -> usize {
         self.records_out
+    }
+
+    /// Returns the number of window records dropped after allowed lateness.
+    pub const fn late_records_dropped(self) -> usize {
+        self.late_records_dropped
     }
 }
 
@@ -193,7 +200,7 @@ impl ExecutionReport {
 
 pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
     let ExecutableGraph { plan, nodes } = graph;
-    let mut outputs = HashMap::<StreamNodeId, Vec<RuntimeEvent>>::with_capacity(nodes.len());
+    let mut outputs = HashMap::<StreamNodeId, OperatorOutput>::with_capacity(nodes.len());
     let mut metrics = Vec::with_capacity(plan.topological_order().len());
 
     for node_id in plan.topological_order() {
@@ -210,34 +217,48 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let records_in = input_outputs
-            .iter()
-            .try_fold(0usize, |total, events| {
-                total.checked_add(record_count(events))
-            })
-            .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?;
+        let records_in = if let Operator::SideOutput(tag_id) = &node.operator {
+            record_count(&side_output_events(input_outputs[0], tag_id))
+        } else {
+            input_outputs
+                .iter()
+                .try_fold(0usize, |total, output| {
+                    total.checked_add(record_count(&output.main))
+                })
+                .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?
+        };
 
         let output = match &node.operator {
-            Operator::Source(source) => run_source(node, source)?,
-            Operator::Map(mapper) => run_map(node, input_outputs[0], mapper)?,
-            Operator::FlatMap(mapper) => run_flat_map(node, input_outputs[0], mapper)?,
-            Operator::Filter(predicate) => run_filter(node, input_outputs[0], predicate)?,
+            Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
+            Operator::Map(mapper) => {
+                OperatorOutput::main(run_map(node, &input_outputs[0].main, mapper)?)
+            }
+            Operator::FlatMap(mapper) => {
+                OperatorOutput::main(run_flat_map(node, &input_outputs[0].main, mapper)?)
+            }
+            Operator::Filter(predicate) => {
+                OperatorOutput::main(run_filter(node, &input_outputs[0].main, predicate)?)
+            }
             Operator::Reduce(reducer) => run_batch(node, input_outputs[0], reducer)?,
-            Operator::Union => run_union(node, &input_outputs)?,
+            Operator::SideOutput(tag_id) => {
+                OperatorOutput::main(side_output_events(input_outputs[0], tag_id))
+            }
+            Operator::Union => OperatorOutput::main(run_union(node, &input_outputs)?),
             Operator::Sink {
                 open,
                 invoke,
                 close,
             } => {
-                run_sink(node, input_outputs[0], open, invoke, close)?;
-                Vec::new()
+                run_sink(node, &input_outputs[0].main, open, invoke, close)?;
+                OperatorOutput::default()
             }
         };
 
         metrics.push(NodeMetrics {
             node_id: *node_id,
             records_in,
-            records_out: record_count(&output),
+            records_out: record_count(&output.main),
+            late_records_dropped: output.late_records_dropped,
         });
         outputs.insert(*node_id, output);
     }
@@ -336,10 +357,10 @@ fn run_filter(
 
 fn run_batch(
     node: &OperatorNode,
-    input: &[RuntimeEvent],
+    input: &OperatorOutput,
     operation: &BatchFn,
-) -> Result<Vec<RuntimeEvent>, ExecutionError> {
-    match catch_unwind(AssertUnwindSafe(|| operation(input))) {
+) -> Result<OperatorOutput, ExecutionError> {
+    match catch_unwind(AssertUnwindSafe(|| operation(&input.main))) {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(ExecutionError::OperatorFailed {
             node_id: node.descriptor.id,
@@ -356,6 +377,17 @@ fn run_batch(
             message: panic_message(payload),
         }),
     }
+}
+
+fn side_output_events(input: &OperatorOutput, tag_id: &str) -> Vec<RuntimeEvent> {
+    input.side_outputs.get(tag_id).cloned().unwrap_or_else(|| {
+        input
+            .main
+            .iter()
+            .filter(|event| !matches!(event, RuntimeEvent::Record(_)))
+            .cloned()
+            .collect()
+    })
 }
 
 fn run_sink(
@@ -398,7 +430,7 @@ fn record_count(events: &[RuntimeEvent]) -> usize {
 
 fn run_union(
     node: &OperatorNode,
-    inputs: &[&Vec<RuntimeEvent>],
+    inputs: &[&OperatorOutput],
 ) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     let mut positions = vec![0usize; inputs.len()];
     let mut valve = StatusWatermarkValve::new(inputs.len());
@@ -407,8 +439,8 @@ fn run_union(
 
     loop {
         let mut advanced = false;
-        for (channel, events) in inputs.iter().enumerate() {
-            let Some(event) = events.get(positions[channel]) else {
+        for (channel, input) in inputs.iter().enumerate() {
+            let Some(event) = input.main.get(positions[channel]) else {
                 continue;
             };
             positions[channel] += 1;

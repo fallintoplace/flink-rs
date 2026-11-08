@@ -30,13 +30,30 @@ pub(crate) enum RuntimeEvent {
     WatermarkStatus(WatermarkStatus),
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct OperatorOutput {
+    pub(crate) main: Vec<RuntimeEvent>,
+    pub(crate) side_outputs: HashMap<String, Vec<RuntimeEvent>>,
+    pub(crate) late_records_dropped: usize,
+}
+
+impl OperatorOutput {
+    pub(crate) fn main(events: Vec<RuntimeEvent>) -> Self {
+        Self {
+            main: events,
+            side_outputs: HashMap::new(),
+            late_records_dropped: 0,
+        }
+    }
+}
+
 pub(crate) type SourceFn = Arc<dyn Fn() -> Vec<RuntimeEvent> + Send + Sync>;
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
 pub(crate) type BatchFn =
-    Arc<dyn Fn(&[RuntimeEvent]) -> Result<Vec<RuntimeEvent>, BatchError> + Send + Sync>;
+    Arc<dyn Fn(&[RuntimeEvent]) -> Result<OperatorOutput, BatchError> + Send + Sync>;
 pub(crate) struct BatchError {
     pub(crate) record_index: Option<usize>,
     pub(crate) message: String,
@@ -52,6 +69,7 @@ pub(crate) enum Operator {
     FlatMap(FlatMapFn),
     Filter(FilterFn),
     Reduce(BatchFn),
+    SideOutput(String),
     Union,
     Sink {
         open: SinkOpenFn,
@@ -114,6 +132,8 @@ pub enum StreamNodeKind {
     Reduce,
     /// A keyed event-time window reduction.
     WindowReduce,
+    /// A stream projected from an operator side output.
+    SideOutput,
     /// A multi-input stream merge.
     Union,
     /// A terminal consumer of records.
@@ -131,6 +151,7 @@ impl StreamNodeKind {
             Self::KeyBy => "KeyBy",
             Self::Reduce => "KeyedReduce",
             Self::WindowReduce => "WindowReduce",
+            Self::SideOutput => "SideOutput",
             Self::Union => "Union",
             Self::Sink => "Sink",
         }
@@ -145,6 +166,7 @@ impl StreamNodeKind {
             | Self::KeyBy
             | Self::Reduce
             | Self::WindowReduce
+            | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
             Self::Union => InputArity::AtLeast(2),
         }
@@ -548,6 +570,23 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_side_output<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        tag_id: String,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: format!("SideOutput({tag_id})"),
+            kind: StreamNodeKind::SideOutput,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<T>()],
+            output_type_id: Some(TypeId::of::<T>()),
+            input_types: vec![type_name::<T>()],
+            output_type: Some(type_name::<T>()),
+            operator: Operator::SideOutput(tag_id),
+        })
+    }
+
     pub(crate) fn add_union<T: 'static>(&mut self, parents: Vec<StreamNodeId>) -> StreamNodeId {
         let input_type_ids = vec![TypeId::of::<T>(); parents.len()];
         let input_types = vec![type_name::<T>(); parents.len()];
@@ -783,6 +822,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::KeyBy, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::Reduce(_))
+            | (StreamNodeKind::SideOutput, Operator::SideOutput(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })
     )
