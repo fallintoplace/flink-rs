@@ -2,8 +2,10 @@
 //! Typed stream handles and graph-building APIs.
 
 use std::any::type_name;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
@@ -11,8 +13,8 @@ use flink_rs_core::StreamRecord;
 
 use crate::ExecutionPlan;
 use crate::graph::{
-    FilterFn, FlatMapFn, GraphBuilder, MapFn, RuntimeRecord, SharedValue, SinkCloseFn, SinkFn,
-    SinkOpenFn, SourceFn, StreamNodeId,
+    BatchError, BatchFn, FilterFn, FlatMapFn, GraphBuilder, MapFn, RuntimeRecord, SharedValue,
+    SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
@@ -211,6 +213,40 @@ where
             .lock_graph()
             .add_filter::<T>(self.node_id, filter);
         self.stream_for_node(node_id)
+    }
+
+    /// Groups records using a selector and returns a keyed stream.
+    pub fn key_by<K, F>(&self, selector: F) -> KeyedStream<K, T>
+    where
+        K: Send + Sync + 'static,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        self.try_key_by(move |value| Ok::<K, Infallible>(selector(value)))
+    }
+
+    /// Groups records using a selector that can fail while processing a record.
+    pub fn try_key_by<K, F, E>(&self, selector: F) -> KeyedStream<K, T>
+    where
+        K: Send + Sync + 'static,
+        F: Fn(&T) -> Result<K, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        let key_selector: MapFn = Arc::new(move |record| {
+            let value = typed_arc::<T>(record)?;
+            let key = selector(value.as_ref()).map_err(|error| error.to_string())?;
+            Ok(Arc::new(KeyedValue { key, value }) as SharedValue)
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_key_by::<T, KeyedValue<K, T>>(
+                self.node_id,
+                type_name::<KeyedStream<K, T>>(),
+                key_selector,
+            );
+        KeyedStream {
+            stream: self.stream_for_node(node_id),
+        }
     }
 
     /// Merges this stream with streams from the same environment.
@@ -413,6 +449,111 @@ fn typed_value<T: Send + Sync + 'static>(record: &RuntimeRecord) -> Result<&T, S
             type_name::<T>()
         )
     })
+}
+
+fn typed_arc<T: Send + Sync + 'static>(record: &RuntimeRecord) -> Result<Arc<T>, String> {
+    Arc::clone(&record.value).downcast::<T>().map_err(|_| {
+        format!(
+            "runtime value does not match expected type {}",
+            type_name::<T>()
+        )
+    })
+}
+
+struct KeyedValue<K, T> {
+    key: K,
+    value: Arc<T>,
+}
+
+/// A stream whose records have been grouped by a selected key.
+pub struct KeyedStream<K, T> {
+    stream: DataStream<KeyedValue<K, T>>,
+}
+
+impl<K, T> Clone for KeyedStream<K, T> {
+    fn clone(&self) -> Self {
+        Self {
+            stream: self.stream.clone(),
+        }
+    }
+}
+
+impl<K, T> KeyedStream<K, T>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    /// Returns the graph node that applies the key selector.
+    pub const fn node_id(&self) -> StreamNodeId {
+        self.stream.node_id
+    }
+
+    /// Reduces values independently for each key.
+    ///
+    /// The reducer emits an updated aggregate for every input record. Its state
+    /// is local to one execution and starts empty when the environment runs
+    /// again.
+    pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
+    where
+        F: Fn(&T, &T) -> T + Send + Sync + 'static,
+    {
+        self.try_reduce(move |previous, current| Ok::<T, Infallible>(reducer(previous, current)))
+    }
+
+    /// Reduces values independently for each key with a fallible reducer.
+    ///
+    /// The error identifies the input record that failed. Successful records
+    /// emit an updated aggregate immediately in input order.
+    pub fn try_reduce<F, E>(&self, reducer: F) -> DataStream<T>
+    where
+        F: Fn(&T, &T) -> Result<T, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        let reduce: BatchFn = Arc::new(move |records| {
+            let mut state = HashMap::<K, Arc<T>>::new();
+            let mut output = Vec::with_capacity(records.len());
+            for (record_index, record) in records.iter().enumerate() {
+                let keyed = record
+                    .value
+                    .as_ref()
+                    .downcast_ref::<KeyedValue<K, T>>()
+                    .ok_or_else(|| BatchError {
+                        record_index: Some(record_index),
+                        message: "runtime value does not match keyed stream type".to_owned(),
+                    })?;
+                let aggregate = match state.get_mut(&keyed.key) {
+                    Some(previous) => {
+                        let aggregate =
+                            Arc::new(reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
+                                |error| BatchError {
+                                    record_index: Some(record_index),
+                                    message: error.to_string(),
+                                },
+                            )?);
+                        *previous = Arc::clone(&aggregate);
+                        aggregate
+                    }
+                    None => {
+                        let aggregate = Arc::clone(&keyed.value);
+                        state.insert(keyed.key.clone(), Arc::clone(&aggregate));
+                        aggregate
+                    }
+                };
+                output.push(RuntimeRecord::new(aggregate, record.timestamp));
+            }
+            Ok(output)
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_reduce::<KeyedValue<K, T>, T>(
+                self.stream.node_id,
+                type_name::<KeyedStream<K, T>>(),
+                reduce,
+            );
+        self.stream.stream_for_node(node_id)
+    }
 }
 
 /// Handle for one terminal sink in the stream graph.

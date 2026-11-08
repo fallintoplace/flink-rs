@@ -471,6 +471,157 @@ fn for_each_supports_mutable_state_without_cloning_records() {
 }
 
 #[test]
+fn keyed_reduce_emits_the_running_value_for_each_key() {
+    let environment = ExecutionEnvironment::new();
+    let keyed = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 1), 10),
+            StreamRecord::with_timestamp(('b', 10), 20),
+            StreamRecord::with_timestamp(('a', 3), 30),
+            StreamRecord::with_timestamp(('a', 5), 40),
+        ])
+        .key_by(|(key, _)| *key);
+    let reduced = keyed.reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let collected = reduced.collect_records();
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 10),
+            StreamRecord::with_timestamp(('b', 10), 20),
+            StreamRecord::with_timestamp(('a', 4), 30),
+            StreamRecord::with_timestamp(('a', 9), 40),
+        ]
+    );
+    assert_eq!(
+        report.plan().graph().nodes()[1].kind(),
+        StreamNodeKind::KeyBy
+    );
+    assert_eq!(
+        report.plan().graph().nodes()[2].kind(),
+        StreamNodeKind::Reduce
+    );
+    assert_eq!(
+        report.metrics_for(reduced.node_id()).unwrap().records_in(),
+        4
+    );
+    assert_eq!(
+        report.metrics_for(reduced.node_id()).unwrap().records_out(),
+        4
+    );
+}
+
+#[test]
+fn key_selectors_run_lazily_and_keyed_branches_keep_independent_state() {
+    let environment = ExecutionEnvironment::new();
+    let selector_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&selector_calls);
+    let keyed = environment
+        .from_collection([('a', 1), ('a', 2)])
+        .key_by(move |(key, _)| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            *key
+        });
+    let sum = keyed
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect();
+    let max = keyed
+        .reduce(|previous, current| (previous.0, previous.1.max(current.1)))
+        .collect();
+
+    assert_eq!(selector_calls.load(Ordering::Relaxed), 0);
+    environment.execute().unwrap();
+
+    assert_eq!(selector_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(sum.values().unwrap(), vec![('a', 1), ('a', 3)]);
+    assert_eq!(max.values().unwrap(), vec![('a', 1), ('a', 2)]);
+}
+
+#[test]
+fn keyed_reduce_resets_its_state_for_each_execution() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection([('x', 2), ('x', 3)])
+        .key_by(|(key, _)| *key)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect();
+
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![('x', 2), ('x', 5)]);
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![('x', 2), ('x', 5)]);
+}
+
+#[test]
+fn fallible_key_selector_reports_the_failing_record() {
+    let environment = ExecutionEnvironment::new();
+    let keyed = environment.from_collection([-1, 2]).try_key_by(|value| {
+        if *value < 0 {
+            Err("negative key")
+        } else {
+            Ok(value % 2)
+        }
+    });
+    let keyed_node = keyed.node_id();
+    keyed.reduce(|previous, _current| *previous).collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        }) if node_id == keyed_node && message == "negative key"
+    ));
+}
+
+#[test]
+fn keyed_reduce_on_empty_input_emits_no_values() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection::<(char, i32), _>([])
+        .key_by(|(key, _)| *key)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
+fn fallible_keyed_reducer_reports_the_failing_record() {
+    let environment = ExecutionEnvironment::new();
+    let reduced = environment
+        .from_collection([('x', i32::MAX), ('x', 1), ('y', 2)])
+        .key_by(|(key, _)| *key)
+        .try_reduce(|previous, current| {
+            previous
+                .1
+                .checked_add(current.1)
+                .map(|sum| (previous.0, sum))
+                .ok_or("sum overflow")
+        });
+    let reduce_node = reduced.node_id();
+    let collected = reduced.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == reduce_node && message == "sum overflow"
+    ));
+    assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
 fn one_environment_rejects_overlapping_executions() {
     struct BlockingSink {
         entered: Arc<Barrier>,

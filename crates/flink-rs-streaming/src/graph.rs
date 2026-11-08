@@ -26,6 +26,12 @@ pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
+pub(crate) type BatchFn =
+    Arc<dyn Fn(&[RuntimeRecord]) -> Result<Vec<RuntimeRecord>, BatchError> + Send + Sync>;
+pub(crate) struct BatchError {
+    pub(crate) record_index: Option<usize>,
+    pub(crate) message: String,
+}
 pub(crate) type SinkOpenFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub(crate) type SinkFn = Arc<dyn Fn(&RuntimeRecord) -> Result<(), String> + Send + Sync>;
 pub(crate) type SinkCloseFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
@@ -36,6 +42,7 @@ pub(crate) enum Operator {
     Map(MapFn),
     FlatMap(FlatMapFn),
     Filter(FilterFn),
+    Reduce(BatchFn),
     Union,
     Sink {
         open: SinkOpenFn,
@@ -92,6 +99,10 @@ pub enum StreamNodeKind {
     FlatMap,
     /// A predicate that keeps or drops each input record.
     Filter,
+    /// A key selector used to create a keyed stream.
+    KeyBy,
+    /// A stateful per-key reduction.
+    Reduce,
     /// A multi-input stream merge.
     Union,
     /// A terminal consumer of records.
@@ -106,6 +117,8 @@ impl StreamNodeKind {
             Self::Map => "Map",
             Self::FlatMap => "FlatMap",
             Self::Filter => "Filter",
+            Self::KeyBy => "KeyBy",
+            Self::Reduce => "KeyedReduce",
             Self::Union => "Union",
             Self::Sink => "Sink",
         }
@@ -114,7 +127,9 @@ impl StreamNodeKind {
     fn input_arity(self) -> InputArity {
         match self {
             Self::Source => InputArity::Exact(0),
-            Self::Map | Self::FlatMap | Self::Filter | Self::Sink => InputArity::Exact(1),
+            Self::Map | Self::FlatMap | Self::Filter | Self::KeyBy | Self::Reduce | Self::Sink => {
+                InputArity::Exact(1)
+            }
             Self::Union => InputArity::AtLeast(2),
         }
     }
@@ -463,6 +478,42 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_key_by<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        output_type_name: &'static str,
+        key_selector: MapFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "KeyBy".to_owned(),
+            kind: StreamNodeKind::KeyBy,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(output_type_name),
+            operator: Operator::Map(key_selector),
+        })
+    }
+
+    pub(crate) fn add_reduce<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        input_type_name: &'static str,
+        reducer: BatchFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "KeyedReduce".to_owned(),
+            kind: StreamNodeKind::Reduce,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![input_type_name],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::Reduce(reducer),
+        })
+    }
+
     pub(crate) fn add_union<T: 'static>(&mut self, parents: Vec<StreamNodeId>) -> StreamNodeId {
         let input_type_ids = vec![TypeId::of::<T>(); parents.len()];
         let input_types = vec![type_name::<T>(); parents.len()];
@@ -695,6 +746,8 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::Map, Operator::Map(_))
             | (StreamNodeKind::FlatMap, Operator::FlatMap(_))
             | (StreamNodeKind::Filter, Operator::Filter(_))
+            | (StreamNodeKind::KeyBy, Operator::Map(_))
+            | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })
     )

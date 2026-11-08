@@ -14,5 +14,5 @@ pub use graph::{
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
     CollectionError, CollectionHandle, DataStream, DataStreamSink, ExecutionEnvironment,
-    SinkFunction, StreamBuildError,
+    KeyedStream, SinkFunction, StreamBuildError,
 };

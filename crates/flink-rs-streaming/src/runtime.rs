@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::graph::{ExecutableGraph, Operator, OperatorNode, RuntimeRecord, StreamNodeId};
+use crate::graph::{BatchFn, ExecutableGraph, Operator, OperatorNode, RuntimeRecord, StreamNodeId};
 use crate::{ExecutionPlan, GraphValidationError};
 
 /// The lifecycle stage in which a local operator failed.
@@ -202,6 +202,7 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
             Operator::Map(mapper) => run_map(node, input_outputs[0], mapper)?,
             Operator::FlatMap(mapper) => run_flat_map(node, input_outputs[0], mapper)?,
             Operator::Filter(predicate) => run_filter(node, input_outputs[0], predicate)?,
+            Operator::Reduce(reducer) => run_batch(node, input_outputs[0], reducer)?,
             Operator::Union => input_outputs
                 .into_iter()
                 .flat_map(|records| records.iter().cloned())
@@ -288,6 +289,30 @@ fn run_filter(
         }
     }
     Ok(output)
+}
+
+fn run_batch(
+    node: &OperatorNode,
+    input: &[RuntimeRecord],
+    operation: &BatchFn,
+) -> Result<Vec<RuntimeRecord>, ExecutionError> {
+    match catch_unwind(AssertUnwindSafe(|| operation(input))) {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(ExecutionError::OperatorFailed {
+            node_id: node.descriptor.id,
+            operator: node.descriptor.name.clone(),
+            stage: OperatorStage::Process,
+            record_index: error.record_index,
+            message: error.message,
+        }),
+        Err(payload) => Err(ExecutionError::OperatorFailed {
+            node_id: node.descriptor.id,
+            operator: node.descriptor.name.clone(),
+            stage: OperatorStage::Process,
+            record_index: None,
+            message: panic_message(payload),
+        }),
+    }
 }
 
 fn run_sink(

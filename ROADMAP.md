@@ -23,7 +23,8 @@ behavior, not just a similarly named API.
       flat-map, filter, union, and sinks
 - [x] Validated sink-reachable stream graph and deterministic execution plan
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
-- [ ] Keyed streams, partitioning, side outputs, rich transforms, value
+- [x] Local key selection and per-key reductions that emit on each input
+- [ ] Physical key partitioning, side outputs, rich transforms, value
       serializers, and task-edge copy semantics
 - [ ] Operator lifecycle for every transform, task chaining, and incremental
       input processing
