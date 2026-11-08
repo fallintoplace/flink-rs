@@ -167,22 +167,41 @@ impl<T> WatermarkGenerator<T> for AscendingTimestampsWatermarks<T> {
 /// the configured timeout, and suppress the wrapped generator while idle. The
 /// first event and the first event after idleness mark the output active again.
 #[derive(Clone, Debug)]
-pub struct WatermarksWithIdleness<G> {
+pub struct WatermarksWithIdleness<G, C = fn() -> Instant> {
     inner: G,
+    clock: C,
     idleness_timer: IdlenessTimer,
     is_idle_now: bool,
     is_activity_reported: bool,
 }
 
-impl<G> WatermarksWithIdleness<G> {
+impl<G> WatermarksWithIdleness<G, fn() -> Instant> {
     /// Wraps a generator with a positive idle timeout.
     pub fn new(inner: G, idle_timeout: Duration) -> Result<Self, WatermarkGeneratorError> {
+        Self::with_clock(inner, idle_timeout, Instant::now)
+    }
+}
+
+impl<G, C> WatermarksWithIdleness<G, C>
+where
+    C: Fn() -> Instant,
+{
+    /// Wraps a generator with a positive idle timeout and a monotonic clock.
+    ///
+    /// A custom clock can exclude time spent blocked from the inactivity
+    /// timeout. It must return instants from one monotonic timeline.
+    pub fn with_clock(
+        inner: G,
+        idle_timeout: Duration,
+        clock: C,
+    ) -> Result<Self, WatermarkGeneratorError> {
         if idle_timeout.is_zero() {
             return Err(WatermarkGeneratorError::InvalidIdleTimeout);
         }
 
         Ok(Self {
             inner,
+            clock,
             idleness_timer: IdlenessTimer::new(idle_timeout),
             is_idle_now: false,
             is_activity_reported: false,
@@ -190,7 +209,10 @@ impl<G> WatermarksWithIdleness<G> {
     }
 }
 
-impl<G> WatermarksWithIdleness<G> {
+impl<G, C> WatermarksWithIdleness<G, C>
+where
+    C: Fn() -> Instant,
+{
     fn on_periodic_emit_at<T>(&mut self, output: &mut dyn WatermarkGeneratorOutput, now: Instant)
     where
         G: WatermarkGenerator<T>,
@@ -206,9 +228,10 @@ impl<G> WatermarksWithIdleness<G> {
     }
 }
 
-impl<T, G> WatermarkGenerator<T> for WatermarksWithIdleness<G>
+impl<T, G, C> WatermarkGenerator<T> for WatermarksWithIdleness<G, C>
 where
     G: WatermarkGenerator<T>,
+    C: Fn() -> Instant,
 {
     fn on_event(
         &mut self,
@@ -227,7 +250,7 @@ where
     }
 
     fn on_periodic_emit(&mut self, output: &mut dyn WatermarkGeneratorOutput) {
-        self.on_periodic_emit_at::<T>(output, Instant::now());
+        self.on_periodic_emit_at::<T>(output, (self.clock)());
     }
 }
 
@@ -276,6 +299,8 @@ mod idleness_tests {
         WatermarkGeneratorOutput, WatermarksWithIdleness,
     };
     use crate::{StreamElement, Watermark};
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
@@ -310,16 +335,22 @@ mod idleness_tests {
     fn marks_idle_only_after_timeout_and_resumes_on_the_first_event() {
         let timeout = Duration::from_millis(10);
         let start = Instant::now();
-        let mut generator =
-            WatermarksWithIdleness::new(AscendingTimestampsWatermarks::<()>::new(), timeout)
-                .unwrap();
+        let clock = Rc::new(Cell::new(start));
+        let generator_clock = Rc::clone(&clock);
+        let mut generator = WatermarksWithIdleness::with_clock(
+            AscendingTimestampsWatermarks::<()>::new(),
+            timeout,
+            move || generator_clock.get(),
+        )
+        .unwrap();
         let mut output = Collector::default();
 
         generator.on_event(&(), 7, &mut output);
-        generator.on_periodic_emit_at::<()>(&mut output, start);
-        generator.on_periodic_emit_at::<()>(&mut output, start + Duration::from_millis(1));
-        generator
-            .on_periodic_emit_at::<()>(&mut output, start + timeout + Duration::from_millis(1));
+        generator.on_periodic_emit(&mut output);
+        clock.set(start + Duration::from_millis(1));
+        generator.on_periodic_emit(&mut output);
+        clock.set(start + timeout + Duration::from_millis(1));
+        generator.on_periodic_emit(&mut output);
         assert_eq!(output.0.len(), 4);
         assert_eq!(
             output.0[0],
@@ -329,15 +360,14 @@ mod idleness_tests {
         assert_eq!(output.0[2], StreamElement::Watermark(Watermark::new(6)));
         assert_eq!(output.0[3], StreamElement::Watermark(Watermark::new(6)));
 
-        generator.on_periodic_emit_at::<()>(
-            &mut output,
-            start + timeout + Duration::from_millis(1) + Duration::from_nanos(1),
-        );
+        clock.set(start + timeout + Duration::from_millis(1) + Duration::from_nanos(1));
+        generator.on_periodic_emit(&mut output);
         assert_eq!(
             output.0[4],
             StreamElement::WatermarkStatus(crate::WatermarkStatus::Idle)
         );
-        generator.on_periodic_emit_at::<()>(&mut output, start + timeout * 2);
+        clock.set(start + timeout * 2);
+        generator.on_periodic_emit(&mut output);
         assert_eq!(output.0.len(), 5);
 
         generator.on_event(&(), 10, &mut output);
@@ -346,7 +376,8 @@ mod idleness_tests {
             StreamElement::WatermarkStatus(crate::WatermarkStatus::Active)
         );
 
-        generator.on_periodic_emit_at::<()>(&mut output, start + timeout * 3);
+        clock.set(start + timeout * 3);
+        generator.on_periodic_emit(&mut output);
         assert_eq!(output.0[6], StreamElement::Watermark(Watermark::new(9)));
         assert_eq!(output.0.len(), 7);
     }
