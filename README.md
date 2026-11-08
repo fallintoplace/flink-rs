@@ -38,10 +38,11 @@ late records update and emit the window again. Use a typed
 Fixed-gap and value-dependent event-time sessions merge per key when their
 intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or
 `KeyedStream::window_with_dynamic_session_gap` to choose the session gap.
-Non-merging windows also support custom event-time triggers with named
-per-window state, event-time timers, and fire/purge results. Trigger state is
-cleared when the window expires. Custom triggers for merging sessions and
-user-defined merging policies are not supported yet.
+Window triggers support named per-window state, event-time timers, and
+fire/purge results. Session triggers can opt into merging, fold named state,
+and re-register timers in `on_merge`; selected state carries forward while
+old-window state is cleared. Trigger state is also cleared when windows expire.
+User-defined merging policies are not supported yet.
 Transformation callbacks should treat values as immutable, including values
 with interior mutability.
 

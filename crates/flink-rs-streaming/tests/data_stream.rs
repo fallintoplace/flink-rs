@@ -228,6 +228,151 @@ impl WindowTrigger<(char, i32)> for MismatchedStateTypes {
     }
 }
 
+struct MergeTimerTrigger {
+    clear_calls: Arc<AtomicUsize>,
+    merge_calls: Arc<AtomicUsize>,
+}
+
+impl WindowTrigger<(char, i32)> for MergeTimerTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        *context
+            .state::<usize>("count")
+            .map_err(|error| error.to_string())? += 1;
+
+        let timer_timestamp = {
+            let timer = context
+                .state::<Option<i64>>("timer")
+                .map_err(|error| error.to_string())?;
+            if timer.is_none() {
+                let timer_timestamp = timestamp
+                    .ok_or_else(|| "session record is missing its timestamp".to_owned())?
+                    .saturating_add(15);
+                *timer = Some(timer_timestamp);
+                Some(timer_timestamp)
+            } else {
+                None
+            }
+        };
+        if let Some(timer_timestamp) = timer_timestamp {
+            context.register_event_time_timer(timer_timestamp);
+        }
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        let timer = *context
+            .state::<Option<i64>>("timer")
+            .map_err(|error| error.to_string())?;
+        if timer == Some(timestamp) {
+            let count = *context
+                .state::<usize>("count")
+                .map_err(|error| error.to_string())?;
+            context.remove_state::<Option<i64>>("timer");
+            return Ok(if count == 3 {
+                TriggerResult::Fire
+            } else {
+                TriggerResult::Continue
+            });
+        }
+        Ok(TriggerResult::Continue)
+    }
+
+    fn can_merge(&self) -> bool {
+        true
+    }
+
+    fn on_merge(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        self.merge_calls.fetch_add(1, Ordering::Relaxed);
+        context
+            .merge_state::<usize, _>("count", |left, right| left + right)
+            .map_err(|error| error.to_string())?;
+        context
+            .merge_state::<Option<i64>, _>("timer", |left, right| match (left, right) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (Some(timestamp), None) | (None, Some(timestamp)) => Some(timestamp),
+                (None, None) => None,
+            })
+            .map_err(|error| error.to_string())?;
+        let timer = *context
+            .state::<Option<i64>>("timer")
+            .map_err(|error| error.to_string())?;
+        if let Some(timer) = timer {
+            context.register_event_time_timer(timer);
+        }
+        Ok(())
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct MismatchedMergeStateTypes;
+
+impl WindowTrigger<(char, i32)> for MismatchedMergeStateTypes {
+    fn on_element(
+        &self,
+        value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if value.1 == 2 {
+            context
+                .state::<String>("shared")
+                .map_err(|error| error.to_string())?;
+        } else {
+            context
+                .state::<usize>("shared")
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn can_merge(&self) -> bool {
+        true
+    }
+
+    fn on_merge(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        context
+            .merge_state::<usize, _>("shared", |left, right| left + right)
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[test]
 fn bounded_source_map_filter_flat_map_and_collect_run_in_order() {
     let environment = ExecutionEnvironment::new();
@@ -1860,6 +2005,104 @@ fn dynamic_gap_sessions_assign_from_each_value_and_merge_overlapping_sessions() 
 }
 
 #[test]
+fn custom_session_triggers_merge_named_state_and_re_register_timers() {
+    let environment = ExecutionEnvironment::new();
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let merge_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 0)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 20)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 10)),
+            StreamElement::Watermark(Watermark::new(15)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .trigger(MergeTimerTrigger {
+            clear_calls: Arc::clone(&clear_calls),
+            merge_calls: Arc::clone(&merge_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 6), 29)]
+    );
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(merge_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn late_session_records_do_not_merge_or_clear_existing_windows() {
+    let environment = ExecutionEnvironment::new();
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let merge_calls = Arc::new(AtomicUsize::new(0));
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), i64::MAX - 20)),
+            StreamElement::Watermark(Watermark::MAX),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), i64::MAX - 15)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .allowed_lateness(Duration::from_millis(20))
+        .unwrap()
+        .trigger(MergeTimerTrigger {
+            clear_calls: Arc::clone(&clear_calls),
+            merge_calls: Arc::clone(&merge_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = windowed.node_id();
+    let collected = windowed.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(
+        report
+            .metrics_for(window_node)
+            .unwrap()
+            .late_records_dropped(),
+        1
+    );
+    assert_eq!(merge_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn custom_session_trigger_state_merge_rejects_conflicting_types() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 0),
+            StreamRecord::with_timestamp(('x', 2), 20),
+            StreamRecord::with_timestamp(('x', 3), 10),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .trigger(MismatchedMergeStateTypes)
+        .unwrap()
+        .reduce(|previous, _| *previous);
+    let window_node = windowed.node_id();
+    windowed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            record_index: Some(2),
+            message,
+            ..
+        }) if node_id == window_node && message.contains("trigger state \"shared\"")
+    ));
+}
+
+#[test]
 fn dynamic_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
     let windows = EventTimeSessionWindows::with_dynamic_gap(|gap: &Duration| *gap);
 
@@ -2178,7 +2421,7 @@ fn custom_trigger_state_type_conflicts_fail_at_the_current_record() {
 }
 
 #[test]
-fn custom_triggers_are_rejected_for_merging_session_windows() {
+fn session_windows_reject_triggers_without_merge_support() {
     let environment = ExecutionEnvironment::new();
     let windowed = environment
         .from_records([StreamRecord::with_timestamp(('x', 1), 1)])

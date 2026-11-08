@@ -1190,6 +1190,7 @@ pub struct TriggerContext<'a> {
     current_watermark: i64,
     current_processing_time: i64,
     state: &'a mut WindowTriggerState,
+    merge_states: Option<&'a mut [(TimeWindow, WindowTriggerState)]>,
     processing_time_timer_index: &'a mut ProcessingTimeTimerIndex,
 }
 
@@ -1267,9 +1268,61 @@ impl TriggerContext<'_> {
             .ok()
             .map(|value| *value)
     }
+
+    /// Merges a named state value from the windows being combined into this window.
+    ///
+    /// Call this from [`WindowTrigger::on_merge`]. Values are folded in window
+    /// order after any value already stored for the resulting window. If no
+    /// target value exists, the first source value seeds the result. State that
+    /// has not been read with this method is discarded when old windows are
+    /// cleared.
+    pub fn merge_state<T, F>(&mut self, name: &str, mut merge: F) -> Result<(), TriggerStateError>
+    where
+        T: Any + Default + Send + Sync + 'static,
+        F: FnMut(T, T) -> T,
+    {
+        let Some(merge_states) = self.merge_states.as_deref_mut() else {
+            return Err(TriggerStateError::MergeStateOutsideWindowMerge);
+        };
+
+        let mut value = self
+            .state
+            .user_state
+            .remove(name)
+            .map(|value| {
+                value.downcast::<T>().map(|value| *value).map_err(|_| {
+                    TriggerStateError::StateTypeMismatch {
+                        name: name.to_owned(),
+                    }
+                })
+            })
+            .transpose()?;
+
+        for (_, merge_state) in merge_states {
+            let Some(next) = merge_state.user_state.remove(name) else {
+                continue;
+            };
+            let next = next
+                .downcast::<T>()
+                .map_err(|_| TriggerStateError::StateTypeMismatch {
+                    name: name.to_owned(),
+                })?;
+            value = Some(match value {
+                Some(previous) => merge(previous, *next),
+                None => *next,
+            });
+        }
+
+        if let Some(value) = value {
+            self.state
+                .user_state
+                .insert(name.to_owned(), Box::new(value));
+        }
+        Ok(())
+    }
 }
 
-/// A trigger requested state under a name using a different type.
+/// An error encountered while reading or merging trigger state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TriggerStateError {
     /// The state name already belongs to another Rust type.
@@ -1277,6 +1330,8 @@ pub enum TriggerStateError {
         /// The conflicting state name.
         name: String,
     },
+    /// A trigger requested state merging outside its `on_merge` callback.
+    MergeStateOutsideWindowMerge,
 }
 
 impl fmt::Display for TriggerStateError {
@@ -1286,6 +1341,12 @@ impl fmt::Display for TriggerStateError {
                 write!(
                     formatter,
                     "trigger state {name:?} was used with another type"
+                )
+            }
+            Self::MergeStateOutsideWindowMerge => {
+                write!(
+                    formatter,
+                    "trigger state can only be merged during on_merge"
                 )
             }
         }
@@ -1304,6 +1365,25 @@ pub trait WindowTrigger<T>: Send + Sync + 'static {
         window: TimeWindow,
         context: &mut TriggerContext<'_>,
     ) -> Result<TriggerResult, String>;
+
+    /// Returns whether this trigger can merge state when windows combine.
+    fn can_merge(&self) -> bool {
+        false
+    }
+
+    /// Merges trigger state from prior windows into the resulting window.
+    ///
+    /// Triggers that return `true` from [`Self::can_merge`] must implement
+    /// this callback. Use [`TriggerContext::merge_state`] to combine named
+    /// state and register new timers for `window` here. The old windows are
+    /// cleared after this callback returns.
+    fn on_merge(
+        &self,
+        _window: TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        Err("trigger opted into merging without implementing on_merge".to_owned())
+    }
 
     /// Called when a registered timer or the window cleanup timer fires.
     fn on_event_time(
@@ -1361,6 +1441,17 @@ impl<T> WindowTrigger<T> for DefaultEventTimeTrigger {
         })
     }
 
+    fn can_merge(&self) -> bool {
+        true
+    }
+
+    fn on_merge(&self, window: TimeWindow, context: &mut TriggerContext<'_>) -> Result<(), String> {
+        if window.max_timestamp() > context.current_watermark() {
+            context.register_event_time_timer(window.max_timestamp());
+        }
+        Ok(())
+    }
+
     fn clear(&self, window: TimeWindow, context: &mut TriggerContext<'_>) -> Result<(), String> {
         context.delete_event_time_timer(window.max_timestamp());
         Ok(())
@@ -1382,7 +1473,7 @@ pub enum WindowConfigurationError {
         /// The requested lateness after conversion to milliseconds.
         milliseconds: u128,
     },
-    /// Custom triggers cannot be used with an assigner that merges windows.
+    /// The custom trigger does not support the window assigner's merge behavior.
     CustomTriggerOnMergingAssigner,
 }
 
@@ -1403,10 +1494,9 @@ impl fmt::Display for WindowConfigurationError {
                 formatter,
                 "allowed lateness {milliseconds}ms exceeds the i64 event-time range"
             ),
-            Self::CustomTriggerOnMergingAssigner => write!(
-                formatter,
-                "custom triggers are not supported by window assigners that merge windows"
-            ),
+            Self::CustomTriggerOnMergingAssigner => {
+                write!(formatter, "custom trigger does not support merging windows")
+            }
         }
     }
 }
@@ -1513,6 +1603,7 @@ where
                 current_watermark,
                 current_processing_time,
                 state: &mut accumulator.trigger_state,
+                merge_states: None,
                 processing_time_timer_index,
             };
             trigger
@@ -1531,6 +1622,7 @@ where
                     current_watermark,
                     current_processing_time,
                     state: &mut accumulator.trigger_state,
+                    merge_states: None,
                     processing_time_timer_index,
                 };
                 trigger
@@ -1610,6 +1702,7 @@ where
                 current_watermark,
                 current_processing_time,
                 state: &mut accumulator.trigger_state,
+                merge_states: None,
                 processing_time_timer_index,
             };
             trigger
@@ -1622,6 +1715,60 @@ where
         apply_trigger_result(accumulator, result, window, output);
     }
     Ok(())
+}
+
+fn merge_trigger_states<T: 'static>(
+    trigger: &dyn WindowTrigger<T>,
+    merged_window: TimeWindow,
+    source_states: &mut [(TimeWindow, WindowTriggerState)],
+    current_watermark: i64,
+    current_processing_time: i64,
+    processing_time_timer_index: &mut ProcessingTimeTimerIndex,
+    record_index: usize,
+) -> Result<WindowTriggerState, BatchError> {
+    let mut merged_state = WindowTriggerState::default();
+
+    if !source_states.is_empty() {
+        let result = {
+            let mut context = TriggerContext {
+                window: merged_window,
+                current_watermark,
+                current_processing_time,
+                state: &mut merged_state,
+                merge_states: Some(&mut *source_states),
+                processing_time_timer_index,
+            };
+            trigger.on_merge(merged_window, &mut context)
+        };
+        result.map_err(|message| BatchError {
+            record_index: Some(record_index),
+            message,
+        })?;
+    }
+
+    for (source_window, source_state) in source_states {
+        let source_window = *source_window;
+        let result = {
+            let mut context = TriggerContext {
+                window: source_window,
+                current_watermark,
+                current_processing_time,
+                state: source_state,
+                merge_states: None,
+                processing_time_timer_index,
+            };
+            trigger.clear(source_window, &mut context)
+        };
+        result.map_err(|message| BatchError {
+            record_index: Some(record_index),
+            message,
+        })?;
+        for timestamp in &source_state.processing_time_timers {
+            processing_time_timer_index.delete(*timestamp);
+        }
+    }
+
+    Ok(merged_state)
 }
 
 impl<K, T> WindowedStream<K, T, TumblingEventTimeWindows> {
@@ -1644,13 +1791,13 @@ where
 {
     /// Replaces the default event-time trigger.
     ///
-    /// Custom triggers can be attached to non-merging assigners. Triggers on
-    /// session windows need a state-merge callback, which is not available yet.
+    /// Triggers used with session windows must opt into merging and implement
+    /// [`WindowTrigger::on_merge`].
     pub fn trigger<G>(mut self, trigger: G) -> Result<Self, WindowConfigurationError>
     where
         G: WindowTrigger<T>,
     {
-        if self.assigner.is_merging() {
+        if self.assigner.is_merging() && !trigger.can_merge() {
             return Err(WindowConfigurationError::CustomTriggerOnMergingAssigner);
         }
         self.trigger = Arc::new(trigger);
@@ -1793,23 +1940,16 @@ where
                             if window_cleanup_time(merged_window, allowed_lateness)
                                 <= current_watermark
                             {
-                                for merged_window in merged_windows {
-                                    if let Some(accumulator) =
-                                        state.remove(&(keyed_key.clone(), merged_window))
-                                    {
-                                        for timestamp in
-                                            &accumulator.trigger_state.processing_time_timers
-                                        {
-                                            processing_time_timer_index.delete(*timestamp);
-                                        }
-                                    }
-                                }
+                                // A late element does not merge into existing sessions. Keep
+                                // their state and timers intact, and let the late-data path
+                                // below account for the skipped record.
                                 continue;
                             }
                             is_skipped_element = false;
 
                             let mut value = None::<Arc<T>>;
                             let mut trigger_state = WindowTriggerState::default();
+                            let mut merged_trigger_states = Vec::new();
                             let mut window_insertion_order = None::<usize>;
                             for merged_window in merged_windows {
                                 let Some(mut accumulator) =
@@ -1823,7 +1963,12 @@ where
                                             order.min(accumulator.insertion_order)
                                         }),
                                 );
-                                if !assigner.is_merging() {
+                                if assigner.is_merging() {
+                                    merged_trigger_states.push((
+                                        merged_window,
+                                        std::mem::take(&mut accumulator.trigger_state),
+                                    ));
+                                } else {
                                     trigger_state = std::mem::take(&mut accumulator.trigger_state);
                                 }
                                 let Some(accumulator_value) = accumulator.value else {
@@ -1839,6 +1984,17 @@ where
                                     ),
                                     None => accumulator_value,
                                 });
+                            }
+                            if !merged_trigger_states.is_empty() {
+                                trigger_state = merge_trigger_states(
+                                    trigger.as_ref(),
+                                    merged_window,
+                                    &mut merged_trigger_states,
+                                    current_watermark,
+                                    current_processing_time,
+                                    &mut processing_time_timer_index,
+                                    record_index,
+                                )?;
                             }
 
                             let value = match value {
@@ -1885,6 +2041,7 @@ where
                                     current_watermark,
                                     current_processing_time,
                                     state: &mut accumulator.trigger_state,
+                                    merge_states: None,
                                     processing_time_timer_index: &mut processing_time_timer_index,
                                 };
                                 trigger
