@@ -2839,26 +2839,211 @@ fn polling_source_factory_panics_are_returned_as_operator_failures() {
 }
 
 #[test]
-fn polling_source_reports_unsupported_graph_shapes() {
-    let clock = Arc::new(AtomicI64::new(0));
+fn polling_sink_open_failure_closes_sinks_that_already_opened() {
+    struct OpenFailureSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for OpenFailureSink {
+        fn open(&self) -> Result<(), String> {
+            Err("cannot open".to_owned())
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
     let environment = ExecutionEnvironment::new();
-    let source = ScriptedPollingSource::<(char, i32)>::new([PollingAction::Finished], clock);
+    let source = ScriptedPollingSource::<i32>::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(1))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
     let source_factory = source.clone();
-    let late_tag = OutputTag::<(char, i32)>::new("late");
-    let result = environment
-        .from_polling_source(move || source_factory.clone())
-        .key_by(|(key, _)| *key)
-        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
-        .side_output_late_data(&late_tag)
-        .reduce(|previous, _| *previous);
-    result.collect();
-    result.get_side_output(&late_tag).collect();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    input.sink_function(RecordingSink {
+        events: Arc::clone(&events),
+        fail_on_value: None,
+    });
+    let failed_calls = Arc::new(AtomicUsize::new(0));
+    let failed_sink_node = input
+        .sink_function(OpenFailureSink(Arc::clone(&failed_calls)))
+        .node_id();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if node_id == failed_sink_node && message == "cannot open"
+    ));
+    assert_eq!(*events.lock().unwrap(), vec!["open", "close"]);
+    assert_eq!(failed_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn polling_close_failure_does_not_skip_other_sinks() {
+    struct CloseFailureSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for CloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err("cannot close".to_owned())
+        }
+    }
+
+    struct CloseTrackingSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for CloseTrackingSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let failing_closes = Arc::new(AtomicUsize::new(0));
+    let failing_sink_node = input
+        .sink_function(CloseFailureSink(Arc::clone(&failing_closes)))
+        .node_id();
+    let later_closes = Arc::new(AtomicUsize::new(0));
+    input.sink_function(CloseTrackingSink(Arc::clone(&later_closes)));
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }) if node_id == failing_sink_node && message == "cannot close"
+    ));
+    assert_eq!(failing_closes.load(Ordering::Relaxed), 1);
+    assert_eq!(later_closes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_reports_unsupported_graph_shapes() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::<(char, i32)>::new(
+        [PollingAction::Finished],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    input.union([input.clone()]).unwrap().collect();
 
     assert!(matches!(
         environment.execute(),
         Err(ExecutionError::UnsupportedPollingGraph { reason })
-            if reason.contains("linear path")
+            if reason.contains("unions")
     ));
+}
+
+#[test]
+fn polling_window_routes_late_records_to_a_side_output_branch() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::<(char, i32)>::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(14))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 99),
+                2,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let late_tag = OutputTag::<(char, i32)>::new("late-records");
+    let main = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = main.node_id();
+    let main_results = main.collect_records();
+    let late_stream = main.get_side_output(&late_tag);
+    let late_node = late_stream.node_id();
+    let raw_late_results = late_stream.collect_records();
+    let mapped_late = late_stream.map(|value| (value.0, value.1 * 10));
+    let mapped_late_node = mapped_late.node_id();
+    let late_windowed = mapped_late
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(100, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let late_window_node = late_windowed.node_id();
+    let late_results = late_windowed.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        main_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1), 9)]
+    );
+    assert_eq!(
+        raw_late_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 99), 2)]
+    );
+    assert_eq!(
+        late_results.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 990), 99)]
+    );
+    assert_eq!(report.metrics_for(window_node).unwrap().records_out(), 1);
+    assert_eq!(
+        report
+            .metrics_for(window_node)
+            .unwrap()
+            .late_records_dropped(),
+        0
+    );
+    assert_eq!(report.metrics_for(late_node).unwrap().records_in(), 1);
+    assert_eq!(report.metrics_for(late_node).unwrap().records_out(), 1);
+    assert_eq!(
+        report.metrics_for(mapped_late_node).unwrap().records_in(),
+        1
+    );
+    assert_eq!(
+        report.metrics_for(mapped_late_node).unwrap().records_out(),
+        1
+    );
+    assert_eq!(
+        report.metrics_for(late_window_node).unwrap().records_in(),
+        1
+    );
+    assert_eq!(
+        report.metrics_for(late_window_node).unwrap().records_out(),
+        1
+    );
 }
 
 #[test]

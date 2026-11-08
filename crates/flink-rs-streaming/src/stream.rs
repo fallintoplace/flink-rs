@@ -191,10 +191,10 @@ impl ExecutionEnvironment {
     /// reactivates an idle source and emits the final `MAX` watermark. Each
     /// execution creates a new source with `source_factory`.
     ///
-    /// Polling execution currently supports one source and one sink on a linear
-    /// path. The path can include `map`, `flat_map`, `filter`, `key_by`, keyed
-    /// reductions, and event-time window reductions. Unions and side-output
-    /// branches are not supported by the polling executor yet.
+    /// Polling execution currently supports one source, single-input transform
+    /// branches, and one or more sinks. Paths can include `map`, `flat_map`,
+    /// `filter`, `key_by`, keyed reductions, event-time window reductions, and
+    /// tagged side outputs. Bounded sources and unions are not supported yet.
     pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
     where
         T: Send + Sync + 'static,

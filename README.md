@@ -101,11 +101,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The local executor keeps bounded edge outputs in memory and runs one job at a
 time per environment. It checks processing-time window timers at bounded input
 checkpoints. A polling source can also wait for a timer while it has no
-event to return. Polling execution supports one source and one sink on a single
-linear path through `map`, `flat_map`, `filter`, `key_by`, keyed reductions,
-and event-time window reductions. It does not support unions or side-output
-branches yet. The executor does not provide parallel execution, arbitrary
-unbounded sources, durable keyed state, checkpointing, or distributed
+event to return. Polling execution supports one source, single-input transform
+branches, and one or more sinks. Paths can include `map`,
+`flat_map`, `filter`, `key_by`, keyed reductions, event-time window reductions,
+and tagged side outputs. It does not support unions or graphs that combine
+polling and bounded sources. The executor does not provide parallel execution,
+arbitrary unbounded sources, durable keyed state, checkpointing, or distributed
 scheduling yet.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
