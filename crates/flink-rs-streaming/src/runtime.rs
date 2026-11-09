@@ -61,6 +61,13 @@ pub enum ExecutionError {
         /// The operator error or panic message.
         message: String,
     },
+    /// Multiple failures encountered during execution or sink cleanup.
+    MultipleFailures {
+        /// The execution failure, or first cleanup failure if execution succeeded.
+        primary: Box<ExecutionError>,
+        /// Other failures encountered while closing opened sinks.
+        additional: Vec<ExecutionError>,
+    },
     /// A validated operator's upstream output was missing during execution.
     MissingInput {
         /// The node whose input could not be found.
@@ -113,6 +120,23 @@ impl fmt::Display for ExecutionError {
                 }
                 write!(formatter, ": {message}")
             }
+            Self::MultipleFailures {
+                primary,
+                additional,
+            } => {
+                write!(formatter, "{primary}")?;
+                if additional.is_empty() {
+                    return Ok(());
+                }
+                write!(formatter, "; additional failures: ")?;
+                for (index, error) in additional.iter().enumerate() {
+                    if index > 0 {
+                        write!(formatter, "; ")?;
+                    }
+                    write!(formatter, "{error}")?;
+                }
+                Ok(())
+            }
             Self::MissingInput { node_id, input_id } => write!(
                 formatter,
                 "node {node_id} is missing output from upstream node {input_id}"
@@ -137,6 +161,7 @@ impl std::error::Error for ExecutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidGraph(error) => Some(error),
+            Self::MultipleFailures { primary, .. } => Some(primary.as_ref()),
             Self::ExecutionAlreadyRunning
             | Self::ExecutionLockPoisoned
             | Self::OperatorFailed { .. }
@@ -551,17 +576,8 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         }
     })();
 
-    let close_result = close_polling_sinks(&opened_sinks, &graph.nodes);
-    let counters = match execution {
-        Ok(counters) => {
-            close_result?;
-            counters
-        }
-        Err(error) => {
-            let _ = close_result;
-            return Err(error);
-        }
-    };
+    let counters =
+        with_cleanup_failures(execution, close_polling_sinks(&opened_sinks, &graph.nodes))?;
     let metrics = order
         .iter()
         .map(|node_id| {
@@ -592,8 +608,7 @@ fn open_polling_sinks(
             unreachable!("validated sink node")
         };
         if let Err(error) = callback(node, OperatorStage::Open, None, || open()) {
-            let _ = close_polling_sinks(&opened, nodes);
-            return Err(error);
+            return Err(combine_failures(error, close_polling_sinks(&opened, nodes)));
         }
         opened.push(*sink_id);
     }
@@ -603,20 +618,64 @@ fn open_polling_sinks(
 fn close_polling_sinks(
     sink_ids: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
-) -> Result<(), ExecutionError> {
-    let mut first_error = None;
+) -> Vec<ExecutionError> {
+    let mut errors = Vec::new();
     for sink_id in sink_ids {
         let node = nodes.get(sink_id).expect("validated sink node");
         let Operator::Sink { close, .. } = &node.operator else {
             unreachable!("validated sink node")
         };
         if let Err(error) = callback(node, OperatorStage::Close, None, || close()) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+            errors.push(error);
         }
     }
-    first_error.map_or(Ok(()), Err)
+    errors
+}
+
+fn combine_failures(
+    primary: ExecutionError,
+    mut additional: Vec<ExecutionError>,
+) -> ExecutionError {
+    if additional.is_empty() {
+        return primary;
+    }
+
+    match primary {
+        ExecutionError::MultipleFailures {
+            primary,
+            additional: mut previous,
+        } => {
+            previous.append(&mut additional);
+            ExecutionError::MultipleFailures {
+                primary,
+                additional: previous,
+            }
+        }
+        primary => ExecutionError::MultipleFailures {
+            primary: Box::new(primary),
+            additional,
+        },
+    }
+}
+
+fn with_cleanup_failures<T>(
+    execution: Result<T, ExecutionError>,
+    cleanup_errors: Vec<ExecutionError>,
+) -> Result<T, ExecutionError> {
+    if cleanup_errors.is_empty() {
+        return execution;
+    }
+
+    match execution {
+        Ok(_) => {
+            let mut cleanup_errors = cleanup_errors.into_iter();
+            let primary = cleanup_errors
+                .next()
+                .expect("checked that cleanup errors are present");
+            Err(combine_failures(primary, cleanup_errors.collect()))
+        }
+        Err(primary) => Err(combine_failures(primary, cleanup_errors)),
+    }
 }
 
 fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, ExecutionError> {
@@ -1258,7 +1317,7 @@ fn run_sink(
     }
 
     let close_result = callback(node, OperatorStage::Close, None, || close());
-    process_result.and(close_result)
+    with_cleanup_failures(process_result, close_result.err().into_iter().collect())
 }
 
 fn record_count(events: &[RuntimeEvent]) -> usize {

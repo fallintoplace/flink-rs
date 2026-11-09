@@ -1192,6 +1192,61 @@ fn sink_close_runs_after_a_record_failure() {
 }
 
 #[test]
+fn sink_process_and_close_failures_are_both_reported() {
+    struct ProcessAndCloseFailureSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for ProcessAndCloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Err("cannot process".to_owned())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err("cannot close".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let sink_closes = Arc::new(AtomicUsize::new(0));
+    let source = environment.from_collection([1]);
+    let sink_node = source
+        .sink_function(ProcessAndCloseFailureSink(Arc::clone(&sink_closes)))
+        .node_id();
+
+    let error = environment.execute().unwrap_err();
+
+    let ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    } = &error
+    else {
+        panic!("expected the process and close failures to be reported");
+    };
+    assert!(matches!(
+        primary.as_ref(),
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if *node_id == sink_node && message == "cannot process"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == sink_node && message == "cannot close"
+    ));
+    assert!(error.to_string().contains("cannot process"));
+    assert!(error.to_string().contains("cannot close"));
+    assert_eq!(sink_closes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn sink_open_failure_stops_before_records_and_close() {
     struct OpenFailureSink(Arc<AtomicUsize>);
 
@@ -2908,6 +2963,78 @@ fn polling_sink_open_failure_closes_sinks_that_already_opened() {
 }
 
 #[test]
+fn polling_sink_open_failure_reports_cleanup_failures() {
+    struct CloseFailureSink;
+
+    impl SinkFunction<i32> for CloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            Err("cannot close first sink".to_owned())
+        }
+    }
+
+    struct OpenFailureSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for OpenFailureSink {
+        fn open(&self) -> Result<(), String> {
+            Err("cannot open second sink".to_owned())
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let first_sink_node = input.sink_function(CloseFailureSink).node_id();
+    let second_sink_close_calls = Arc::new(AtomicUsize::new(0));
+    let second_sink_node = input
+        .sink_function(OpenFailureSink(Arc::clone(&second_sink_close_calls)))
+        .node_id();
+
+    let error = environment.execute().unwrap_err();
+
+    let ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    } = &error
+    else {
+        panic!("expected the open and close failures to be reported");
+    };
+    assert!(matches!(
+        primary.as_ref(),
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        } if *node_id == second_sink_node && message == "cannot open second sink"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == first_sink_node && message == "cannot close first sink"
+    ));
+    assert_eq!(second_sink_close_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn polling_close_failure_does_not_skip_other_sinks() {
     struct CloseFailureSink(Arc<AtomicUsize>);
 
@@ -2958,6 +3085,180 @@ fn polling_close_failure_does_not_skip_other_sinks() {
     ));
     assert_eq!(failing_closes.load(Ordering::Relaxed), 1);
     assert_eq!(later_closes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_and_sink_close_failures_are_both_reported() {
+    struct CloseFailureSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for CloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err("cannot close sink".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::<i32>::new(
+        [PollingAction::Failed("cannot poll source".to_owned())],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let source_node = input.node_id();
+    let sink_closes = Arc::new(AtomicUsize::new(0));
+    let sink_node = input
+        .sink_function(CloseFailureSink(Arc::clone(&sink_closes)))
+        .node_id();
+
+    let error = environment.execute().unwrap_err();
+
+    let ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    } = &error
+    else {
+        panic!("expected the source and close failures to be reported");
+    };
+    assert!(matches!(
+        primary.as_ref(),
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            message,
+            ..
+        } if *node_id == source_node && message == "cannot poll source"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == sink_node && message == "cannot close sink"
+    ));
+    assert_eq!(sink_closes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_sink_invoke_and_close_failures_are_both_reported() {
+    struct ProcessAndCloseFailureSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for ProcessAndCloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Err("cannot invoke polling sink".to_owned())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err("cannot close polling sink".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(1))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let sink_closes = Arc::new(AtomicUsize::new(0));
+    let sink_node = input
+        .sink_function(ProcessAndCloseFailureSink(Arc::clone(&sink_closes)))
+        .node_id();
+
+    let error = environment.execute().unwrap_err();
+
+    let ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    } = &error
+    else {
+        panic!("expected the invoke and close failures to be reported");
+    };
+    assert!(matches!(
+        primary.as_ref(),
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if *node_id == sink_node && message == "cannot invoke polling sink"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == sink_node && message == "cannot close polling sink"
+    ));
+    assert_eq!(sink_closes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_reports_all_sink_close_failures() {
+    struct CloseFailureSink(&'static str);
+
+    impl SinkFunction<i32> for CloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            Err(self.0.to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let source_factory = source.clone();
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let first_sink_node = input
+        .sink_function(CloseFailureSink("first close failed"))
+        .node_id();
+    let second_sink_node = input
+        .sink_function(CloseFailureSink("second close failed"))
+        .node_id();
+
+    let error = environment.execute().unwrap_err();
+
+    let ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    } = &error
+    else {
+        panic!("expected both close failures to be reported");
+    };
+    assert!(matches!(
+        primary.as_ref(),
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        } if *node_id == first_sink_node && message == "first close failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == second_sink_node && message == "second close failed"
+    ));
 }
 
 #[test]
