@@ -30,6 +30,8 @@ that creates fresh mutable function state for each execution. Their `open` and
 `close` hooks run once around record processing in bounded and polling graphs.
 `KeyedStream::reduce_rich` and `WindowedStream::reduce_rich` provide the same
 lifecycle for keyed and window reductions.
+`WindowedStream::aggregate_rich` provides the same lifecycle for window
+aggregations.
 Use `from_rich_bounded_source` for a per-execution `open`/`run`/`close` source
 with a `SourceContext` for records, timestamps, watermarks, and control events.
 Polling sources also have per-execution `open` and `close` hooks. Sources open

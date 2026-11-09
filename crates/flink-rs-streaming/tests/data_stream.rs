@@ -7,8 +7,8 @@ use std::time::Duration;
 use flink_rs_streaming::{
     AggregateFunction, EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment,
     ExecutionError, GraphValidationError, OperatorStage, OutputTag, PollingSource,
-    PollingSourcePoll, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
-    RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
+    PollingSourcePoll, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
+    RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
     SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
     StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
     TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
@@ -3188,6 +3188,62 @@ impl AggregateFunction<(char, i32), AverageAccumulator, (char, f64)> for Average
     }
 }
 
+struct LifecycleAggregate {
+    add_calls: usize,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RichAggregateFunction<(char, i32), AverageAccumulator, (char, f64)> for LifecycleAggregate {
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("aggregate.open");
+        Ok(())
+    }
+
+    fn create_accumulator(&mut self) -> Result<AverageAccumulator, String> {
+        self.events.lock().unwrap().push("aggregate.create");
+        Ok(AverageAccumulator::default())
+    }
+
+    fn add(
+        &mut self,
+        value: &(char, i32),
+        mut accumulator: AverageAccumulator,
+    ) -> Result<AverageAccumulator, String> {
+        self.add_calls += 1;
+        self.events.lock().unwrap().push("aggregate.add");
+        accumulator.key = Some(value.0);
+        accumulator.sum += i64::from(value.1 + self.add_calls as i32);
+        accumulator.count += 1;
+        Ok(accumulator)
+    }
+
+    fn get_result(&mut self, accumulator: &AverageAccumulator) -> Result<(char, f64), String> {
+        self.events.lock().unwrap().push("aggregate.result");
+        Ok((
+            accumulator.key.expect("an emitted window has a key"),
+            accumulator.sum as f64 / accumulator.count as f64,
+        ))
+    }
+
+    fn merge(
+        &mut self,
+        left: AverageAccumulator,
+        right: AverageAccumulator,
+    ) -> Result<AverageAccumulator, String> {
+        self.events.lock().unwrap().push("aggregate.merge");
+        Ok(AverageAccumulator {
+            key: left.key.or(right.key),
+            sum: left.sum + right.sum,
+            count: left.count + right.count,
+        })
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("aggregate.close");
+        Ok(())
+    }
+}
+
 #[test]
 fn window_aggregate_supports_distinct_accumulator_and_result_types() {
     let environment = ExecutionEnvironment::new();
@@ -3340,6 +3396,235 @@ fn processing_time_window_aggregate_emits_the_triggered_result_type() {
         collected.values().unwrap(),
         vec![StreamRecord::with_timestamp(('x', 3.0), 9)]
     );
+}
+
+#[test]
+fn rich_window_aggregate_has_fresh_state_and_lifecycle_per_execution() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let aggregate_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 4), 1),
+            StreamRecord::with_timestamp(('x', 6), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate_rich(move || {
+            aggregate_factory_calls.fetch_add(1, Ordering::SeqCst);
+            LifecycleAggregate {
+                add_calls: 0,
+                events: Arc::clone(&factory_events),
+            }
+        })
+        .collect_records();
+    let expected = vec![StreamRecord::with_timestamp(('x', 6.5), 9)];
+
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(collected.values().unwrap(), expected);
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(collected.values().unwrap(), expected);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "aggregate.open",
+            "aggregate.create",
+            "aggregate.add",
+            "aggregate.add",
+            "aggregate.result",
+            "aggregate.close",
+            "aggregate.open",
+            "aggregate.create",
+            "aggregate.add",
+            "aggregate.add",
+            "aggregate.result",
+            "aggregate.close",
+        ]
+    );
+}
+
+#[test]
+fn rich_window_aggregate_runs_in_polling_graphs() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 4),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let aggregate_events = Arc::clone(&events);
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate_rich(move || LifecycleAggregate {
+            add_calls: 0,
+            events: Arc::clone(&aggregate_events),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 4.5), 9)]
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "aggregate.open",
+            "aggregate.create",
+            "aggregate.add",
+            "aggregate.add",
+            "aggregate.result",
+            "aggregate.close",
+        ]
+    );
+}
+
+#[test]
+fn rich_window_aggregate_closes_and_reports_process_and_close_failures() {
+    struct FailingAggregate {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichAggregateFunction<i32, i32, i32> for FailingAggregate {
+        fn create_accumulator(&mut self) -> Result<i32, String> {
+            Ok(0)
+        }
+
+        fn add(&mut self, value: &i32, accumulator: i32) -> Result<i32, String> {
+            if *value == 2 {
+                Err("rich aggregate add failed".to_owned())
+            } else {
+                Ok(accumulator + value)
+            }
+        }
+
+        fn get_result(&mut self, accumulator: &i32) -> Result<i32, String> {
+            Ok(*accumulator)
+        }
+
+        fn merge(&mut self, left: i32, right: i32) -> Result<i32, String> {
+            Ok(left + right)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("rich aggregate close failed".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let aggregate_close_calls = Arc::clone(&close_calls);
+    let aggregate = environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 1),
+            StreamRecord::with_timestamp(2, 2),
+        ])
+        .key_by(|_| 0)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate_rich(move || FailingAggregate {
+            close_calls: Arc::clone(&aggregate_close_calls),
+        });
+    let aggregate_node = aggregate.node_id();
+    aggregate.collect();
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected rich aggregate process and close failures");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            ref message,
+            ..
+        } if node_id == aggregate_node && message == "rich aggregate add failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if message == "rich aggregate close failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rich_window_aggregate_panic_still_runs_close() {
+    struct PanickingAggregate {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichAggregateFunction<i32, i32, i32> for PanickingAggregate {
+        fn create_accumulator(&mut self) -> Result<i32, String> {
+            Ok(0)
+        }
+
+        fn add(&mut self, _value: &i32, _accumulator: i32) -> Result<i32, String> {
+            panic!("rich aggregate panicked");
+        }
+
+        fn get_result(&mut self, accumulator: &i32) -> Result<i32, String> {
+            Ok(*accumulator)
+        }
+
+        fn merge(&mut self, left: i32, right: i32) -> Result<i32, String> {
+            Ok(left + right)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let aggregate_close_calls = Arc::clone(&close_calls);
+    environment
+        .from_records([StreamRecord::with_timestamp(1, 1)])
+        .key_by(|_| 0)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate_rich(move || PanickingAggregate {
+            close_calls: Arc::clone(&aggregate_close_calls),
+        })
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        }) if message == "rich aggregate panicked"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

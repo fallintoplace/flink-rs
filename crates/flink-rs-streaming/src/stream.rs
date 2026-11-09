@@ -164,6 +164,37 @@ pub trait AggregateFunction<T, ACC, OUT>: Send + Sync + 'static {
     fn merge(&self, left: ACC, right: ACC) -> ACC;
 }
 
+/// A window aggregate with mutable per-execution state and lifecycle hooks.
+///
+/// The factory passed to WindowedStream::aggregate_rich creates one function
+/// for each execution. Keep key and window state in ACC; the same function
+/// instance handles all windows in that execution. Implement merge as an
+/// associative and commutative operation because Flink may combine
+/// accumulators in different orders.
+pub trait RichAggregateFunction<T, ACC, OUT>: Send + 'static {
+    /// Prepares this function before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Creates the initial accumulator for a key and window.
+    fn create_accumulator(&mut self) -> Result<ACC, String>;
+
+    /// Adds one input value and returns the updated accumulator.
+    fn add(&mut self, value: &T, accumulator: ACC) -> Result<ACC, String>;
+
+    /// Converts an accumulator to the emitted result.
+    fn get_result(&mut self, accumulator: &ACC) -> Result<OUT, String>;
+
+    /// Combines accumulators when windows merge.
+    fn merge(&mut self, left: ACC, right: ACC) -> Result<ACC, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 enum WindowReducer<T> {
     Stateless(ReducerFn<T>),
     Rich(Arc<Mutex<Box<dyn RichReduceFunction<T>>>>),
@@ -182,21 +213,21 @@ impl<T: 'static> WindowReducer<T> {
     fn reduce(&self, previous: &T, current: &T) -> Result<T, String> {
         match self {
             Self::Stateless(reducer) => reducer(previous, current),
-            Self::Rich(reducer) => lock_rich_reducer(reducer).reduce(previous, current),
+            Self::Rich(reducer) => lock_rich_function(reducer).reduce(previous, current),
         }
     }
 
     fn open(&self) -> Result<(), String> {
         match self {
             Self::Stateless(_) => Ok(()),
-            Self::Rich(reducer) => lock_rich_reducer(reducer).open(),
+            Self::Rich(reducer) => lock_rich_function(reducer).open(),
         }
     }
 
     fn close(&self) -> Result<(), String> {
         match self {
             Self::Stateless(_) => Ok(()),
-            Self::Rich(reducer) => lock_rich_reducer(reducer).close(),
+            Self::Rich(reducer) => lock_rich_function(reducer).close(),
         }
     }
 
@@ -291,8 +322,52 @@ where
     }
 }
 
-fn lock_rich_reducer<T>(reducer: &Mutex<T>) -> MutexGuard<'_, T> {
-    reducer
+struct RichAggregateWindowOperation<T, ACC, OUT> {
+    function: Mutex<Box<dyn RichAggregateFunction<T, ACC, OUT>>>,
+    _input_accumulator: PhantomData<fn(T) -> ACC>,
+    _output: PhantomData<fn() -> OUT>,
+}
+
+impl<T, ACC, OUT> WindowOperation<T, ACC, OUT> for RichAggregateWindowOperation<T, ACC, OUT>
+where
+    T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
+{
+    fn add(&self, accumulator: Option<ACC>, value: &Arc<T>) -> Result<ACC, String> {
+        let mut function = lock_rich_function(&self.function);
+        let accumulator = match accumulator {
+            Some(accumulator) => accumulator,
+            None => function.create_accumulator()?,
+        };
+        function.add(value.as_ref(), accumulator)
+    }
+
+    fn merge(&self, left: ACC, right: ACC) -> Result<ACC, String> {
+        lock_rich_function(&self.function).merge(left, right)
+    }
+
+    fn get_result(&self, accumulator: &ACC) -> Result<Arc<OUT>, String> {
+        lock_rich_function(&self.function)
+            .get_result(accumulator)
+            .map(Arc::new)
+    }
+
+    fn open(&self) -> Result<(), String> {
+        lock_rich_function(&self.function).open()
+    }
+
+    fn close(&self) -> Result<(), String> {
+        lock_rich_function(&self.function).close()
+    }
+
+    fn has_lifecycle(&self) -> bool {
+        true
+    }
+}
+
+fn lock_rich_function<T>(function: &Mutex<T>) -> MutexGuard<'_, T> {
+    function
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -3355,6 +3430,32 @@ where
             move || {
                 Box::new(AggregateWindowOperation {
                     function: Arc::clone(&function),
+                    _input_accumulator: PhantomData,
+                    _output: PhantomData,
+                })
+            },
+            StreamNodeKind::WindowAggregate,
+        )
+    }
+
+    /// Aggregates each key and window with a mutable function per execution.
+    ///
+    /// The factory creates one function for each execution. Lifecycle hooks
+    /// run in bounded and polling graphs, and callback errors identify their
+    /// input record when they occur during record processing.
+    pub fn aggregate_rich<ACC, OUT, Factory, Function>(&self, factory: Factory) -> DataStream<OUT>
+    where
+        ACC: Send + 'static,
+        OUT: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichAggregateFunction<T, ACC, OUT>,
+    {
+        let factory = Arc::new(factory);
+        self.window_with_operation_factory(
+            move || {
+                let function: Box<dyn RichAggregateFunction<T, ACC, OUT>> = Box::new(factory());
+                Box::new(RichAggregateWindowOperation {
+                    function: Mutex::new(function),
                     _input_accumulator: PhantomData,
                     _output: PhantomData,
                 })

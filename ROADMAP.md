@@ -45,7 +45,8 @@ behavior, not just a similarly named API.
 - [x] Stateful rich map, flat-map, and filter transforms with per-execution
       open and close lifecycle hooks
 - [x] Rich bounded sources with per-execution open, run, and close hooks
-- [x] Rich per-key and per-window reductions with per-execution lifecycle hooks
+- [x] Rich per-key reductions and per-window reductions and aggregations with
+      per-execution lifecycle hooks
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
 - [x] Polling-source open and close lifecycle hooks
