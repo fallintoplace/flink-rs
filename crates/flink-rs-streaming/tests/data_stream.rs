@@ -7,12 +7,12 @@ use std::time::Duration;
 use flink_rs_streaming::{
     AggregateFunction, EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment,
     ExecutionError, GraphValidationError, OperatorStage, OutputTag, PollingSource,
-    PollingSourcePoll, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
-    RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
-    SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
-    StreamRecord, TriggerContext, TriggerResult, TryAggregateFunction, TumblingEventTimeWindows,
-    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
-    WindowError, WindowTrigger,
+    PollingSourcePoll, ProcessingTimeSessionWindows, RichAggregateFunction, RichFilterFunction,
+    RichFlatMapFunction, RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction,
+    SlidingEventTimeWindows, SlidingProcessingTimeWindows, SourceContext, StreamBuildError,
+    StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
+    TryAggregateFunction, TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark,
+    WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -5196,6 +5196,55 @@ fn dynamic_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
 }
 
 #[test]
+fn processing_time_sessions_reject_invalid_gaps_and_time_overflow() {
+    assert_eq!(
+        ProcessingTimeSessionWindows::with_gap(Duration::ZERO),
+        Err(WindowConfigurationError::InvalidSessionGap)
+    );
+    assert_eq!(
+        ProcessingTimeSessionWindows::with_gap(Duration::from_nanos(999_999)),
+        Err(WindowConfigurationError::InvalidSessionGap)
+    );
+    assert!(matches!(
+        ProcessingTimeSessionWindows::with_gap(Duration::from_millis(i64::MAX as u64 + 1)),
+        Err(WindowConfigurationError::SessionGapOutOfRange { .. })
+    ));
+
+    let windows = ProcessingTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap();
+    assert_eq!(windows.gap_millis(), 10);
+    assert_eq!(
+        windows.assign_window(i64::MIN),
+        Ok(flink_rs_core::TimeWindow::new(i64::MIN, i64::MIN + 10).unwrap())
+    );
+    assert_eq!(
+        windows.assign_window(i64::MAX - 10),
+        Ok(flink_rs_core::TimeWindow::new(i64::MAX - 10, i64::MAX).unwrap())
+    );
+    assert_eq!(
+        windows.assign_window(i64::MAX - 9),
+        Err(WindowError::ArithmeticOverflow)
+    );
+
+    let dynamic = ProcessingTimeSessionWindows::with_dynamic_gap(|gap: &Duration| *gap);
+    assert_eq!(
+        dynamic.assign_window(&Duration::ZERO, 1),
+        Err(WindowError::InvalidSize { size: 0 })
+    );
+    assert_eq!(
+        dynamic.assign_window(&Duration::from_nanos(999_999), 1),
+        Err(WindowError::InvalidSize { size: 0 })
+    );
+    assert_eq!(
+        dynamic.assign_window(&Duration::from_millis(i64::MAX as u64 + 1), 1),
+        Err(WindowError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        dynamic.assign_window(&Duration::from_millis(10), i64::MAX - 9),
+        Err(WindowError::ArithmeticOverflow)
+    );
+}
+
+#[test]
 fn custom_count_triggers_keep_state_per_window_and_fire_without_purging() {
     let environment = ExecutionEnvironment::new();
     let collected = environment
@@ -5345,6 +5394,75 @@ fn bounded_processing_time_windows_use_the_operator_clock_and_do_not_wait() {
     // The source's final MAX watermark must not fire a processing-time window,
     // and bounded execution does not wait for its future timer deadline.
     assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
+fn processing_time_sessions_merge_overlapping_assignments_per_key() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let environment_clock_calls = Arc::clone(&clock_calls);
+    let environment =
+        ExecutionEnvironment::with_processing_time_provider(move || match environment_clock_calls
+            .fetch_add(1, Ordering::Relaxed)
+        {
+            0 | 1 => 100,
+            2 | 3 => 103,
+            4 | 5 => 200,
+            _ => 300,
+        });
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+            StreamRecord::with_timestamp(('y', 4), 3),
+        ])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(
+            ProcessingTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap(),
+        )
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 5), 112),
+            StreamRecord::with_timestamp(('y', 4), 209),
+        ]
+    );
+}
+
+#[test]
+fn dynamic_processing_time_sessions_use_each_value_gap() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let environment_clock_calls = Arc::clone(&clock_calls);
+    let environment =
+        ExecutionEnvironment::with_processing_time_provider(move || match environment_clock_calls
+            .fetch_add(1, Ordering::Relaxed)
+        {
+            0 | 1 => 100,
+            2 | 3 => 105,
+            _ => 200,
+        });
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2, 10), 1),
+            StreamRecord::with_timestamp(('x', 3, 20), 2),
+        ])
+        .key_by(|(key, _, _)| *key)
+        .processing_time_window(ProcessingTimeSessionWindows::with_dynamic_gap(
+            |record: &(char, i32, u64)| Duration::from_millis(record.2),
+        ))
+        .reduce(|previous, current| (previous.0, previous.1 + current.1, previous.2))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 5, 10), 124)]
+    );
 }
 
 #[test]
@@ -5543,6 +5661,47 @@ fn polling_source_fires_processing_time_timers_during_an_idle_wait() {
             .lock()
             .unwrap()
             .contains(&Some(Duration::from_millis(5)))
+    );
+}
+
+#[test]
+fn polling_source_fires_processing_time_session_after_an_idle_wait() {
+    let clock = Arc::new(AtomicI64::new(100));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(('x', 2)))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let waits = Arc::clone(&source.waits);
+    let source_factory = source.clone();
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .processing_time_window(
+            ProcessingTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap(),
+        )
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 109)]
+    );
+    assert!(
+        waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(9)))
     );
 }
 

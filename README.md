@@ -59,6 +59,10 @@ polling sources can wait until the next processing-time timer is due.
 Fixed-gap and value-dependent event-time sessions merge per key when their
 intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or
 `KeyedStream::window_with_dynamic_session_gap` to choose the session gap.
+Processing-time sessions use the operator clock and support fixed or
+value-dependent gaps through `ProcessingTimeSessionWindows::with_gap` and
+`ProcessingTimeSessionWindows::with_dynamic_gap` with
+`KeyedStream::processing_time_window`.
 Window triggers support named per-window state, event-time timers, and
 fire/purge results. Session triggers can opt into merging, fold named state,
 and re-register timers in `on_merge`; selected state carries forward while

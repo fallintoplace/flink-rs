@@ -2484,6 +2484,23 @@ impl<T> EventTimeWindowAssigner<T> for SlidingEventTimeWindows {
     }
 }
 
+fn session_gap_millis(gap: Duration) -> Result<i64, WindowConfigurationError> {
+    let milliseconds = gap.as_millis();
+    let gap_millis = i64::try_from(milliseconds)
+        .map_err(|_| WindowConfigurationError::SessionGapOutOfRange { milliseconds })?;
+    if gap_millis <= 0 {
+        return Err(WindowConfigurationError::InvalidSessionGap);
+    }
+    Ok(gap_millis)
+}
+
+fn assign_session_window(start: i64, gap_millis: i64) -> Result<TimeWindow, WindowError> {
+    let end = start
+        .checked_add(gap_millis)
+        .ok_or(WindowError::ArithmeticOverflow)?;
+    TimeWindow::new(start, end)
+}
+
 /// Assigns events to fixed-gap event-time sessions.
 ///
 /// Sessions for the same key merge when their intervals overlap or touch.
@@ -2498,13 +2515,9 @@ impl EventTimeSessionWindows {
     /// Durations are converted to whole milliseconds, truncating sub-millisecond
     /// precision like Flink's event-time timers.
     pub fn with_gap(gap: Duration) -> Result<Self, WindowConfigurationError> {
-        let milliseconds = gap.as_millis();
-        let gap_millis = i64::try_from(milliseconds)
-            .map_err(|_| WindowConfigurationError::SessionGapOutOfRange { milliseconds })?;
-        if gap_millis <= 0 {
-            return Err(WindowConfigurationError::InvalidSessionGap);
-        }
-        Ok(Self { gap_millis })
+        Ok(Self {
+            gap_millis: session_gap_millis(gap)?,
+        })
     }
 
     /// Creates an assigner whose session gap is extracted from each input.
@@ -2529,10 +2542,7 @@ impl EventTimeSessionWindows {
         let Some(timestamp) = timestamp.filter(|timestamp| *timestamp != i64::MIN) else {
             return Err(WindowError::MissingTimestamp);
         };
-        let end = timestamp
-            .checked_add(self.gap_millis)
-            .ok_or(WindowError::ArithmeticOverflow)?;
-        TimeWindow::new(timestamp, end)
+        assign_session_window(timestamp, self.gap_millis)
     }
 }
 
@@ -2592,6 +2602,132 @@ where
     fn is_merging(&self) -> bool {
         true
     }
+}
+
+/// Assigns records to sessions using the current processing time.
+///
+/// Sessions for the same key merge when their intervals overlap or touch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessingTimeSessionWindows {
+    gap_millis: i64,
+}
+
+impl ProcessingTimeSessionWindows {
+    /// Creates a processing-time session assigner with a positive gap.
+    ///
+    /// Durations are converted to whole milliseconds, truncating sub-millisecond
+    /// precision like Flink's processing-time timers.
+    pub fn with_gap(gap: Duration) -> Result<Self, WindowConfigurationError> {
+        Ok(Self {
+            gap_millis: session_gap_millis(gap)?,
+        })
+    }
+
+    /// Creates an assigner whose session gap is extracted from each input.
+    pub fn with_dynamic_gap<T, F>(gap_extractor: F) -> DynamicProcessingTimeSessionWindows<T, F>
+    where
+        T: Send + Sync + 'static,
+        F: Fn(&T) -> Duration + Send + Sync + 'static,
+    {
+        DynamicProcessingTimeSessionWindows {
+            gap_extractor: Arc::new(gap_extractor),
+            value_type: PhantomData,
+        }
+    }
+
+    /// Returns the session gap in milliseconds.
+    pub const fn gap_millis(self) -> i64 {
+        self.gap_millis
+    }
+
+    /// Assigns one record to a session starting at the current processing time.
+    pub fn assign_window(self, current_processing_time: i64) -> Result<TimeWindow, WindowError> {
+        assign_session_window(current_processing_time, self.gap_millis)
+    }
+}
+
+impl<T> WindowAssigner<T> for ProcessingTimeSessionWindows {
+    fn time_domain(&self) -> WindowTimeDomain {
+        WindowTimeDomain::ProcessingTime
+    }
+
+    fn assign_windows_at(
+        &self,
+        _value: &T,
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        _stagger_processing_time: i64,
+        _stagger: WindowStagger,
+        _random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_window(current_processing_time)
+            .map(|window| vec![window])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+}
+
+impl<T> ProcessingTimeWindowAssigner<T> for ProcessingTimeSessionWindows {}
+
+/// Assigns records to sessions with a value-dependent processing-time gap.
+pub struct DynamicProcessingTimeSessionWindows<T, F> {
+    gap_extractor: Arc<F>,
+    value_type: PhantomData<fn(&T)>,
+}
+
+impl<T, F> DynamicProcessingTimeSessionWindows<T, F> {
+    /// Assigns one record using its extracted gap and the current processing time.
+    pub fn assign_window(
+        &self,
+        value: &T,
+        current_processing_time: i64,
+    ) -> Result<TimeWindow, WindowError>
+    where
+        F: Fn(&T) -> Duration,
+    {
+        let gap_millis = (self.gap_extractor)(value).as_millis();
+        let gap_millis = i64::try_from(gap_millis).map_err(|_| WindowError::ArithmeticOverflow)?;
+        if gap_millis <= 0 {
+            return Err(WindowError::InvalidSize { size: gap_millis });
+        }
+        assign_session_window(current_processing_time, gap_millis)
+    }
+}
+
+impl<T, F> WindowAssigner<T> for DynamicProcessingTimeSessionWindows<T, F>
+where
+    T: Send + Sync + 'static,
+    F: Fn(&T) -> Duration + Send + Sync + 'static,
+{
+    fn time_domain(&self) -> WindowTimeDomain {
+        WindowTimeDomain::ProcessingTime
+    }
+
+    fn assign_windows_at(
+        &self,
+        value: &T,
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        _stagger_processing_time: i64,
+        _stagger: WindowStagger,
+        _random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_window(value, current_processing_time)
+            .map(|window| vec![window])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+}
+
+impl<T, F> ProcessingTimeWindowAssigner<T> for DynamicProcessingTimeSessionWindows<T, F>
+where
+    T: Send + Sync + 'static,
+    F: Fn(&T) -> Duration + Send + Sync + 'static,
+{
 }
 
 /// Action requested by a window trigger.
@@ -2952,6 +3088,17 @@ impl<T> WindowTrigger<T> for DefaultProcessingTimeTrigger {
         Ok(TriggerResult::Continue)
     }
 
+    fn can_merge(&self) -> bool {
+        true
+    }
+
+    fn on_merge(&self, window: TimeWindow, context: &mut TriggerContext<'_>) -> Result<(), String> {
+        if window.max_timestamp() > context.current_processing_time() {
+            context.register_processing_time_timer(window.max_timestamp());
+        }
+        Ok(())
+    }
+
     fn on_processing_time(
         &self,
         timestamp: i64,
@@ -2976,7 +3123,7 @@ impl<T> WindowTrigger<T> for DefaultProcessingTimeTrigger {
 pub enum WindowConfigurationError {
     /// The configured session gap is zero after millisecond conversion.
     InvalidSessionGap,
-    /// The session gap exceeds the supported event-time millisecond range.
+    /// The session gap exceeds the supported millisecond range.
     SessionGapOutOfRange {
         /// The requested gap after conversion to milliseconds.
         milliseconds: u128,

@@ -26,6 +26,7 @@ behavior, not just a similarly named API.
       reductions, allowed lateness, cleanup, late refiring, and typed late-data
       side outputs
 - [x] Fixed-gap and dynamic-gap event-time sessions with per-key merging
+- [x] Fixed-gap and dynamic-gap processing-time sessions with per-key merging
 - [x] Custom triggers with per-window state, event-time timers, bounded-input
       processing-time timers, fire/purge results, and session-state merging
 - [x] User-defined pairwise window-merging policies for event-time assigners
