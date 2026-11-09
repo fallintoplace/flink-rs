@@ -106,9 +106,12 @@ pub(crate) trait IncrementalOperator: Send {
 
 type IncrementalProcessFn =
     dyn for<'a> FnMut(IncrementalCommand<'a>) -> Result<IncrementalOutput, BatchError> + Send;
+type IncrementalLifecycleFn = dyn FnMut() -> Result<(), String> + Send;
 
 pub(crate) struct ClosureIncrementalOperator {
     process: Box<IncrementalProcessFn>,
+    open: Option<Box<IncrementalLifecycleFn>>,
+    close: Option<Box<IncrementalLifecycleFn>>,
     current_processing_time: i64,
     next_processing_time_timer: Option<i64>,
 }
@@ -121,6 +124,24 @@ impl ClosureIncrementalOperator {
     ) -> Self {
         Self {
             process: Box::new(process),
+            open: None,
+            close: None,
+            current_processing_time: i64::MIN,
+            next_processing_time_timer: None,
+        }
+    }
+
+    pub(crate) fn with_lifecycle(
+        process: impl for<'a> FnMut(IncrementalCommand<'a>) -> Result<IncrementalOutput, BatchError>
+        + Send
+        + 'static,
+        open: impl FnMut() -> Result<(), String> + Send + 'static,
+        close: impl FnMut() -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        Self {
+            process: Box::new(process),
+            open: Some(Box::new(open)),
+            close: Some(Box::new(close)),
             current_processing_time: i64::MIN,
             next_processing_time_timer: None,
         }
@@ -135,6 +156,10 @@ impl ClosureIncrementalOperator {
 }
 
 impl IncrementalOperator for ClosureIncrementalOperator {
+    fn open(&mut self) -> Result<(), String> {
+        self.open.as_mut().map_or(Ok(()), |open| open())
+    }
+
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
         self.apply(IncrementalCommand::Event(event))
     }
@@ -145,6 +170,10 @@ impl IncrementalOperator for ClosureIncrementalOperator {
 
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
         self.apply(IncrementalCommand::Finish)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.close.as_mut().map_or(Ok(()), |close| close())
     }
 
     fn current_processing_time(&self) -> i64 {

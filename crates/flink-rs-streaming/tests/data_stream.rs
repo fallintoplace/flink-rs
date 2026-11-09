@@ -1166,6 +1166,260 @@ fn rich_keyed_reducer_closes_and_reports_process_and_close_failures() {
 }
 
 #[test]
+fn rich_window_reducer_has_per_execution_state_and_lifecycle() {
+    struct StatefulReducer {
+        reductions: usize,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RichReduceFunction<(char, i32)> for StatefulReducer {
+        fn open(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("window.open");
+            Ok(())
+        }
+
+        fn reduce(
+            &mut self,
+            previous: &(char, i32),
+            current: &(char, i32),
+        ) -> Result<(char, i32), String> {
+            self.reductions += 1;
+            self.events.lock().unwrap().push("window.reduce");
+            Ok((previous.0, previous.1 + current.1 + self.reductions as i32))
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("window.close");
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let reducer_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 2)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 11), 11)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 12), 12)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce_rich(move || {
+            reducer_factory_calls.fetch_add(1, Ordering::SeqCst);
+            StatefulReducer {
+                reductions: 0,
+                events: Arc::clone(&factory_events),
+            }
+        })
+        .collect_records();
+    let expected = vec![
+        StreamRecord::with_timestamp(('a', 4), 9),
+        StreamRecord::with_timestamp(('a', 25), 19),
+    ];
+
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(collected.values().unwrap(), expected);
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(collected.values().unwrap(), expected);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "window.open",
+            "window.reduce",
+            "window.reduce",
+            "window.close",
+            "window.open",
+            "window.reduce",
+            "window.reduce",
+            "window.close",
+        ]
+    );
+}
+
+#[test]
+fn rich_window_reducer_runs_in_polling_graphs() {
+    struct SumReducer {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RichReduceFunction<(char, i32)> for SumReducer {
+        fn open(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("window.open");
+            Ok(())
+        }
+
+        fn reduce(
+            &mut self,
+            previous: &(char, i32),
+            current: &(char, i32),
+        ) -> Result<(char, i32), String> {
+            self.events.lock().unwrap().push("window.reduce");
+            Ok((previous.0, previous.1 + current.1))
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("window.close");
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('a', 1),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('a', 2),
+                2,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let reducer_events = Arc::clone(&events);
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce_rich(move || SumReducer {
+            events: Arc::clone(&reducer_events),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('a', 3), 9)]
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["window.open", "window.reduce", "window.close"]
+    );
+}
+
+#[test]
+fn rich_window_reducer_closes_and_reports_process_and_close_failures() {
+    struct FailingReducer {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichReduceFunction<(char, i32)> for FailingReducer {
+        fn reduce(
+            &mut self,
+            _previous: &(char, i32),
+            _current: &(char, i32),
+        ) -> Result<(char, i32), String> {
+            Err("rich window reduce failed".to_owned())
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("rich window reduce close failed".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let reducer_close_calls = Arc::clone(&close_calls);
+    environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce_rich(move || FailingReducer {
+            close_calls: Arc::clone(&reducer_close_calls),
+        })
+        .collect();
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected rich window reducer and close failures");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            ref message,
+            ..
+        } if message == "rich window reduce failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if message == "rich window reduce close failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rich_window_reducer_panic_still_runs_close() {
+    struct PanickingReducer {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichReduceFunction<(char, i32)> for PanickingReducer {
+        fn reduce(
+            &mut self,
+            _previous: &(char, i32),
+            _current: &(char, i32),
+        ) -> Result<(char, i32), String> {
+            panic!("rich window reducer panicked");
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let reducer_close_calls = Arc::clone(&close_calls);
+    environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce_rich(move || PanickingReducer {
+            close_calls: Arc::clone(&reducer_close_calls),
+        })
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message == "rich window reducer panicked"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn rich_transforms_process_bounded_records_with_lifecycle_hooks() {
     let environment = ExecutionEnvironment::new();
     let events = Arc::new(Mutex::new(Vec::new()));

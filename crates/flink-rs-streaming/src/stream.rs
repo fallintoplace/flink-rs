@@ -88,20 +88,63 @@ pub trait RichFilterFunction<T>: Send + 'static {
     }
 }
 
-/// A stateful per-key reducer with per-execution lifecycle hooks.
+/// A stateful reducer with per-execution lifecycle hooks.
 pub trait RichReduceFunction<T>: Send + 'static {
     /// Prepares this reducer before it receives records in one execution.
     fn open(&mut self) -> Result<(), String> {
         Ok(())
     }
 
-    /// Combines the previous aggregate and the current value for a key.
+    /// Combines the previous aggregate and the current value.
     fn reduce(&mut self, previous: &T, current: &T) -> Result<T, String>;
 
     /// Releases resources after processing, including when processing fails.
     fn close(&mut self) -> Result<(), String> {
         Ok(())
     }
+}
+
+enum WindowReducer<T> {
+    Stateless(ReducerFn<T>),
+    Rich(Arc<Mutex<Box<dyn RichReduceFunction<T>>>>),
+}
+
+impl<T> Clone for WindowReducer<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Stateless(reducer) => Self::Stateless(Arc::clone(reducer)),
+            Self::Rich(reducer) => Self::Rich(Arc::clone(reducer)),
+        }
+    }
+}
+
+impl<T: 'static> WindowReducer<T> {
+    fn reduce(&self, previous: &T, current: &T) -> Result<T, String> {
+        match self {
+            Self::Stateless(reducer) => reducer(previous, current),
+            Self::Rich(reducer) => lock_rich_reducer(reducer).reduce(previous, current),
+        }
+    }
+
+    fn open(&self) -> Result<(), String> {
+        match self {
+            Self::Stateless(_) => Ok(()),
+            Self::Rich(reducer) => lock_rich_reducer(reducer).open(),
+        }
+    }
+
+    fn close(&self) -> Result<(), String> {
+        match self {
+            Self::Stateless(_) => Ok(()),
+            Self::Rich(reducer) => lock_rich_reducer(reducer).close(),
+        }
+    }
+}
+
+fn lock_rich_reducer<T>(reducer: &Mutex<T>) -> MutexGuard<'_, T> {
+    reducer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A source that can wait for new stream elements while processing-time timers advance.
@@ -1828,8 +1871,8 @@ where
     ///
     /// The factory creates a fresh reducer for every execution. The first
     /// value for each key starts its aggregate; `reduce` combines later values
-    /// in input order. Lifecycle hooks run around processing in bounded and
-    /// polling graphs.
+    /// in input order. The reducer's own mutable state is shared across keys.
+    /// Lifecycle hooks run around processing in bounded and polling graphs.
     pub fn reduce_rich<Factory, Function>(&self, factory: Factory) -> DataStream<T>
     where
         Factory: Fn() -> Function + Send + Sync + 'static,
@@ -3052,6 +3095,22 @@ where
         self.try_reduce(move |previous, current| Ok::<T, Infallible>(reducer(previous, current)))
     }
 
+    /// Reduces each key and window with a stateful function.
+    ///
+    /// The factory creates a fresh reducer for every execution. The same
+    /// reducer instance handles all windows in that execution, and its
+    /// lifecycle hooks run around window processing in bounded and polling
+    /// graphs.
+    pub fn reduce_rich<Factory, Function>(&self, factory: Factory) -> DataStream<T>
+    where
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichReduceFunction<T>,
+    {
+        self.reduce_with_factory(move || {
+            WindowReducer::Rich(Arc::new(Mutex::new(Box::new(factory()))))
+        })
+    }
+
     /// Fallibly reduces each key and window.
     ///
     /// With the default zero allowed lateness, event-time records assigned to
@@ -3064,6 +3123,16 @@ where
         F: Fn(&T, &T) -> Result<T, E> + Send + Sync + 'static,
         E: fmt::Display,
     {
+        let reducer: ReducerFn<T> = Arc::new(move |previous, current| {
+            reducer(previous, current).map_err(|error| error.to_string())
+        });
+        self.reduce_with_factory(move || WindowReducer::Stateless(Arc::clone(&reducer)))
+    }
+
+    fn reduce_with_factory<Factory>(&self, reducer_factory: Factory) -> DataStream<T>
+    where
+        Factory: Fn() -> WindowReducer<T> + Send + Sync + 'static,
+    {
         let assigner = Arc::clone(&self.assigner);
         let trigger = Arc::clone(&self.trigger);
         let stagger = self.stagger;
@@ -3071,14 +3140,16 @@ where
         let time_domain = self.assigner.time_domain();
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
-        let reducer: ReducerFn<T> = Arc::new(move |previous, current| {
-            reducer(previous, current).map_err(|error| error.to_string())
-        });
+        let reducer_factory = Arc::new(reducer_factory);
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             let assigner = Arc::clone(&assigner);
             let trigger = Arc::clone(&trigger);
             let processing_time = Arc::clone(&processing_time);
-            let reducer = Arc::clone(&reducer);
+            let reducer = reducer_factory();
+            let has_lifecycle = matches!(&reducer, WindowReducer::Rich(_));
+            let process_reducer = reducer.clone();
+            let open_reducer = reducer.clone();
+            let close_reducer = reducer.clone();
             let late_output_tag = late_output_tag.clone();
             let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<T>>::new();
             let mut output = Vec::new();
@@ -3229,14 +3300,15 @@ where
                                         };
                                         value = Some(match value {
                                             Some(previous) => Arc::new(
-                                                reducer(
-                                                    previous.as_ref(),
-                                                    accumulator_value.as_ref(),
-                                                )
-                                                .map_err(|error| BatchError {
-                                                    record_index: Some(record_index),
-                                                    message: error.to_string(),
-                                                })?,
+                                                process_reducer
+                                                    .reduce(
+                                                        previous.as_ref(),
+                                                        accumulator_value.as_ref(),
+                                                    )
+                                                    .map_err(|error| BatchError {
+                                                        record_index: Some(record_index),
+                                                        message: error.to_string(),
+                                                    })?,
                                             ),
                                             None => accumulator_value,
                                         });
@@ -3255,7 +3327,8 @@ where
 
                                     let value = match value {
                                         Some(previous) => Arc::new(
-                                            reducer(previous.as_ref(), keyed.value.as_ref())
+                                            process_reducer
+                                                .reduce(previous.as_ref(), keyed.value.as_ref())
                                                 .map_err(|error| BatchError {
                                                     record_index: Some(record_index),
                                                     message: error.to_string(),
@@ -3428,7 +3501,15 @@ where
                 })
             };
 
-            Box::new(ClosureIncrementalOperator::new(process))
+            if has_lifecycle {
+                Box::new(ClosureIncrementalOperator::with_lifecycle(
+                    process,
+                    move || open_reducer.open(),
+                    move || close_reducer.close(),
+                ))
+            } else {
+                Box::new(ClosureIncrementalOperator::new(process))
+            }
         });
         let node_id = self
             .stream

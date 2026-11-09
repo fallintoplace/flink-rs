@@ -28,7 +28,8 @@ so the runtime can combine their watermarks before forwarding them.
 The `map_rich`, `flat_map_rich`, and `filter_rich` variants accept a factory
 that creates fresh mutable function state for each execution. Their `open` and
 `close` hooks run once around record processing in bounded and polling graphs.
-`KeyedStream::reduce_rich` provides the same lifecycle for per-key reduction.
+`KeyedStream::reduce_rich` and `WindowedStream::reduce_rich` provide the same
+lifecycle for keyed and window reductions.
 Use `from_rich_bounded_source` for a per-execution `open`/`run`/`close` source
 with a `SourceContext` for records, timestamps, watermarks, and control events.
 Polling sources also have per-execution `open` and `close` hooks. Sources open

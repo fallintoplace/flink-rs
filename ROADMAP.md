@@ -45,10 +45,10 @@ behavior, not just a similarly named API.
 - [x] Stateful rich map, flat-map, and filter transforms with per-execution
       open and close lifecycle hooks
 - [x] Rich bounded sources with per-execution open, run, and close hooks
-- [x] Rich per-key reductions with per-execution open and close hooks
+- [x] Rich per-key and per-window reductions with per-execution lifecycle hooks
 - [x] Polling-source open and close lifecycle hooks
-- [ ] Physical key partitioning, network side-output routing, rich bounded
-      window operators, value serializers, and task-edge copy semantics
+- [ ] Physical key partitioning, network side-output routing, value serializers,
+      and task-edge copy semantics
 - [x] Incremental input processing for mixed bounded and polling sources,
       including unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel
