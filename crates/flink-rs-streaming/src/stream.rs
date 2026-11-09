@@ -23,7 +23,7 @@ use crate::graph::{
     IncrementalFactoryFn, IncrementalOperator, IncrementalOutput, MapFn, OperatorOutput,
     PollingSourceFn, RichSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord,
     RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn, SinkOpenFn,
-    SourceFn, StreamNodeId,
+    SourceFn, StreamNodeId, StreamNodeKind,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
@@ -104,6 +104,66 @@ pub trait RichReduceFunction<T>: Send + 'static {
     }
 }
 
+/// Adds values in a keyed window using a separate accumulator and result type.
+///
+/// The runtime calls add for each record. Merging window assigners also call
+/// merge when sessions or other windows combine. Results are produced when
+/// the configured window trigger fires. Implementations should make merge
+/// associative and commutative because Flink may combine accumulators in
+/// different orders. Keep per-window data in ACC; function implementations
+/// may be shared by multiple executions.
+///
+///     use flink_rs_streaming::AggregateFunction;
+///
+///     #[derive(Default)]
+///     struct Average {
+///         sum: i64,
+///         count: usize,
+///     }
+///
+///     struct AverageFunction;
+///
+///     impl AggregateFunction<i64, Average, f64> for AverageFunction {
+///         fn create_accumulator(&self) -> Average {
+///             Average::default()
+///         }
+///
+///         fn add(&self, value: &i64, mut accumulator: Average) -> Average {
+///             accumulator.sum += *value;
+///             accumulator.count += 1;
+///             accumulator
+///         }
+///
+///         fn get_result(&self, accumulator: &Average) -> f64 {
+///             accumulator.sum as f64 / accumulator.count as f64
+///         }
+///
+///         fn merge(&self, left: Average, right: Average) -> Average {
+///             Average {
+///                 sum: left.sum + right.sum,
+///                 count: left.count + right.count,
+///             }
+///         }
+///     }
+///
+///     let function = AverageFunction;
+///     let accumulator = function.add(&2, function.create_accumulator());
+///     let accumulator = function.add(&4, accumulator);
+///     assert_eq!(function.get_result(&accumulator), 3.0);
+pub trait AggregateFunction<T, ACC, OUT>: Send + Sync + 'static {
+    /// Creates the initial accumulator for a key and window.
+    fn create_accumulator(&self) -> ACC;
+
+    /// Adds one input value and returns the updated accumulator.
+    fn add(&self, value: &T, accumulator: ACC) -> ACC;
+
+    /// Converts an accumulator to the emitted result.
+    fn get_result(&self, accumulator: &ACC) -> OUT;
+
+    /// Combines accumulators when windows merge.
+    fn merge(&self, left: ACC, right: ACC) -> ACC;
+}
+
 enum WindowReducer<T> {
     Stateless(ReducerFn<T>),
     Rich(Arc<Mutex<Box<dyn RichReduceFunction<T>>>>),
@@ -138,6 +198,96 @@ impl<T: 'static> WindowReducer<T> {
             Self::Stateless(_) => Ok(()),
             Self::Rich(reducer) => lock_rich_reducer(reducer).close(),
         }
+    }
+
+    fn has_lifecycle(&self) -> bool {
+        matches!(self, Self::Rich(_))
+    }
+}
+
+trait WindowOperation<T, ACC, OUT>: Send + Sync + 'static {
+    fn add(&self, accumulator: Option<ACC>, value: &Arc<T>) -> Result<ACC, String>;
+    fn merge(&self, left: ACC, right: ACC) -> Result<ACC, String>;
+    fn get_result(&self, accumulator: &ACC) -> Result<Arc<OUT>, String>;
+
+    fn open(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn has_lifecycle(&self) -> bool {
+        false
+    }
+}
+
+struct ReduceWindowOperation<T> {
+    reducer: WindowReducer<T>,
+}
+
+impl<T> WindowOperation<T, Arc<T>, T> for ReduceWindowOperation<T>
+where
+    T: Send + Sync + 'static,
+{
+    fn add(&self, accumulator: Option<Arc<T>>, value: &Arc<T>) -> Result<Arc<T>, String> {
+        match accumulator {
+            Some(previous) => self
+                .reducer
+                .reduce(previous.as_ref(), value.as_ref())
+                .map(Arc::new),
+            None => Ok(Arc::clone(value)),
+        }
+    }
+
+    fn merge(&self, left: Arc<T>, right: Arc<T>) -> Result<Arc<T>, String> {
+        self.reducer
+            .reduce(left.as_ref(), right.as_ref())
+            .map(Arc::new)
+    }
+
+    fn get_result(&self, accumulator: &Arc<T>) -> Result<Arc<T>, String> {
+        Ok(Arc::clone(accumulator))
+    }
+
+    fn open(&self) -> Result<(), String> {
+        self.reducer.open()
+    }
+
+    fn close(&self) -> Result<(), String> {
+        self.reducer.close()
+    }
+
+    fn has_lifecycle(&self) -> bool {
+        self.reducer.has_lifecycle()
+    }
+}
+
+struct AggregateWindowOperation<T, ACC, OUT, F> {
+    function: Arc<F>,
+    _input_accumulator: PhantomData<fn(T) -> ACC>,
+    _output: PhantomData<fn() -> OUT>,
+}
+
+impl<T, ACC, OUT, F> WindowOperation<T, ACC, OUT> for AggregateWindowOperation<T, ACC, OUT, F>
+where
+    T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
+    F: AggregateFunction<T, ACC, OUT>,
+{
+    fn add(&self, accumulator: Option<ACC>, value: &Arc<T>) -> Result<ACC, String> {
+        let accumulator = accumulator.unwrap_or_else(|| self.function.create_accumulator());
+        Ok(self.function.add(value.as_ref(), accumulator))
+    }
+
+    fn merge(&self, left: ACC, right: ACC) -> Result<ACC, String> {
+        Ok(self.function.merge(left, right))
+    }
+
+    fn get_result(&self, accumulator: &ACC) -> Result<Arc<OUT>, String> {
+        Ok(Arc::new(self.function.get_result(accumulator)))
     }
 }
 
@@ -791,9 +941,10 @@ mod source_element_tests {
 #[cfg(test)]
 mod window_timer_tests {
     use super::{
-        ProcessingTimeTimerIndex, TriggerContext, TriggerResult, WindowAccumulator,
-        WindowCleanupConfig, WindowTimeDomain, WindowTrigger, WindowTriggerState,
-        fire_due_window_timers, merge_trigger_states,
+        ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
+        WindowAccumulator, WindowCleanupConfig, WindowReducer, WindowTimeDomain,
+        WindowTimerContext, WindowTrigger, WindowTriggerState, fire_due_window_timers,
+        merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
     use flink_rs_core::TimeWindow;
@@ -912,7 +1063,7 @@ mod window_timer_tests {
         }
     }
 
-    fn accumulator(insertion_order: usize, timers: &[i64]) -> WindowAccumulator<i32> {
+    fn accumulator(insertion_order: usize, timers: &[i64]) -> WindowAccumulator<Arc<i32>> {
         let mut trigger_state = WindowTriggerState::default();
         trigger_state
             .processing_time_timers
@@ -922,6 +1073,13 @@ mod window_timer_tests {
             insertion_order,
             trigger_state,
             processing_time_cleanup_timer: None,
+        }
+    }
+
+    fn test_window_operation() -> ReduceWindowOperation<i32> {
+        let reducer: ReducerFn<i32> = Arc::new(|previous, current| Ok(previous + current));
+        ReduceWindowOperation {
+            reducer: WindowReducer::Stateless(reducer),
         }
     }
 
@@ -938,41 +1096,54 @@ mod window_timer_tests {
         timer_index.register(50);
         timer_index.register(60);
         let mut output = Vec::<RuntimeEvent>::new();
+        let operation = test_window_operation();
 
-        assert!(
-            fire_due_window_timers(
-                &mut state,
-                &CleanupDeletesSharedTimer,
-                9,
-                0,
-                &mut timer_index,
-                WindowCleanupConfig {
-                    allowed_lateness: 0,
-                    time_domain: WindowTimeDomain::EventTime,
-                },
-                &mut output,
-            )
-            .is_ok()
-        );
+        {
+            let mut timer_context = WindowTimerContext {
+                trigger: &CleanupDeletesSharedTimer,
+                operation: &operation,
+                current_watermark: 9,
+                current_processing_time: 0,
+                processing_time_timer_index: &mut timer_index,
+            };
+            assert!(
+                fire_due_window_timers(
+                    &mut state,
+                    &mut timer_context,
+                    WindowCleanupConfig {
+                        allowed_lateness: 0,
+                        time_domain: WindowTimeDomain::EventTime,
+                    },
+                    &mut output,
+                )
+                .is_ok()
+            );
+        }
 
         assert_eq!(state.len(), 1);
         assert_eq!(timer_index.timers_by_timestamp, BTreeMap::from([(50, 1)]));
 
-        assert!(
-            fire_due_window_timers(
-                &mut state,
-                &CleanupDeletesSharedTimer,
-                19,
-                0,
-                &mut timer_index,
-                WindowCleanupConfig {
-                    allowed_lateness: 0,
-                    time_domain: WindowTimeDomain::EventTime,
-                },
-                &mut output,
-            )
-            .is_ok()
-        );
+        {
+            let mut timer_context = WindowTimerContext {
+                trigger: &CleanupDeletesSharedTimer,
+                operation: &operation,
+                current_watermark: 19,
+                current_processing_time: 0,
+                processing_time_timer_index: &mut timer_index,
+            };
+            assert!(
+                fire_due_window_timers(
+                    &mut state,
+                    &mut timer_context,
+                    WindowCleanupConfig {
+                        allowed_lateness: 0,
+                        time_domain: WindowTimeDomain::EventTime,
+                    },
+                    &mut output,
+                )
+                .is_ok()
+            );
+        }
 
         assert!(state.is_empty());
         assert!(timer_index.timers_by_timestamp.is_empty());
@@ -2717,8 +2888,8 @@ pub struct WindowedStream<K, T, A> {
     assigner_type: PhantomData<fn() -> A>,
 }
 
-struct WindowAccumulator<T> {
-    value: Option<Arc<T>>,
+struct WindowAccumulator<A> {
+    value: Option<A>,
     insertion_order: usize,
     trigger_state: WindowTriggerState,
     processing_time_cleanup_timer: Option<i64>,
@@ -2737,16 +2908,34 @@ struct WindowCleanupConfig {
     time_domain: WindowTimeDomain,
 }
 
-fn apply_trigger_result<T: Send + Sync + 'static>(
-    accumulator: &mut WindowAccumulator<T>,
+struct WindowTimerContext<'a, T, ACC, OUT> {
+    trigger: &'a dyn WindowTrigger<T>,
+    operation: &'a dyn WindowOperation<T, ACC, OUT>,
+    current_watermark: i64,
+    current_processing_time: i64,
+    processing_time_timer_index: &'a mut ProcessingTimeTimerIndex,
+}
+
+fn apply_trigger_result<T, ACC, OUT>(
+    accumulator: &mut WindowAccumulator<ACC>,
     result: TriggerResult,
     window: TimeWindow,
+    operation: &dyn WindowOperation<T, ACC, OUT>,
+    record_index: Option<usize>,
     output: &mut Vec<RuntimeEvent>,
-) {
+) -> Result<(), BatchError>
+where
+    T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
+{
     if result.should_fire() {
         if let Some(value) = &accumulator.value {
             output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                Arc::clone(value) as SharedValue,
+                operation.get_result(value).map_err(|message| BatchError {
+                    record_index,
+                    message,
+                })? as SharedValue,
                 Some(window.max_timestamp()),
             )));
         }
@@ -2754,20 +2943,20 @@ fn apply_trigger_result<T: Send + Sync + 'static>(
     if result.should_purge() {
         accumulator.value = None;
     }
+    Ok(())
 }
 
-fn fire_due_window_timers<K, T>(
-    state: &mut HashMap<(K, TimeWindow), WindowAccumulator<T>>,
-    trigger: &dyn WindowTrigger<T>,
-    current_watermark: i64,
-    current_processing_time: i64,
-    processing_time_timer_index: &mut ProcessingTimeTimerIndex,
+fn fire_due_window_timers<K, T, ACC, OUT>(
+    state: &mut HashMap<(K, TimeWindow), WindowAccumulator<ACC>>,
+    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT>,
     cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
 where
     K: Clone + Eq + Hash,
     T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
 {
     let mut handled = HashSet::new();
     loop {
@@ -2781,7 +2970,7 @@ where
                 timestamps.insert(cleanup_time);
             }
             for timestamp in timestamps {
-                if timestamp <= current_watermark
+                if timestamp <= timer_context.current_watermark
                     && !handled.contains(&(key.clone(), *window, timestamp))
                 {
                     due.push((
@@ -2809,35 +2998,44 @@ where
             .event_time_timers
             .remove(&timestamp);
         let result = {
-            let mut context = TriggerContext {
+            let mut trigger_context = TriggerContext {
                 window,
-                current_watermark,
-                current_processing_time,
+                current_watermark: timer_context.current_watermark,
+                current_processing_time: timer_context.current_processing_time,
                 state: &mut accumulator.trigger_state,
                 merge_states: None,
-                processing_time_timer_index,
+                processing_time_timer_index: timer_context.processing_time_timer_index,
             };
-            trigger
-                .on_event_time(timestamp, window, &mut context)
+            timer_context
+                .trigger
+                .on_event_time(timestamp, window, &mut trigger_context)
                 .map_err(|message| BatchError {
                     record_index: None,
                     message,
                 })?
         };
-        apply_trigger_result(accumulator, result, window, output);
+        apply_trigger_result(
+            accumulator,
+            result,
+            window,
+            timer_context.operation,
+            None,
+            output,
+        )?;
 
         if is_cleanup {
             {
-                let mut context = TriggerContext {
+                let mut trigger_context = TriggerContext {
                     window,
-                    current_watermark,
-                    current_processing_time,
+                    current_watermark: timer_context.current_watermark,
+                    current_processing_time: timer_context.current_processing_time,
                     state: &mut accumulator.trigger_state,
                     merge_states: None,
-                    processing_time_timer_index,
+                    processing_time_timer_index: timer_context.processing_time_timer_index,
                 };
-                trigger
-                    .clear(window, &mut context)
+                timer_context
+                    .trigger
+                    .clear(window, &mut trigger_context)
                     .map_err(|message| BatchError {
                         record_index: None,
                         message,
@@ -2845,11 +3043,11 @@ where
             }
             accumulator.trigger_state.event_time_timers.clear();
             for timestamp in &accumulator.trigger_state.processing_time_timers {
-                processing_time_timer_index.delete(*timestamp);
+                timer_context.processing_time_timer_index.delete(*timestamp);
             }
             accumulator.trigger_state.processing_time_timers.clear();
             if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
-                processing_time_timer_index.delete(timestamp);
+                timer_context.processing_time_timer_index.delete(timestamp);
             }
             accumulator.trigger_state.user_state.clear();
             state.remove(&(key, window));
@@ -2858,23 +3056,23 @@ where
     Ok(())
 }
 
-fn fire_due_processing_time_timers<K, T>(
-    state: &mut HashMap<(K, TimeWindow), WindowAccumulator<T>>,
-    trigger: &dyn WindowTrigger<T>,
-    current_watermark: i64,
-    current_processing_time: i64,
-    processing_time_timer_index: &mut ProcessingTimeTimerIndex,
+fn fire_due_processing_time_timers<K, T, ACC, OUT>(
+    state: &mut HashMap<(K, TimeWindow), WindowAccumulator<ACC>>,
+    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT>,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
 where
     K: Clone + Eq + Hash,
     T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
 {
     let mut handled = HashSet::new();
     loop {
-        if processing_time_timer_index
+        if timer_context
+            .processing_time_timer_index
             .next_timestamp()
-            .is_none_or(|timestamp| timestamp > current_processing_time)
+            .is_none_or(|timestamp| timestamp > timer_context.current_processing_time)
         {
             break;
         }
@@ -2886,7 +3084,7 @@ where
                 timestamps.insert(timestamp);
             }
             for timestamp in timestamps {
-                if timestamp <= current_processing_time
+                if timestamp <= timer_context.current_processing_time
                     && !handled.contains(&(key.clone(), *window, timestamp))
                 {
                     due.push((
@@ -2913,42 +3111,51 @@ where
             .processing_time_timers
             .remove(&timestamp)
         {
-            processing_time_timer_index.delete(timestamp);
+            timer_context.processing_time_timer_index.delete(timestamp);
         }
         if is_cleanup {
             accumulator.processing_time_cleanup_timer = None;
-            processing_time_timer_index.delete(timestamp);
+            timer_context.processing_time_timer_index.delete(timestamp);
         }
         let result = {
-            let mut context = TriggerContext {
+            let mut trigger_context = TriggerContext {
                 window,
-                current_watermark,
-                current_processing_time,
+                current_watermark: timer_context.current_watermark,
+                current_processing_time: timer_context.current_processing_time,
                 state: &mut accumulator.trigger_state,
                 merge_states: None,
-                processing_time_timer_index,
+                processing_time_timer_index: timer_context.processing_time_timer_index,
             };
-            trigger
-                .on_processing_time(timestamp, window, &mut context)
+            timer_context
+                .trigger
+                .on_processing_time(timestamp, window, &mut trigger_context)
                 .map_err(|message| BatchError {
                     record_index: None,
                     message,
                 })?
         };
-        apply_trigger_result(accumulator, result, window, output);
+        apply_trigger_result(
+            accumulator,
+            result,
+            window,
+            timer_context.operation,
+            None,
+            output,
+        )?;
 
         if is_cleanup {
             {
-                let mut context = TriggerContext {
+                let mut trigger_context = TriggerContext {
                     window,
-                    current_watermark,
-                    current_processing_time,
+                    current_watermark: timer_context.current_watermark,
+                    current_processing_time: timer_context.current_processing_time,
                     state: &mut accumulator.trigger_state,
                     merge_states: None,
-                    processing_time_timer_index,
+                    processing_time_timer_index: timer_context.processing_time_timer_index,
                 };
-                trigger
-                    .clear(window, &mut context)
+                timer_context
+                    .trigger
+                    .clear(window, &mut trigger_context)
                     .map_err(|message| BatchError {
                         record_index: None,
                         message,
@@ -2956,11 +3163,11 @@ where
             }
             accumulator.trigger_state.event_time_timers.clear();
             for timestamp in &accumulator.trigger_state.processing_time_timers {
-                processing_time_timer_index.delete(*timestamp);
+                timer_context.processing_time_timer_index.delete(*timestamp);
             }
             accumulator.trigger_state.processing_time_timers.clear();
             if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
-                processing_time_timer_index.delete(timestamp);
+                timer_context.processing_time_timer_index.delete(timestamp);
             }
             accumulator.trigger_state.user_state.clear();
             state.remove(&(key, window));
@@ -3131,9 +3338,54 @@ where
         self.reduce_with_factory(move || WindowReducer::Stateless(Arc::clone(&reducer)))
     }
 
+    /// Aggregates each key and window with a separate accumulator and result
+    /// type.
+    ///
+    /// The accumulator is created for the first record in each window. The
+    /// result is emitted when the configured trigger fires. Merging assigners,
+    /// such as event-time sessions, combine accumulators with merge.
+    pub fn aggregate<ACC, OUT, Function>(&self, function: Function) -> DataStream<OUT>
+    where
+        ACC: Send + 'static,
+        OUT: Send + Sync + 'static,
+        Function: AggregateFunction<T, ACC, OUT>,
+    {
+        let function = Arc::new(function);
+        self.window_with_operation_factory(
+            move || {
+                Box::new(AggregateWindowOperation {
+                    function: Arc::clone(&function),
+                    _input_accumulator: PhantomData,
+                    _output: PhantomData,
+                })
+            },
+            StreamNodeKind::WindowAggregate,
+        )
+    }
+
     fn reduce_with_factory<Factory>(&self, reducer_factory: Factory) -> DataStream<T>
     where
         Factory: Fn() -> WindowReducer<T> + Send + Sync + 'static,
+    {
+        self.window_with_operation_factory(
+            move || {
+                Box::new(ReduceWindowOperation {
+                    reducer: reducer_factory(),
+                })
+            },
+            StreamNodeKind::WindowReduce,
+        )
+    }
+
+    fn window_with_operation_factory<ACC, OUT, Factory>(
+        &self,
+        operation_factory: Factory,
+        node_kind: StreamNodeKind,
+    ) -> DataStream<OUT>
+    where
+        ACC: Send + 'static,
+        OUT: Send + Sync + 'static,
+        Factory: Fn() -> Box<dyn WindowOperation<T, ACC, OUT>> + Send + Sync + 'static,
     {
         let assigner = Arc::clone(&self.assigner);
         let trigger = Arc::clone(&self.trigger);
@@ -3142,18 +3394,18 @@ where
         let time_domain = self.assigner.time_domain();
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
-        let reducer_factory = Arc::new(reducer_factory);
-        let reduce: IncrementalFactoryFn = Arc::new(move || {
+        let operation_factory = Arc::new(operation_factory);
+        let window_reduce: IncrementalFactoryFn = Arc::new(move || {
             let assigner = Arc::clone(&assigner);
             let trigger = Arc::clone(&trigger);
             let processing_time = Arc::clone(&processing_time);
-            let reducer = reducer_factory();
-            let has_lifecycle = matches!(&reducer, WindowReducer::Rich(_));
-            let process_reducer = reducer.clone();
-            let open_reducer = reducer.clone();
-            let close_reducer = reducer.clone();
+            let operation: Arc<dyn WindowOperation<T, ACC, OUT>> = Arc::from(operation_factory());
+            let has_lifecycle = operation.has_lifecycle();
+            let process_operation = Arc::clone(&operation);
+            let open_operation = Arc::clone(&operation);
+            let close_operation = Arc::clone(&operation);
             let late_output_tag = late_output_tag.clone();
-            let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<T>>::new();
+            let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<ACC>>::new();
             let mut output = Vec::new();
             let mut late_output = Vec::new();
             let mut late_records_dropped = 0usize;
@@ -3168,14 +3420,20 @@ where
                 match command {
                     IncrementalCommand::Event(event) => {
                         current_processing_time = current_processing_time.max(processing_time());
-                        fire_due_processing_time_timers(
-                            &mut state,
-                            trigger.as_ref(),
-                            current_watermark,
-                            current_processing_time,
-                            &mut processing_time_timer_index,
-                            &mut output,
-                        )?;
+                        {
+                            let mut timer_context = WindowTimerContext {
+                                trigger: trigger.as_ref(),
+                                operation: process_operation.as_ref(),
+                                current_watermark,
+                                current_processing_time,
+                                processing_time_timer_index: &mut processing_time_timer_index,
+                            };
+                            fire_due_processing_time_timers(
+                                &mut state,
+                                &mut timer_context,
+                                &mut output,
+                            )?;
+                        }
 
                         match event {
                             RuntimeEvent::Record(record) => {
@@ -3264,7 +3522,7 @@ where
                                     }
                                     is_skipped_element = false;
 
-                                    let mut value = None::<Arc<T>>;
+                                    let mut value = None::<ACC>;
                                     let mut trigger_state = WindowTriggerState::default();
                                     let mut merged_trigger_states = Vec::new();
                                     let mut window_insertion_order = None::<usize>;
@@ -3301,17 +3559,12 @@ where
                                             continue;
                                         };
                                         value = Some(match value {
-                                            Some(previous) => Arc::new(
-                                                process_reducer
-                                                    .reduce(
-                                                        previous.as_ref(),
-                                                        accumulator_value.as_ref(),
-                                                    )
-                                                    .map_err(|error| BatchError {
-                                                        record_index: Some(record_index),
-                                                        message: error.to_string(),
-                                                    })?,
-                                            ),
+                                            Some(previous) => process_operation
+                                                .merge(previous, accumulator_value)
+                                                .map_err(|message| BatchError {
+                                                    record_index: Some(record_index),
+                                                    message,
+                                                })?,
                                             None => accumulator_value,
                                         });
                                     }
@@ -3327,17 +3580,12 @@ where
                                         )?;
                                     }
 
-                                    let value = match value {
-                                        Some(previous) => Arc::new(
-                                            process_reducer
-                                                .reduce(previous.as_ref(), keyed.value.as_ref())
-                                                .map_err(|error| BatchError {
-                                                    record_index: Some(record_index),
-                                                    message: error.to_string(),
-                                                })?,
-                                        ),
-                                        None => Arc::clone(&keyed.value),
-                                    };
+                                    let value = process_operation
+                                        .add(value, &keyed.value)
+                                        .map_err(|message| BatchError {
+                                            record_index: Some(record_index),
+                                            message,
+                                        })?;
                                     let insertion_order = match window_insertion_order {
                                         Some(order) => order,
                                         None => {
@@ -3405,8 +3653,10 @@ where
                                             accumulator,
                                             result,
                                             merged_window,
+                                            process_operation.as_ref(),
+                                            Some(record_index),
                                             &mut output,
-                                        );
+                                        )?;
                                     }
                                 }
                                 if time_domain == WindowTimeDomain::EventTime && is_skipped_element
@@ -3438,18 +3688,25 @@ where
                                     if advanced {
                                         current_watermark = timestamp;
                                     }
-                                    fire_due_window_timers(
-                                        &mut state,
-                                        trigger.as_ref(),
-                                        current_watermark,
-                                        current_processing_time,
-                                        &mut processing_time_timer_index,
-                                        WindowCleanupConfig {
-                                            allowed_lateness,
-                                            time_domain,
-                                        },
-                                        &mut output,
-                                    )?;
+                                    {
+                                        let mut timer_context = WindowTimerContext {
+                                            trigger: trigger.as_ref(),
+                                            operation: process_operation.as_ref(),
+                                            current_watermark,
+                                            current_processing_time,
+                                            processing_time_timer_index:
+                                                &mut processing_time_timer_index,
+                                        };
+                                        fire_due_window_timers(
+                                            &mut state,
+                                            &mut timer_context,
+                                            WindowCleanupConfig {
+                                                allowed_lateness,
+                                                time_domain,
+                                            },
+                                            &mut output,
+                                        )?;
+                                    }
 
                                     if advanced {
                                         output.push(event.clone());
@@ -3466,25 +3723,37 @@ where
                         }
 
                         current_processing_time = current_processing_time.max(processing_time());
-                        fire_due_processing_time_timers(
-                            &mut state,
-                            trigger.as_ref(),
-                            current_watermark,
-                            current_processing_time,
-                            &mut processing_time_timer_index,
-                            &mut output,
-                        )?;
+                        {
+                            let mut timer_context = WindowTimerContext {
+                                trigger: trigger.as_ref(),
+                                operation: process_operation.as_ref(),
+                                current_watermark,
+                                current_processing_time,
+                                processing_time_timer_index: &mut processing_time_timer_index,
+                            };
+                            fire_due_processing_time_timers(
+                                &mut state,
+                                &mut timer_context,
+                                &mut output,
+                            )?;
+                        }
                     }
                     IncrementalCommand::ProcessingTime | IncrementalCommand::Finish => {
                         current_processing_time = current_processing_time.max(processing_time());
-                        fire_due_processing_time_timers(
-                            &mut state,
-                            trigger.as_ref(),
-                            current_watermark,
-                            current_processing_time,
-                            &mut processing_time_timer_index,
-                            &mut output,
-                        )?;
+                        {
+                            let mut timer_context = WindowTimerContext {
+                                trigger: trigger.as_ref(),
+                                operation: process_operation.as_ref(),
+                                current_watermark,
+                                current_processing_time,
+                                processing_time_timer_index: &mut processing_time_timer_index,
+                            };
+                            fire_due_processing_time_timers(
+                                &mut state,
+                                &mut timer_context,
+                                &mut output,
+                            )?;
+                        }
                     }
                 }
 
@@ -3506,22 +3775,30 @@ where
             if has_lifecycle {
                 Box::new(ClosureIncrementalOperator::with_lifecycle(
                     process,
-                    move || open_reducer.open(),
-                    move || close_reducer.close(),
+                    move || open_operation.open(),
+                    move || close_operation.close(),
                 ))
             } else {
                 Box::new(ClosureIncrementalOperator::new(process))
             }
         });
-        let node_id = self
-            .stream
-            .environment
-            .lock_graph()
-            .add_window_reduce::<KeyedValue<K, T>, T>(
-                self.stream.node_id,
-                type_name::<KeyedStream<K, T>>(),
-                reduce,
-            );
+        let node_id = {
+            let mut graph = self.stream.environment.lock_graph();
+            match node_kind {
+                StreamNodeKind::WindowReduce => graph.add_window_reduce::<KeyedValue<K, T>, OUT>(
+                    self.stream.node_id,
+                    type_name::<KeyedStream<K, T>>(),
+                    window_reduce,
+                ),
+                StreamNodeKind::WindowAggregate => graph
+                    .add_window_aggregate::<KeyedValue<K, T>, OUT>(
+                        self.stream.node_id,
+                        type_name::<KeyedStream<K, T>>(),
+                        window_reduce,
+                    ),
+                _ => unreachable!("window operation must use a window node kind"),
+            }
+        };
         self.stream.stream_for_node(node_id)
     }
 }

@@ -268,6 +268,8 @@ pub enum StreamNodeKind {
     Reduce,
     /// A keyed event-time window reduction.
     WindowReduce,
+    /// A keyed window aggregation with a separate accumulator and result type.
+    WindowAggregate,
     /// A stream projected from an operator side output.
     SideOutput,
     /// A multi-input stream merge.
@@ -287,6 +289,7 @@ impl StreamNodeKind {
             Self::KeyBy => "KeyBy",
             Self::Reduce => "KeyedReduce",
             Self::WindowReduce => "WindowReduce",
+            Self::WindowAggregate => "WindowAggregate",
             Self::SideOutput => "SideOutput",
             Self::Union => "Union",
             Self::Sink => "Sink",
@@ -302,6 +305,7 @@ impl StreamNodeKind {
             | Self::KeyBy
             | Self::Reduce
             | Self::WindowReduce
+            | Self::WindowAggregate
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
             Self::Union => InputArity::AtLeast(2),
@@ -791,6 +795,24 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_window_aggregate<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        input_type_name: &'static str,
+        aggregate: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "WindowAggregate".to_owned(),
+            kind: StreamNodeKind::WindowAggregate,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![input_type_name],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::WindowReduce(aggregate),
+        })
+    }
+
     pub(crate) fn add_side_output<T: 'static>(
         &mut self,
         parent: StreamNodeId,
@@ -1048,6 +1070,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::KeyBy, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
+            | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))
             | (StreamNodeKind::SideOutput, Operator::SideOutput(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })

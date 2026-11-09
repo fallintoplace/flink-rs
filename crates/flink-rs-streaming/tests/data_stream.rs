@@ -5,13 +5,14 @@ use std::thread;
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, ExecutionError,
-    GraphValidationError, OperatorStage, OutputTag, PollingSource, PollingSourcePoll,
-    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichReduceFunction,
-    RichSourceFunction, SinkFunction, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
-    SourceContext, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext,
-    TriggerResult, TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark,
-    WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
+    AggregateFunction, EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment,
+    ExecutionError, GraphValidationError, OperatorStage, OutputTag, PollingSource,
+    PollingSourcePoll, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
+    RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
+    SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
+    StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
+    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
+    WindowError, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -3145,6 +3146,339 @@ fn keyed_reduce_emits_the_running_value_for_each_key() {
         report.metrics_for(reduced.node_id()).unwrap().records_out(),
         4
     );
+}
+
+#[derive(Default)]
+struct AverageAccumulator {
+    key: Option<char>,
+    sum: i64,
+    count: usize,
+}
+
+struct AverageAggregate {
+    merge_calls: Arc<AtomicUsize>,
+}
+
+impl AggregateFunction<(char, i32), AverageAccumulator, (char, f64)> for AverageAggregate {
+    fn create_accumulator(&self) -> AverageAccumulator {
+        AverageAccumulator::default()
+    }
+
+    fn add(&self, value: &(char, i32), mut accumulator: AverageAccumulator) -> AverageAccumulator {
+        accumulator.key = Some(value.0);
+        accumulator.sum += i64::from(value.1);
+        accumulator.count += 1;
+        accumulator
+    }
+
+    fn get_result(&self, accumulator: &AverageAccumulator) -> (char, f64) {
+        (
+            accumulator.key.expect("an emitted window has a key"),
+            accumulator.sum as f64 / accumulator.count as f64,
+        )
+    }
+
+    fn merge(&self, left: AverageAccumulator, right: AverageAccumulator) -> AverageAccumulator {
+        self.merge_calls.fetch_add(1, Ordering::Relaxed);
+        AverageAccumulator {
+            key: left.key.or(right.key),
+            sum: left.sum + right.sum,
+            count: left.count + right.count,
+        }
+    }
+}
+
+#[test]
+fn window_aggregate_supports_distinct_accumulator_and_result_types() {
+    let environment = ExecutionEnvironment::new();
+    let merge_calls = Arc::new(AtomicUsize::new(0));
+    let aggregate = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 4), 1),
+            StreamRecord::with_timestamp(('b', 10), 2),
+            StreamRecord::with_timestamp(('a', 6), 3),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate(AverageAggregate {
+            merge_calls: Arc::clone(&merge_calls),
+        });
+    let aggregate_node = aggregate.node_id();
+    let collected = aggregate.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 5.0), 9),
+            StreamRecord::with_timestamp(('b', 10.0), 9),
+        ]
+    );
+    assert_eq!(merge_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        report
+            .plan()
+            .graph()
+            .nodes()
+            .iter()
+            .find(|node| node.id() == aggregate_node)
+            .unwrap()
+            .kind(),
+        StreamNodeKind::WindowAggregate
+    );
+
+    environment.execute().unwrap();
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 5.0), 9),
+            StreamRecord::with_timestamp(('b', 10.0), 9),
+        ]
+    );
+}
+
+#[test]
+fn window_aggregate_merges_accumulators_for_touching_sessions() {
+    let environment = ExecutionEnvironment::new();
+    let merge_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 4), 0),
+            StreamRecord::with_timestamp(('x', 8), 20),
+            StreamRecord::with_timestamp(('x', 6), 10),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .aggregate(AverageAggregate {
+            merge_calls: Arc::clone(&merge_calls),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 6.0), 29)]
+    );
+    assert_eq!(merge_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn window_aggregate_runs_in_polling_graphs() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 4),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate(AverageAggregate {
+            merge_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3.0), 9)]
+    );
+}
+
+#[test]
+fn window_aggregate_on_empty_input_emits_no_values() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection::<(char, i32), _>([])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate(AverageAggregate {
+            merge_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
+fn processing_time_window_aggregate_emits_the_triggered_result_type() {
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 5);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 100),
+            StreamRecord::with_timestamp(('x', 4), 200),
+        ])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
+        .trigger(EveryTwoElements)
+        .unwrap()
+        .aggregate(AverageAggregate {
+            merge_calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3.0), 9)]
+    );
+}
+
+#[test]
+fn window_aggregate_panics_report_the_input_record_index() {
+    struct PanickingAggregate;
+
+    impl AggregateFunction<i32, i32, i32> for PanickingAggregate {
+        fn create_accumulator(&self) -> i32 {
+            0
+        }
+
+        fn add(&self, value: &i32, accumulator: i32) -> i32 {
+            if *value == 2 {
+                panic!("aggregate add failed");
+            }
+            accumulator + value
+        }
+
+        fn get_result(&self, accumulator: &i32) -> i32 {
+            *accumulator
+        }
+
+        fn merge(&self, left: i32, right: i32) -> i32 {
+            left + right
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let aggregate = environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 1),
+            StreamRecord::with_timestamp(2, 2),
+        ])
+        .key_by(|_| 0)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate(PanickingAggregate);
+    let aggregate_node = aggregate.node_id();
+    aggregate.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == aggregate_node && message == "aggregate add failed"
+    ));
+}
+
+#[test]
+fn window_aggregate_merge_panics_report_the_merging_record() {
+    struct PanickingMerge;
+
+    impl AggregateFunction<(char, i32), i32, i32> for PanickingMerge {
+        fn create_accumulator(&self) -> i32 {
+            0
+        }
+
+        fn add(&self, value: &(char, i32), accumulator: i32) -> i32 {
+            accumulator + value.1
+        }
+
+        fn get_result(&self, accumulator: &i32) -> i32 {
+            *accumulator
+        }
+
+        fn merge(&self, _left: i32, _right: i32) -> i32 {
+            panic!("aggregate merge failed");
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let aggregate = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 1), 0),
+            StreamRecord::with_timestamp(('x', 2), 20),
+            StreamRecord::with_timestamp(('x', 3), 10),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .aggregate(PanickingMerge);
+    let aggregate_node = aggregate.node_id();
+    aggregate.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(2),
+            message,
+            ..
+        }) if node_id == aggregate_node && message == "aggregate merge failed"
+    ));
+}
+
+#[test]
+fn window_aggregate_result_panics_are_reported_during_timer_processing() {
+    struct PanickingResult;
+
+    impl AggregateFunction<i32, i32, i32> for PanickingResult {
+        fn create_accumulator(&self) -> i32 {
+            0
+        }
+
+        fn add(&self, value: &i32, accumulator: i32) -> i32 {
+            accumulator + value
+        }
+
+        fn get_result(&self, _accumulator: &i32) -> i32 {
+            panic!("aggregate result failed");
+        }
+
+        fn merge(&self, left: i32, right: i32) -> i32 {
+            left + right
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let aggregate = environment
+        .from_records([StreamRecord::with_timestamp(1, 1)])
+        .key_by(|_| 0)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .aggregate(PanickingResult);
+    let aggregate_node = aggregate.node_id();
+    aggregate.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == aggregate_node && message == "aggregate result failed"
+    ));
 }
 
 #[test]

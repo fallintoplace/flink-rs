@@ -17,8 +17,8 @@ semantics, with checked errors at integer boundaries.
 `flink-rs-streaming` provides typed bounded collection and event sources,
 rich bounded sources, polling sources, `map`, `try_map`, `flat_map`,
 `try_flat_map`, `filter`,
-`try_filter`, `key_by`, per-key `reduce`, `union`, sinks, a validated execution
-plan, and a synchronous local executor. Use
+`try_filter`, `key_by`, per-key and window `reduce`, window `aggregate`,
+`union`, sinks, a validated execution plan, and a synchronous local executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
 watermarks, and idle/active status changes.
 Bounded sources reactivate before completion and emit a final `MAX` watermark.
@@ -39,10 +39,11 @@ inputs in round-robin order, advance watermarks across active inputs, and combin
 backlog attributes so any backlogged input marks the output as backlogged.
 Collecting sinks keep records that reached them before an execution failure.
 
-Keyed streams support tumbling and sliding event-time window reductions with
-`.window(...)` and processing-time window reductions with
-`.processing_time_window(...)`. Windows fire when their maximum timestamp is
-reached, and output records use that timestamp. Tumbling windows support
+Keyed streams support tumbling and sliding event-time windows and
+processing-time windows with `.window(...)` and `.processing_time_window(...)`.
+Both kinds support reductions and aggregations. `AggregateFunction` supports
+separate input, accumulator, and result types. Windows fire when their maximum
+timestamp is reached, and output records use that timestamp. Tumbling windows support
 aligned, random, and natural staggering through
 `.stagger(WindowStagger::...)`; each non-aligned offset is chosen on the first
 record and reused for that operator execution. `allowed_lateness` retains

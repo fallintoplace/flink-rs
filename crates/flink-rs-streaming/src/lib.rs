@@ -19,10 +19,11 @@ pub use graph::{
 };
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
-    CollectionError, CollectionHandle, DataStream, DataStreamSink, DynamicEventTimeSessionWindows,
-    EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag,
-    PollingSource, PollingSourcePoll, ProcessingTimeWindowAssigner, RichFilterFunction,
-    RichFlatMapFunction, RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction,
-    SourceContext, StreamBuildError, TriggerContext, TriggerResult, TriggerStateError,
-    WindowAssigner, WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    AggregateFunction, CollectionError, CollectionHandle, DataStream, DataStreamSink,
+    DynamicEventTimeSessionWindows, EventTimeSessionWindows, EventTimeWindowAssigner,
+    ExecutionEnvironment, KeyedStream, OutputTag, PollingSource, PollingSourcePoll,
+    ProcessingTimeWindowAssigner, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
+    RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext, StreamBuildError,
+    TriggerContext, TriggerResult, TriggerStateError, WindowAssigner, WindowConfigurationError,
+    WindowTimeDomain, WindowTrigger, WindowedStream,
 };
