@@ -6189,7 +6189,7 @@ fn processing_window_cleanup_survives_cancellation_of_a_same_time_user_timer() {
 }
 
 #[test]
-fn processing_window_allowed_lateness_keeps_state_until_its_cleanup_timer() {
+fn processing_window_allowed_lateness_does_not_delay_cleanup() {
     let clock = Arc::new(AtomicI64::new(105));
     let environment_clock = Arc::clone(&clock);
     let environment = ExecutionEnvironment::with_processing_time_provider(move || {
@@ -6199,7 +6199,6 @@ fn processing_window_allowed_lateness_keeps_state_until_its_cleanup_timer() {
         [
             PollingAction::Event(StreamElement::Record(StreamRecord::new(('x', 2)))),
             PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
-            PollingAction::PendingAfterWait,
             PollingAction::PendingAfterWait,
             PollingAction::Finished,
         ],
@@ -6228,8 +6227,42 @@ fn processing_window_allowed_lateness_keeps_state_until_its_cleanup_timer() {
         collected.values().unwrap(),
         vec![StreamRecord::with_timestamp(('x', 2), 109)]
     );
-    assert_eq!(processing_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(processing_calls.load(Ordering::Relaxed), 1);
     assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn processing_time_allowed_lateness_does_not_extend_session_windows() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let environment_clock_calls = Arc::clone(&clock_calls);
+    let environment =
+        ExecutionEnvironment::with_processing_time_provider(move || match environment_clock_calls
+            .fetch_add(1, Ordering::Relaxed)
+        {
+            0 | 1 => 100,
+            2 | 3 => 110,
+            _ => 120,
+        });
+    let collected = environment
+        .from_records([StreamRecord::new(('x', 2)), StreamRecord::new(('x', 3))])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(
+            ProcessingTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap(),
+        )
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), 109),
+            StreamRecord::with_timestamp(('x', 3), 119),
+        ]
+    );
 }
 
 #[test]

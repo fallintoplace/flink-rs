@@ -54,12 +54,13 @@ timestamp is reached, and output records use that timestamp. Tumbling windows su
 aligned, random, and natural staggering through
 `.stagger(WindowStagger::...)`; each non-aligned offset is chosen on the first
 record and reused for that operator execution. `allowed_lateness` retains
-event-time window state until its cleanup watermark and processing-time window
-state until its cleanup timer. Accepted late event-time records update and emit
-the window again. Use a typed `OutputTag` to collect records that are late for
-every assigned event-time window. Bounded inputs sample processing-time timers
-at normal input and completion checkpoints without delaying completion;
-polling sources can wait until the next processing-time timer is due.
+event-time window state until its cleanup watermark. Processing-time windows
+clean up at their maximum timestamp. Accepted late event-time records update
+and emit the window again. Use a typed `OutputTag` to collect records that are
+late for every assigned event-time window. Bounded inputs sample
+processing-time timers at normal input and completion checkpoints without
+delaying completion; polling sources can wait until the next processing-time
+timer is due.
 Fixed-gap and value-dependent event-time sessions merge per key when their
 intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or
 `KeyedStream::window_with_dynamic_session_gap` to choose the session gap.

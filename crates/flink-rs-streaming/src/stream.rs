@@ -3518,9 +3518,17 @@ struct WindowAccumulator<A> {
     processing_time_cleanup_timer: Option<i64>,
 }
 
-fn window_cleanup_time(window: TimeWindow, allowed_lateness: i64) -> i64 {
-    window
-        .max_timestamp()
+fn window_cleanup_time(
+    window: TimeWindow,
+    allowed_lateness: i64,
+    time_domain: WindowTimeDomain,
+) -> i64 {
+    let max_timestamp = window.max_timestamp();
+    if time_domain == WindowTimeDomain::ProcessingTime {
+        return max_timestamp;
+    }
+
+    max_timestamp
         .checked_add(allowed_lateness)
         .unwrap_or(i64::MAX)
 }
@@ -3585,7 +3593,8 @@ where
     loop {
         let mut due = Vec::new();
         for ((key, window), accumulator) in state.iter() {
-            let cleanup_time = window_cleanup_time(*window, cleanup.allowed_lateness);
+            let cleanup_time =
+                window_cleanup_time(*window, cleanup.allowed_lateness, cleanup.time_domain);
             let mut timestamps = accumulator.trigger_state.event_time_timers.clone();
             // Flink does not schedule cleanup at end-of-time, but an existing
             // trigger timer there still runs the cleanup callback.
@@ -3900,8 +3909,8 @@ where
     /// Sets how long a window accepts records after its maximum timestamp.
     ///
     /// Durations are converted to whole milliseconds, truncating sub-millisecond
-    /// precision. Event-time windows are cleaned up by watermarks; processing-
-    /// time windows are cleaned up by processing-time timers.
+    /// precision. The value affects event-time windows only. Processing-time
+    /// windows clean up at their maximum timestamp.
     pub fn allowed_lateness(
         mut self,
         lateness: Duration,
@@ -4185,8 +4194,11 @@ where
                                         WindowTimeDomain::EventTime => current_watermark,
                                         WindowTimeDomain::ProcessingTime => current_processing_time,
                                     };
-                                    if window_cleanup_time(merged_window, allowed_lateness)
-                                        <= current_time
+                                    if window_cleanup_time(
+                                        merged_window,
+                                        allowed_lateness,
+                                        time_domain,
+                                    ) <= current_time
                                     {
                                         // A late element does not merge into existing sessions. Keep
                                         // their state and timers intact, and let the late-data path
@@ -4286,8 +4298,11 @@ where
                                     if time_domain == WindowTimeDomain::ProcessingTime
                                         && processing_time_cleanup_timer.is_none()
                                     {
-                                        let cleanup_time =
-                                            window_cleanup_time(merged_window, allowed_lateness);
+                                        let cleanup_time = window_cleanup_time(
+                                            merged_window,
+                                            allowed_lateness,
+                                            time_domain,
+                                        );
                                         if cleanup_time != i64::MAX {
                                             if let Some(accumulator) = state.get_mut(&key) {
                                                 accumulator.processing_time_cleanup_timer =
