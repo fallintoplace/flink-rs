@@ -3190,6 +3190,7 @@ impl AggregateFunction<(char, i32), AverageAccumulator, (char, f64)> for Average
 
 #[derive(Clone, Copy)]
 enum AggregateFailure {
+    NoFailure,
     Create,
     AddValue(i32),
     Merge,
@@ -3507,6 +3508,79 @@ fn try_window_aggregate_reports_record_and_timer_failures() {
         None,
         "aggregate result failed",
     );
+}
+
+#[test]
+fn try_window_aggregate_runs_in_polling_graphs() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 4),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .try_aggregate(FallibleAverageAggregate {
+            failure: AggregateFailure::NoFailure,
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3.0), 9)]
+    );
+}
+
+#[test]
+fn try_window_aggregate_reports_polling_timer_failures_without_record_index() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let aggregate = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .try_aggregate(FallibleAverageAggregate {
+            failure: AggregateFailure::Result,
+        });
+    let aggregate_node = aggregate.node_id();
+    aggregate.collect_records();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == aggregate_node && message == "aggregate result failed"
+    ));
 }
 
 #[test]
