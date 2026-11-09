@@ -373,14 +373,24 @@ where
         value: &Arc<T>,
     ) -> Result<WindowExtremumAccumulator<T, Order>, String> {
         let order = (self.selector)(value.as_ref())?;
-        let input_order = self
-            .sequence
-            .fetch_update(
-                AtomicOrdering::Relaxed,
-                AtomicOrdering::Relaxed,
-                |sequence| sequence.checked_add(1),
-            )
-            .map_err(|_| "window input order overflowed".to_owned())?;
+        let input_order = loop {
+            let sequence = self.sequence.load(AtomicOrdering::Relaxed);
+            let next_sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| "window input order overflowed".to_owned())?;
+            if self
+                .sequence
+                .compare_exchange_weak(
+                    sequence,
+                    next_sequence,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                )
+                .is_ok()
+            {
+                break sequence;
+            }
+        };
         let current = WindowExtremumAccumulator {
             value: Arc::clone(value),
             order,
