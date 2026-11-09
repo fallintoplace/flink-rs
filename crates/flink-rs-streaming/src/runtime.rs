@@ -578,20 +578,19 @@ fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, 
 
             match result {
                 RuntimeSourcePoll::Event(event) => {
-                    let Some(event) =
-                        normalize_polling_source_event(event, &mut sources[source_index].status)
-                    else {
-                        continue;
-                    };
-                    process_incremental_output(
-                        OperatorOutput::main(vec![event]),
-                        source_order_index,
-                        &order,
-                        &graph.nodes,
-                        &mut operators,
-                        &mut union_states,
-                        &mut counters,
-                    )?;
+                    let events =
+                        normalize_polling_source_event(event, &mut sources[source_index].status);
+                    if !events.is_empty() {
+                        process_incremental_output(
+                            OperatorOutput::main(events),
+                            source_order_index,
+                            &order,
+                            &graph.nodes,
+                            &mut operators,
+                            &mut union_states,
+                            &mut counters,
+                        )?;
+                    }
                 }
                 RuntimeSourcePoll::Pending => {
                     let Some(waited) = waited else {
@@ -1347,15 +1346,21 @@ fn emit_incremental_output(
 fn normalize_polling_source_event(
     event: RuntimeEvent,
     status: &mut flink_rs_core::WatermarkStatus,
-) -> Option<RuntimeEvent> {
+) -> Vec<RuntimeEvent> {
     match event {
-        RuntimeEvent::Watermark(_) if status.is_idle() => None,
-        RuntimeEvent::WatermarkStatus(next) if next == *status => None,
+        RuntimeEvent::WatermarkStatus(next) if next == *status => Vec::new(),
         RuntimeEvent::WatermarkStatus(next) => {
             *status = next;
-            Some(RuntimeEvent::WatermarkStatus(next))
+            vec![RuntimeEvent::WatermarkStatus(next)]
         }
-        event => Some(event),
+        event @ (RuntimeEvent::Record(_) | RuntimeEvent::Watermark(_)) if status.is_idle() => {
+            *status = flink_rs_core::WatermarkStatus::Active;
+            vec![
+                RuntimeEvent::WatermarkStatus(flink_rs_core::WatermarkStatus::Active),
+                event,
+            ]
+        }
+        event => vec![event],
     }
 }
 
@@ -1736,12 +1741,45 @@ impl RecordAttributesCombiner {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordAttributesCombiner, run_map, run_union};
+    use super::{RecordAttributesCombiner, normalize_polling_source_event, run_map, run_union};
     use crate::graph::{
         GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord, SharedValue,
     };
     use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
     use std::sync::Arc;
+
+    #[test]
+    fn polling_source_events_reactivate_an_idle_source_before_forwarding() {
+        let mut status = WatermarkStatus::Idle;
+        let record = normalize_polling_source_event(
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(7), Some(12))),
+            &mut status,
+        );
+
+        assert_eq!(status, WatermarkStatus::Active);
+        assert!(matches!(
+            record.as_slice(),
+            [
+                RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
+                RuntimeEvent::Record(_)
+            ]
+        ));
+
+        let mut status = WatermarkStatus::Idle;
+        let watermark = normalize_polling_source_event(
+            RuntimeEvent::Watermark(Watermark::new(20)),
+            &mut status,
+        );
+
+        assert_eq!(status, WatermarkStatus::Active);
+        assert!(matches!(
+            watermark.as_slice(),
+            [
+                RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
+                RuntimeEvent::Watermark(value)
+            ] if *value == Watermark::new(20)
+        ));
+    }
 
     #[test]
     fn waits_for_all_inputs_before_emitting_false_backlog() {

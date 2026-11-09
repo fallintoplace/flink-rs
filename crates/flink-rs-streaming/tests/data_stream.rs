@@ -7480,6 +7480,57 @@ fn polling_source_union_aligns_watermarks_before_window_reduction() {
 }
 
 #[test]
+fn polling_source_reactivates_automatically_when_it_emits_a_record_after_idle() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let left_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(20))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                25,
+            ))),
+            PollingAction::PendingAfterWait,
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                26,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(29))),
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let right_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(20))),
+            PollingAction::EventAfterWait(StreamElement::Watermark(Watermark::new(30))),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        clock,
+    );
+    let left_factory = left_source.clone();
+    let right_factory = right_source.clone();
+    let environment = ExecutionEnvironment::new();
+    let left = environment.from_polling_source(move || left_factory.clone());
+    let right = environment.from_polling_source(move || right_factory.clone());
+    let collected = left
+        .union([right])
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 29)]
+    );
+}
+
+#[test]
 fn polling_source_union_accepts_timer_output_from_one_branch() {
     let clock = Arc::new(AtomicI64::new(0));
     let environment_clock = Arc::clone(&clock);

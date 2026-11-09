@@ -553,7 +553,8 @@ pub trait PollingSource<T>: Send + 'static {
     /// When `max_wait` is `None`, the source waits until an element is ready or
     /// the source finishes. A multi-source graph can use zero-duration checks
     /// and short finite waits to poll sources fairly. Return `Pending` only
-    /// after a finite wait expires.
+    /// after a finite wait expires. After an idle status, emitting a record or
+    /// watermark automatically resumes the source before forwarding that event.
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<PollingSourcePoll<T>, String>;
 
     /// Releases resources after polling finishes or execution fails.
@@ -799,7 +800,8 @@ impl ExecutionEnvironment {
     /// reactivates an idle source and emits the final `MAX` watermark. Each
     /// execution creates a new source with `source_factory`; the runtime calls
     /// its `open` hook before polling and its `close` hook after completion or
-    /// failure.
+    /// failure. A record or watermark emitted after an idle status also
+    /// reactivates the source before forwarding that event.
     ///
     /// Polling execution supports one or more polling sources, bounded sources,
     /// unions, single-input transforms, and one or more sinks. Paths can include
