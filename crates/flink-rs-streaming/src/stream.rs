@@ -21,8 +21,9 @@ use crate::ExecutionPlan;
 use crate::graph::{
     BatchError, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder, IncrementalCommand,
     IncrementalFactoryFn, IncrementalOperator, IncrementalOutput, MapFn, OperatorOutput,
-    PollingSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll,
-    SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
+    PollingSourceFn, RichSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord,
+    RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn, SinkOpenFn,
+    SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
@@ -116,6 +117,94 @@ pub trait PollingSource<T>: Send + 'static {
     }
 }
 
+/// A bounded source with per-execution lifecycle hooks.
+///
+/// The runtime creates a fresh instance for each execution and calls `open`,
+/// `run`, then `close`. It attempts `close` if `open` or `run` returns an error.
+pub trait RichSourceFunction<T>: Send + 'static {
+    /// Prepares this source before it emits elements in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Emits records and control events through `context`.
+    ///
+    /// The local executor buffers these bounded-source events in memory.
+    fn run(&mut self, context: &mut SourceContext<T>) -> Result<(), String>;
+
+    /// Releases resources after emission or when execution fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Output handle provided to a rich bounded source while it runs.
+pub struct SourceContext<T> {
+    events: Vec<RuntimeEvent>,
+    value_type: PhantomData<fn() -> T>,
+}
+
+impl<T> SourceContext<T>
+where
+    T: Send + Sync + 'static,
+{
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            value_type: PhantomData,
+        }
+    }
+
+    /// Emits a record without an event-time timestamp.
+    pub fn collect(&mut self, value: T) {
+        self.collect_record(StreamRecord::new(value));
+    }
+
+    /// Emits a record with an event-time timestamp in milliseconds.
+    pub fn collect_with_timestamp(&mut self, value: T, timestamp: i64) {
+        self.collect_record(StreamRecord::with_timestamp(value, timestamp));
+    }
+
+    /// Emits one record while preserving its optional timestamp.
+    pub fn collect_record(&mut self, record: StreamRecord<T>) {
+        let timestamp = record.timestamp();
+        self.events.push(RuntimeEvent::Record(RuntimeRecord::new(
+            Arc::new(record.into_value()),
+            timestamp,
+        )));
+    }
+
+    /// Emits a record, watermark, status, latency marker, or backlog attribute.
+    pub fn collect_element(&mut self, element: StreamElement<T>) {
+        self.events.push(runtime_event_from_element(element));
+    }
+}
+
+struct TypedRichBoundedSource<T, S> {
+    source: S,
+    value_type: PhantomData<fn() -> T>,
+}
+
+impl<T, S> RuntimeRichBoundedSource for TypedRichBoundedSource<T, S>
+where
+    T: Send + Sync + 'static,
+    S: RichSourceFunction<T>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.source.open()
+    }
+
+    fn run(&mut self) -> Result<Vec<RuntimeEvent>, String> {
+        let mut context = SourceContext::new();
+        self.source.run(&mut context)?;
+        Ok(context.events)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.source.close()
+    }
+}
+
 struct TypedPollingSource<T, S> {
     source: S,
     value_type: PhantomData<fn() -> T>,
@@ -133,21 +222,9 @@ where
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String> {
         let poll = self.source.poll_next(max_wait)?;
         Ok(match poll {
-            PollingSourcePoll::Event(element) => RuntimeSourcePoll::Event(match element {
-                StreamElement::Record(record) => {
-                    let timestamp = record.timestamp();
-                    RuntimeEvent::Record(RuntimeRecord::new(
-                        Arc::new(record.into_value()),
-                        timestamp,
-                    ))
-                }
-                StreamElement::LatencyMarker(marker) => RuntimeEvent::LatencyMarker(marker),
-                StreamElement::RecordAttributes(attributes) => {
-                    RuntimeEvent::RecordAttributes(attributes)
-                }
-                StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
-                StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
-            }),
+            PollingSourcePoll::Event(element) => {
+                RuntimeSourcePoll::Event(runtime_event_from_element(element))
+            }
             PollingSourcePoll::Pending => RuntimeSourcePoll::Pending,
             PollingSourcePoll::Finished => RuntimeSourcePoll::Finished,
         })
@@ -241,23 +318,30 @@ impl ExecutionEnvironment {
     {
         let events = elements
             .into_iter()
-            .map(|element| match element {
-                StreamElement::Record(record) => {
-                    let timestamp = record.timestamp();
-                    RuntimeEvent::Record(RuntimeRecord::new(
-                        Arc::new(record.into_value()),
-                        timestamp,
-                    ))
-                }
-                StreamElement::LatencyMarker(marker) => RuntimeEvent::LatencyMarker(marker),
-                StreamElement::RecordAttributes(attributes) => {
-                    RuntimeEvent::RecordAttributes(attributes)
-                }
-                StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
-                StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
-            })
+            .map(runtime_event_from_element)
             .collect::<Vec<_>>();
         self.add_collection_source(events)
+    }
+
+    /// Creates a bounded rich source from a factory.
+    ///
+    /// The factory runs for every execution. The runtime calls `open`, then
+    /// `run`, then `close` once per source instance. Source events pass through
+    /// the same bounded-source watermark completion rules as `from_elements`.
+    /// Events are buffered in memory by the local executor.
+    pub fn from_rich_bounded_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+        S: RichSourceFunction<T>,
+        F: Fn() -> S + Send + Sync + 'static,
+    {
+        let source: RichSourceFn = Arc::new(move || {
+            Box::new(TypedRichBoundedSource {
+                source: source_factory(),
+                value_type: PhantomData,
+            })
+        });
+        self.add_rich_bounded_source(source)
     }
 
     /// Creates a polling source that can wait between stream elements.
@@ -378,6 +462,20 @@ impl ExecutionEnvironment {
         }
     }
 
+    fn add_rich_bounded_source<T>(&self, source: RichSourceFn) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        let node_id = self
+            .lock_graph()
+            .add_rich_bounded_source::<T>("RichBoundedSource", source);
+        DataStream {
+            environment: self.clone(),
+            node_id,
+            value_type: PhantomData,
+        }
+    }
+
     fn add_source<T>(&self, source: SourceFn) -> DataStream<T>
     where
         T: Send + Sync + 'static,
@@ -425,7 +523,23 @@ impl ExecutionEnvironment {
     }
 }
 
-fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
+fn runtime_event_from_element<T>(element: StreamElement<T>) -> RuntimeEvent
+where
+    T: Send + Sync + 'static,
+{
+    match element {
+        StreamElement::Record(record) => {
+            let timestamp = record.timestamp();
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(record.into_value()), timestamp))
+        }
+        StreamElement::LatencyMarker(marker) => RuntimeEvent::LatencyMarker(marker),
+        StreamElement::RecordAttributes(attributes) => RuntimeEvent::RecordAttributes(attributes),
+        StreamElement::Watermark(watermark) => RuntimeEvent::Watermark(watermark),
+        StreamElement::WatermarkStatus(status) => RuntimeEvent::WatermarkStatus(status),
+    }
+}
+
+pub(crate) fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
     let mut status = WatermarkStatus::Active;
     let mut output = Vec::with_capacity(events.len() + 2);
     for event in events {

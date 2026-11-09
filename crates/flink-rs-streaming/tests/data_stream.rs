@@ -7,14 +7,63 @@ use std::time::Duration;
 use flink_rs_streaming::{
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, ExecutionError,
     GraphValidationError, OperatorStage, OutputTag, PollingSource, PollingSourcePoll,
-    RichFilterFunction, RichFlatMapFunction, RichMapFunction, SinkFunction,
-    SlidingEventTimeWindows, SlidingProcessingTimeWindows, StreamBuildError, StreamElement,
-    StreamNodeKind, StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
-    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
-    WindowError, WindowTrigger,
+    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichSourceFunction, SinkFunction,
+    SlidingEventTimeWindows, SlidingProcessingTimeWindows, SourceContext, StreamBuildError,
+    StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
+    TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark, WatermarkStatus,
+    WindowConfigurationError, WindowError, WindowTrigger,
 };
 
 struct EveryTwoElements;
+
+struct RecordingRichBoundedSource {
+    lifecycle: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RichSourceFunction<i32> for RecordingRichBoundedSource {
+    fn open(&mut self) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("open");
+        Ok(())
+    }
+
+    fn run(&mut self, context: &mut SourceContext<i32>) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("run");
+        context.collect(3);
+        context.collect_with_timestamp(4, 44);
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("close");
+        Ok(())
+    }
+}
+
+struct FailingRichBoundedSource {
+    fail_open: bool,
+    lifecycle: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RichSourceFunction<i32> for FailingRichBoundedSource {
+    fn open(&mut self) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("open");
+        if self.fail_open {
+            Err("source open failed".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn run(&mut self, _context: &mut SourceContext<i32>) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("run");
+        Err("source run failed".to_owned())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("close");
+        Err("source close failed".to_owned())
+    }
+}
 
 struct NearbyStartMergingAssigner;
 
@@ -1453,6 +1502,221 @@ fn polling_source_lifecycle_opens_before_operators_and_closes_after_completion()
             "map.close",
         ]
     );
+}
+
+#[test]
+fn rich_bounded_sources_run_hooks_per_execution_and_preserve_record_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let source_lifecycle = Arc::clone(&lifecycle);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let source_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_rich_bounded_source(move || {
+            source_factory_calls.fetch_add(1, Ordering::SeqCst);
+            RecordingRichBoundedSource {
+                lifecycle: Arc::clone(&source_lifecycle),
+            }
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::new(3), StreamRecord::with_timestamp(4, 44)]
+    );
+
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::new(3), StreamRecord::with_timestamp(4, 44)]
+    );
+    assert_eq!(
+        *lifecycle.lock().unwrap(),
+        vec!["open", "run", "close", "open", "run", "close"]
+    );
+}
+
+#[test]
+fn rich_bounded_sources_run_in_mixed_polling_graphs_after_all_sources_open() {
+    struct LifecyclePollingSource {
+        lifecycle: Arc<Mutex<Vec<&'static str>>>,
+        yielded: bool,
+    }
+
+    impl PollingSource<i32> for LifecyclePollingSource {
+        fn open(&mut self) -> Result<(), String> {
+            self.lifecycle.lock().unwrap().push("polling.open");
+            Ok(())
+        }
+
+        fn poll_next(
+            &mut self,
+            _max_wait: Option<Duration>,
+        ) -> Result<PollingSourcePoll<i32>, String> {
+            self.lifecycle.lock().unwrap().push("polling.poll");
+            if self.yielded {
+                Ok(PollingSourcePoll::Finished)
+            } else {
+                self.yielded = true;
+                Ok(PollingSourcePoll::Event(StreamElement::Record(
+                    StreamRecord::new(1),
+                )))
+            }
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.lifecycle.lock().unwrap().push("polling.close");
+            Ok(())
+        }
+    }
+
+    struct LifecycleMap {
+        lifecycle: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RichMapFunction<i32, i32> for LifecycleMap {
+        fn open(&mut self) -> Result<(), String> {
+            self.lifecycle.lock().unwrap().push("map.open");
+            Ok(())
+        }
+
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            self.lifecycle.lock().unwrap().push("map.process");
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.lifecycle.lock().unwrap().push("map.close");
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let polling_lifecycle = Arc::clone(&lifecycle);
+    let polling = environment.from_polling_source(move || LifecyclePollingSource {
+        lifecycle: Arc::clone(&polling_lifecycle),
+        yielded: false,
+    });
+    let rich_lifecycle = Arc::clone(&lifecycle);
+    let rich = environment.from_rich_bounded_source(move || RecordingRichBoundedSource {
+        lifecycle: Arc::clone(&rich_lifecycle),
+    });
+    let map_lifecycle = Arc::clone(&lifecycle);
+    let collected = polling
+        .union([rich])
+        .unwrap()
+        .map_rich(move || LifecycleMap {
+            lifecycle: Arc::clone(&map_lifecycle),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable();
+    assert_eq!(values, vec![1, 3, 4]);
+    let lifecycle = lifecycle.lock().unwrap();
+    let position = |event| {
+        lifecycle
+            .iter()
+            .position(|actual| *actual == event)
+            .unwrap()
+    };
+    assert!(position("polling.open") < position("map.open"));
+    assert!(position("open") < position("map.open"));
+    assert!(position("map.open") < position("run"));
+    assert!(position("run") < position("close"));
+    assert!(position("close") < position("map.process"));
+    assert!(position("map.process") < position("map.close"));
+    assert!(lifecycle.contains(&"polling.close"));
+}
+
+#[test]
+fn rich_bounded_source_context_watermarks_control_event_time_windows() {
+    struct WatermarkSource;
+
+    impl RichSourceFunction<(char, i32)> for WatermarkSource {
+        fn run(&mut self, context: &mut SourceContext<(char, i32)>) -> Result<(), String> {
+            context.collect_with_timestamp(('x', 2), 1);
+            context.collect_element(StreamElement::Watermark(Watermark::new(9)));
+            context.collect_with_timestamp(('x', 3), 8);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_rich_bounded_source(|| WatermarkSource)
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+}
+
+#[test]
+fn rich_bounded_sources_close_when_open_or_run_fails() {
+    let open_environment = ExecutionEnvironment::new();
+    let open_lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let source_lifecycle = Arc::clone(&open_lifecycle);
+    open_environment
+        .from_rich_bounded_source(move || FailingRichBoundedSource {
+            fail_open: true,
+            lifecycle: Arc::clone(&source_lifecycle),
+        })
+        .collect();
+    let error = open_environment.execute().unwrap_err();
+    assert!(matches!(
+        error,
+        ExecutionError::MultipleFailures { ref primary, ref additional }
+            if matches!(**primary, ExecutionError::OperatorFailed {
+                stage: OperatorStage::Open,
+                ref message,
+                ..
+            } if message == "source open failed")
+                && matches!(additional.as_slice(), [ExecutionError::OperatorFailed {
+                    stage: OperatorStage::Close,
+                    message,
+                    ..
+                }] if message == "source close failed")
+    ));
+    assert_eq!(*open_lifecycle.lock().unwrap(), vec!["open", "close"]);
+
+    let run_environment = ExecutionEnvironment::new();
+    let run_lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let source_lifecycle = Arc::clone(&run_lifecycle);
+    run_environment
+        .from_rich_bounded_source(move || FailingRichBoundedSource {
+            fail_open: false,
+            lifecycle: Arc::clone(&source_lifecycle),
+        })
+        .collect();
+    let error = run_environment.execute().unwrap_err();
+    assert!(matches!(
+        error,
+        ExecutionError::MultipleFailures { ref primary, ref additional }
+            if matches!(**primary, ExecutionError::OperatorFailed {
+                stage: OperatorStage::Process,
+                ref message,
+                ..
+            } if message == "source run failed")
+                && matches!(additional.as_slice(), [ExecutionError::OperatorFailed {
+                    stage: OperatorStage::Close,
+                    message,
+                    ..
+                }] if message == "source close failed")
+    ));
+    assert_eq!(*run_lifecycle.lock().unwrap(), vec!["open", "run", "close"]);
 }
 
 #[test]

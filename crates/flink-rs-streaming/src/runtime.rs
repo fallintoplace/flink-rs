@@ -13,9 +13,10 @@ use flink_rs_core::{
 
 use crate::graph::{
     BatchError, ExecutableGraph, IncrementalFactoryFn, IncrementalOperator, Operator, OperatorNode,
-    OperatorOutput, RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll,
-    StreamNodeId,
+    OperatorOutput, RichSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord,
+    RuntimeRichBoundedSource, RuntimeSourcePoll, StreamNodeId,
 };
+use crate::stream::finish_bounded_source;
 use crate::{ExecutionPlan, GraphValidationError};
 
 /// The lifecycle stage in which a local operator failed.
@@ -280,6 +281,9 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
 
         let output = match &node.operator {
             Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
+            Operator::RichBoundedSource(source) => {
+                OperatorOutput::main(run_rich_bounded_source(node, source)?)
+            }
             Operator::PollingSource(_) => {
                 return Err(ExecutionError::UnsupportedPollingGraph {
                     reason: "polling sources require the incremental polling executor",
@@ -344,6 +348,7 @@ const MULTI_SOURCE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 enum IncrementalSource {
     Polling(Box<dyn RuntimePollingSource>),
+    RichBounded(Box<dyn RuntimeRichBoundedSource>),
     Bounded {
         events: Vec<RuntimeEvent>,
         next_event: usize,
@@ -354,6 +359,7 @@ impl IncrementalSource {
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String> {
         match self {
             Self::Polling(source) => source.poll_next(max_wait),
+            Self::RichBounded(_) => Err("rich bounded source has not been run".to_owned()),
             Self::Bounded { events, next_event } => {
                 let Some(event) = events.get(*next_event) else {
                     return Ok(RuntimeSourcePoll::Finished);
@@ -371,6 +377,7 @@ impl IncrementalSource {
     fn close(&mut self) -> Result<(), String> {
         match self {
             Self::Polling(source) => source.close(),
+            Self::RichBounded(source) => source.close(),
             Self::Bounded { .. } => Ok(()),
         }
     }
@@ -378,6 +385,7 @@ impl IncrementalSource {
     fn open(&mut self) -> Result<(), String> {
         match self {
             Self::Polling(source) => source.open(),
+            Self::RichBounded(source) => source.open(),
             Self::Bounded { .. } => Ok(()),
         }
     }
@@ -425,6 +433,11 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                     let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
                     Some(IncrementalSource::Polling(source))
                 }
+                Operator::RichBoundedSource(factory) => {
+                    let factory = Arc::clone(factory);
+                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+                    Some(IncrementalSource::RichBounded(source))
+                }
                 _ => None,
             };
             if let Some(source) = source {
@@ -458,13 +471,13 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
     if let Err(error) = setup {
         return Err(combine_failures(
             error,
-            close_polling_sources(&mut sources, &graph.nodes),
+            close_sources(&mut sources, &graph.nodes),
         ));
     }
-    if let Err(error) = open_polling_sources(&mut sources, &graph.nodes) {
+    if let Err(error) = open_sources(&mut sources, &graph.nodes) {
         return Err(combine_failures(
             error,
-            close_polling_sources(&mut sources, &graph.nodes),
+            close_sources(&mut sources, &graph.nodes),
         ));
     }
     let opened_operators = match open_polling_operators(&order, &mut operators, &graph.nodes) {
@@ -472,7 +485,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         Err(error) => {
             return Err(combine_failures(
                 error,
-                close_polling_sources(&mut sources, &graph.nodes),
+                close_sources(&mut sources, &graph.nodes),
             ));
         }
     };
@@ -485,12 +498,13 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
             );
             return Err(combine_failures(
                 error,
-                close_polling_sources(&mut sources, &graph.nodes),
+                close_sources(&mut sources, &graph.nodes),
             ));
         }
     };
 
     let execution = (|| {
+        run_rich_bounded_sources(&mut sources, &graph.nodes)?;
         let mut counters = PollingCounters::new();
         let mut next_source_index = 0;
 
@@ -605,7 +619,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                     }
 
                     sources[source_index].finished = true;
-                    close_polling_source(&mut sources[source_index], &graph.nodes)?;
+                    close_source(&mut sources[source_index], &graph.nodes)?;
                     if !sources.iter().all(|source| source.finished) {
                         continue;
                     }
@@ -638,8 +652,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         execution,
         close_polling_operators(&opened_operators, &mut operators, &graph.nodes),
     );
-    let counters =
-        with_cleanup_failures(execution, close_polling_sources(&mut sources, &graph.nodes))?;
+    let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
     let metrics = order
         .iter()
         .map(|node_id| {
@@ -659,20 +672,20 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
     })
 }
 
-fn close_polling_sources(
+fn close_sources(
     sources: &mut [IncrementalSourceState],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
 ) -> Vec<ExecutionError> {
     let mut errors = Vec::new();
     for source in sources {
-        if let Err(error) = close_polling_source(source, nodes) {
+        if let Err(error) = close_source(source, nodes) {
             errors.push(error);
         }
     }
     errors
 }
 
-fn open_polling_sources(
+fn open_sources(
     sources: &mut [IncrementalSourceState],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
 ) -> Result<(), ExecutionError> {
@@ -681,6 +694,35 @@ fn open_polling_sources(
             .get(&source.node_id)
             .expect("validated incremental source node");
         callback(node, OperatorStage::Open, None, || source.source.open())?;
+    }
+    Ok(())
+}
+
+fn run_rich_bounded_sources(
+    sources: &mut [IncrementalSourceState],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Result<(), ExecutionError> {
+    for source in sources {
+        if !matches!(&source.source, IncrementalSource::RichBounded(_)) {
+            continue;
+        }
+        let node = nodes
+            .get(&source.node_id)
+            .expect("validated incremental source node");
+        let run = match &mut source.source {
+            IncrementalSource::RichBounded(rich_source) => {
+                callback(node, OperatorStage::Process, None, || rich_source.run())
+            }
+            IncrementalSource::Polling(_) | IncrementalSource::Bounded { .. } => {
+                unreachable!("checked rich bounded source variant")
+            }
+        };
+        let close = close_source(source, nodes);
+        let events = with_cleanup_failures(run, close.err().into_iter().collect())?;
+        source.source = IncrementalSource::Bounded {
+            events: finish_bounded_source(events),
+            next_event: 0,
+        };
     }
     Ok(())
 }
@@ -730,7 +772,7 @@ fn close_polling_operators(
     errors
 }
 
-fn close_polling_source(
+fn close_source(
     source: &mut IncrementalSourceState,
     nodes: &HashMap<StreamNodeId, OperatorNode>,
 ) -> Result<(), ExecutionError> {
@@ -840,9 +882,11 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
             .get(node_id)
             .expect("plan references present nodes");
         let supported = match &node.operator {
-            Operator::PollingSource(_) => {
+            Operator::PollingSource(_) | Operator::RichBoundedSource(_) => {
                 source_count += 1;
-                polling_source_count += 1;
+                if matches!(node.operator, Operator::PollingSource(_)) {
+                    polling_source_count += 1;
+                }
                 node.parents.is_empty()
             }
             Operator::Source(_) => {
@@ -1129,7 +1173,7 @@ fn process_polling_output(
                 }
                 OperatorOutput::default()
             }
-            Operator::PollingSource(_) | Operator::Source(_) => {
+            Operator::PollingSource(_) | Operator::RichBoundedSource(_) | Operator::Source(_) => {
                 return Err(unsupported_polling_graph());
             }
         };
@@ -1327,6 +1371,22 @@ fn run_source(
     source: &crate::graph::SourceFn,
 ) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     callback(node, OperatorStage::Process, None, || source())
+}
+
+fn run_rich_bounded_source(
+    node: &OperatorNode,
+    factory: &RichSourceFn,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let factory = Arc::clone(factory);
+    let mut source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+    if let Err(error) = callback(node, OperatorStage::Open, None, || source.open()) {
+        let close = callback(node, OperatorStage::Close, None, || source.close());
+        return with_cleanup_failures(Err(error), close.err().into_iter().collect());
+    }
+    let run = callback(node, OperatorStage::Process, None, || source.run());
+    let close = callback(node, OperatorStage::Close, None, || source.close());
+    let events = with_cleanup_failures(run, close.err().into_iter().collect())?;
+    Ok(finish_bounded_source(events))
 }
 
 fn run_map(

@@ -44,10 +44,10 @@ behavior, not just a similarly named API.
       backlog combination; keyed windows, session merging, and tagged side outputs
 - [x] Stateful rich map, flat-map, and filter transforms with per-execution
       open and close lifecycle hooks
+- [x] Rich bounded sources with per-execution open, run, and close hooks
 - [x] Polling-source open and close lifecycle hooks
 - [ ] Physical key partitioning, network side-output routing, rich bounded
-      sources and keyed operators, value serializers, and task-edge copy
-      semantics
+      keyed operators, value serializers, and task-edge copy semantics
 - [x] Incremental input processing for mixed bounded and polling sources,
       including unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel

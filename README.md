@@ -15,7 +15,8 @@ assigners. Window assignment follows Flink's offset and negative-timestamp
 semantics, with checked errors at integer boundaries.
 
 `flink-rs-streaming` provides typed bounded collection and event sources,
-polling sources, `map`, `try_map`, `flat_map`, `try_flat_map`, `filter`,
+rich bounded sources, polling sources, `map`, `try_map`, `flat_map`,
+`try_flat_map`, `filter`,
 `try_filter`, `key_by`, per-key `reduce`, `union`, sinks, a validated execution
 plan, and a synchronous local executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
@@ -27,6 +28,8 @@ so the runtime can combine their watermarks before forwarding them.
 The `map_rich`, `flat_map_rich`, and `filter_rich` variants accept a factory
 that creates fresh mutable function state for each execution. Their `open` and
 `close` hooks run once around record processing in bounded and polling graphs.
+Use `from_rich_bounded_source` for a per-execution `open`/`run`/`close` source
+with a `SourceContext` for records, timestamps, watermarks, and control events.
 Polling sources also have per-execution `open` and `close` hooks. Sources open
 before downstream operators and close on completion or execution failure.
 Transformations preserve control events and record timestamps; unions merge

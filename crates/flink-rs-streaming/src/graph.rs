@@ -52,6 +52,7 @@ impl OperatorOutput {
 
 pub(crate) type SourceFn = Arc<dyn Fn() -> Result<Vec<RuntimeEvent>, String> + Send + Sync>;
 pub(crate) type PollingSourceFn = Arc<dyn Fn() -> Box<dyn RuntimePollingSource> + Send + Sync>;
+pub(crate) type RichSourceFn = Arc<dyn Fn() -> Box<dyn RuntimeRichBoundedSource> + Send + Sync>;
 
 pub(crate) enum RuntimeSourcePoll {
     Event(RuntimeEvent),
@@ -62,6 +63,12 @@ pub(crate) enum RuntimeSourcePoll {
 pub(crate) trait RuntimePollingSource: Send {
     fn open(&mut self) -> Result<(), String>;
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String>;
+    fn close(&mut self) -> Result<(), String>;
+}
+
+pub(crate) trait RuntimeRichBoundedSource: Send {
+    fn open(&mut self) -> Result<(), String>;
+    fn run(&mut self) -> Result<Vec<RuntimeEvent>, String>;
     fn close(&mut self) -> Result<(), String>;
 }
 
@@ -160,6 +167,7 @@ pub(crate) type SinkCloseFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub(crate) enum Operator {
     Source(SourceFn),
     PollingSource(PollingSourceFn),
+    RichBoundedSource(RichSourceFn),
     Map(MapFn),
     FlatMap(FlatMapFn),
     Filter(FilterFn),
@@ -581,6 +589,23 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_rich_bounded_source<T: 'static>(
+        &mut self,
+        name: impl Into<String>,
+        source: RichSourceFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: name.into(),
+            kind: StreamNodeKind::Source,
+            parents: Vec::new(),
+            input_type_ids: Vec::new(),
+            output_type_id: Some(TypeId::of::<T>()),
+            input_types: Vec::new(),
+            output_type: Some(type_name::<T>()),
+            operator: Operator::RichBoundedSource(source),
+        })
+    }
+
     pub(crate) fn add_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
@@ -984,6 +1009,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
         (kind, operator),
         (StreamNodeKind::Source, Operator::Source(_))
             | (StreamNodeKind::Source, Operator::PollingSource(_))
+            | (StreamNodeKind::Source, Operator::RichBoundedSource(_))
             | (StreamNodeKind::Map, Operator::Map(_))
             | (StreamNodeKind::Map, Operator::RichMap(_))
             | (StreamNodeKind::FlatMap, Operator::FlatMap(_))
