@@ -3252,6 +3252,111 @@ fn keyed_max_by_can_keep_the_first_value_on_ties() {
     );
 }
 
+#[test]
+fn fallible_keyed_extrema_report_selector_errors_with_record_context() {
+    let min_environment = ExecutionEnvironment::new();
+    let min = min_environment
+        .from_collection([('a', 0), ('a', 2)])
+        .key_by(|(key, _)| *key)
+        .try_min_by(
+            |(_, value)| {
+                if *value == 0 {
+                    Err("minimum selector failed")
+                } else {
+                    Ok(*value)
+                }
+            },
+            true,
+        );
+    let min_node = min.node_id();
+    min.collect();
+
+    assert!(matches!(
+        min_environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        }) if node_id == min_node && message == "minimum selector failed"
+    ));
+
+    let max_environment = ExecutionEnvironment::new();
+    let max = max_environment
+        .from_collection([('a', 2), ('a', 0)])
+        .key_by(|(key, _)| *key)
+        .try_max_by(
+            |(_, value)| {
+                if *value == 0 {
+                    Err("maximum selector failed")
+                } else {
+                    Ok(*value)
+                }
+            },
+            false,
+        );
+    let max_node = max.node_id();
+    max.collect();
+
+    assert!(matches!(
+        max_environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == max_node && message == "maximum selector failed"
+    ));
+}
+
+#[test]
+fn keyed_extrema_support_non_clone_values() {
+    struct Value {
+        key: char,
+        score: i32,
+        label: &'static str,
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink_seen = Arc::clone(&seen);
+    environment
+        .from_collection([
+            Value {
+                key: 'x',
+                score: 8,
+                label: "high",
+            },
+            Value {
+                key: 'y',
+                score: 3,
+                label: "other key",
+            },
+            Value {
+                key: 'x',
+                score: 1,
+                label: "minimum",
+            },
+        ])
+        .key_by(|value| value.key)
+        .min_by(|value| value.score, true)
+        .for_each(move |value| {
+            sink_seen
+                .lock()
+                .unwrap()
+                .push((value.key, value.score, value.label));
+        });
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![('x', 8, "high"), ('y', 3, "other key"), ('x', 1, "minimum")]
+    );
+}
+
 #[derive(Default)]
 struct AverageAccumulator {
     key: Option<char>,

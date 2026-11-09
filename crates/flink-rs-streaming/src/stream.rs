@@ -2,7 +2,7 @@
 //! Typed stream handles and graph-building APIs.
 
 use std::any::{Any, type_name};
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -2214,43 +2214,142 @@ where
     /// Emits the current minimum value for each key after every input.
     ///
     /// `first` keeps the earlier value when selected values compare equal;
-    /// otherwise the latest value wins ties. The input value must be cloneable
-    /// because the selected value is emitted as the keyed aggregate.
+    /// otherwise the latest value wins ties. The selector is called for every
+    /// input record.
     pub fn min_by<F, Order>(&self, selector: F, first: bool) -> DataStream<T>
     where
-        T: Clone,
-        Order: Ord,
+        Order: Ord + Send + 'static,
         F: Fn(&T) -> Order + Send + Sync + 'static,
     {
-        self.reduce(move |previous, current| {
-            let ordering = selector(current).cmp(&selector(previous));
-            if ordering.is_lt() || (ordering.is_eq() && !first) {
-                current.clone()
-            } else {
-                previous.clone()
-            }
-        })
+        self.extremum_by(
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            first,
+            false,
+        )
     }
 
     /// Emits the current maximum value for each key after every input.
     ///
     /// `first` keeps the earlier value when selected values compare equal;
-    /// otherwise the latest value wins ties. The input value must be cloneable
-    /// because the selected value is emitted as the keyed aggregate.
+    /// otherwise the latest value wins ties. The selector is called for every
+    /// input record.
     pub fn max_by<F, Order>(&self, selector: F, first: bool) -> DataStream<T>
     where
-        T: Clone,
-        Order: Ord,
+        Order: Ord + Send + 'static,
         F: Fn(&T) -> Order + Send + Sync + 'static,
     {
-        self.reduce(move |previous, current| {
-            let ordering = selector(current).cmp(&selector(previous));
-            if ordering.is_gt() || (ordering.is_eq() && !first) {
-                current.clone()
-            } else {
-                previous.clone()
-            }
-        })
+        self.extremum_by(
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            first,
+            true,
+        )
+    }
+
+    /// Fallibly emits the current minimum value for each key after every input.
+    ///
+    /// Selector errors fail the operator and include the input record index.
+    /// `first` keeps the earlier value when selected values compare equal;
+    /// otherwise the latest value wins ties.
+    pub fn try_min_by<F, Order, E>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+    {
+        self.extremum_by(selector, first, false)
+    }
+
+    /// Fallibly emits the current maximum value for each key after every input.
+    ///
+    /// Selector errors fail the operator and include the input record index.
+    /// `first` keeps the earlier value when selected values compare equal;
+    /// otherwise the latest value wins ties.
+    pub fn try_max_by<F, Order, E>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+    {
+        self.extremum_by(selector, first, true)
+    }
+
+    fn extremum_by<F, Order, E>(&self, selector: F, first: bool, maximum: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+    {
+        let selector = Arc::new(selector);
+        let reduce: IncrementalFactoryFn = Arc::new(move || {
+            let selector = Arc::clone(&selector);
+            let mut state = HashMap::<K, (Arc<T>, Order)>::new();
+            let mut record_index = 0usize;
+            let process = move |command: IncrementalCommand<'_>| {
+                let mut output = Vec::new();
+                if let IncrementalCommand::Event(event) = command {
+                    match event {
+                        RuntimeEvent::Record(record) => {
+                            let keyed = record
+                                .value
+                                .as_ref()
+                                .downcast_ref::<KeyedValue<K, T>>()
+                                .ok_or_else(|| BatchError {
+                                    record_index: Some(record_index),
+                                    message: "runtime value does not match keyed stream type"
+                                        .to_owned(),
+                                })?;
+                            let order =
+                                selector(keyed.value.as_ref()).map_err(|error| BatchError {
+                                    record_index: Some(record_index),
+                                    message: error.to_string(),
+                                })?;
+                            let value = match state.entry(keyed.key.clone()) {
+                                Entry::Vacant(entry) => {
+                                    entry.insert((Arc::clone(&keyed.value), order));
+                                    Arc::clone(&keyed.value)
+                                }
+                                Entry::Occupied(mut entry) => {
+                                    let ordering = order.cmp(&entry.get().1);
+                                    let select_current = if maximum {
+                                        ordering.is_gt() || (ordering.is_eq() && !first)
+                                    } else {
+                                        ordering.is_lt() || (ordering.is_eq() && !first)
+                                    };
+                                    if select_current {
+                                        entry.insert((Arc::clone(&keyed.value), order));
+                                        Arc::clone(&keyed.value)
+                                    } else {
+                                        Arc::clone(&entry.get().0)
+                                    }
+                                }
+                            };
+                            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                                value,
+                                record.timestamp,
+                            )));
+                            record_index += 1;
+                        }
+                        event => output.push(event.clone()),
+                    }
+                }
+                Ok(IncrementalOutput {
+                    output: OperatorOutput::main(output),
+                    current_processing_time: i64::MIN,
+                    next_processing_time_timer: None,
+                })
+            };
+            Box::new(ClosureIncrementalOperator::new(process))
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_reduce::<KeyedValue<K, T>, T>(
+                self.stream.node_id,
+                type_name::<KeyedStream<K, T>>(),
+                reduce,
+            );
+        self.stream.stream_for_node(node_id)
     }
 
     /// Groups keyed records into event-time windows.
