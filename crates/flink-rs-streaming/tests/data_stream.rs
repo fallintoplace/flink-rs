@@ -4006,6 +4006,63 @@ fn window_extrema_support_non_clone_values() {
     assert_eq!(*seen.lock().unwrap(), vec![('x', 1, "minimum")]);
 }
 
+#[test]
+fn window_extrema_run_in_polling_graphs() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 4, "first"),
+                1,
+            ))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 4, "last"),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .max_by(|(_, score, _)| *score, false)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 4, "last"), 9)]
+    );
+}
+
+#[test]
+fn window_extrema_run_in_processing_time_windows() {
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 5);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 100),
+            StreamRecord::with_timestamp(('x', 4), 200),
+        ])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
+        .trigger(EveryTwoElements)
+        .unwrap()
+        .max_by(|(_, score)| *score, false)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 4), 9)]
+    );
+}
+
 #[derive(Default)]
 struct AverageAccumulator {
     key: Option<char>,
