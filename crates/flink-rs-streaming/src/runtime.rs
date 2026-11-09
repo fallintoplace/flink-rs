@@ -66,7 +66,7 @@ pub enum ExecutionError {
     MultipleFailures {
         /// The execution failure, or first cleanup failure if execution succeeded.
         primary: Box<ExecutionError>,
-        /// Other failures encountered while closing opened sinks.
+        /// Other execution or cleanup failures encountered after the primary failure.
         additional: Vec<ExecutionError>,
     },
     /// A validated operator's upstream output was missing during execution.
