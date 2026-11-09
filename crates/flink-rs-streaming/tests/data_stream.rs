@@ -3471,6 +3471,95 @@ fn keyed_rich_transforms_run_their_lifecycle_hooks() {
 }
 
 #[test]
+fn keyed_rich_transforms_run_in_polling_graphs() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(1, 10))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(2, 20))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let keyed = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|_| "all");
+
+    let map_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&map_events);
+    let mapped = keyed
+        .clone()
+        .map_rich(move || LifecycleRichMap {
+            calls: 0,
+            events: Arc::clone(&factory_events),
+        })
+        .collect_records();
+
+    let flat_map_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&flat_map_events);
+    let flat_mapped = keyed
+        .clone()
+        .flat_map_rich(move || DuplicateRichFlatMap {
+            events: Arc::clone(&factory_events),
+        })
+        .collect_records();
+
+    let filter_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&filter_events);
+    let filtered = keyed
+        .filter_rich(move || EvenRichFilter {
+            events: Arc::clone(&factory_events),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 10),
+            StreamRecord::with_timestamp(4, 20),
+        ]
+    );
+    assert_eq!(
+        flat_mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, 10),
+            StreamRecord::with_timestamp(2, 10),
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(3, 20),
+        ]
+    );
+    assert_eq!(
+        filtered.values().unwrap(),
+        vec![StreamRecord::with_timestamp(2, 20)]
+    );
+    assert_eq!(
+        *map_events.lock().unwrap(),
+        vec!["map.open", "map.process", "map.process", "map.close"]
+    );
+    assert_eq!(
+        *flat_map_events.lock().unwrap(),
+        vec![
+            "flat_map.open",
+            "flat_map.process",
+            "flat_map.process",
+            "flat_map.close"
+        ]
+    );
+    assert_eq!(
+        *filter_events.lock().unwrap(),
+        vec![
+            "filter.open",
+            "filter.process",
+            "filter.process",
+            "filter.close"
+        ]
+    );
+}
+
+#[test]
 fn keyed_min_by_keeps_the_first_value_on_ties_per_key() {
     let environment = ExecutionEnvironment::new();
     let collected = environment
