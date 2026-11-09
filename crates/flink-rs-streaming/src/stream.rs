@@ -49,6 +49,14 @@ pub trait PollingSource<T>: Send + 'static {
     /// and short finite waits to poll sources fairly. Return `Pending` only
     /// after a finite wait expires.
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<PollingSourcePoll<T>, String>;
+
+    /// Releases resources after polling finishes or execution fails.
+    ///
+    /// The runtime calls this once for every source instance created for an
+    /// execution, including when another source or operator fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct TypedPollingSource<T, S> {
@@ -82,6 +90,10 @@ where
             PollingSourcePoll::Pending => RuntimeSourcePoll::Pending,
             PollingSourcePoll::Finished => RuntimeSourcePoll::Finished,
         })
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.source.close()
     }
 }
 

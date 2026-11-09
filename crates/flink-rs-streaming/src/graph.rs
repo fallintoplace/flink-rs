@@ -61,6 +61,7 @@ pub(crate) enum RuntimeSourcePoll {
 
 pub(crate) trait RuntimePollingSource: Send {
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String>;
+    fn close(&mut self) -> Result<(), String>;
 }
 
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;

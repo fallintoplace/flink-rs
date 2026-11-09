@@ -207,6 +207,33 @@ impl<T: Send + 'static> PollingSource<T> for ScriptedPollingSource<T> {
     }
 }
 
+#[derive(Clone)]
+struct CloseTrackingPollingSource {
+    close_calls: Arc<AtomicUsize>,
+    poll_error: Option<&'static str>,
+    close_error: Option<&'static str>,
+}
+
+impl PollingSource<i32> for CloseTrackingPollingSource {
+    fn poll_next(
+        &mut self,
+        _max_wait: Option<std::time::Duration>,
+    ) -> Result<PollingSourcePoll<i32>, String> {
+        match self.poll_error {
+            Some(message) => Err(message.to_owned()),
+            None => Ok(PollingSourcePoll::Finished),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.close_calls.fetch_add(1, Ordering::Relaxed);
+        match self.close_error {
+            Some(message) => Err(message.to_owned()),
+            None => Ok(()),
+        }
+    }
+}
+
 impl WindowTrigger<(char, i32)> for ProcessingTimeTrigger {
     fn on_element(
         &self,
@@ -2907,6 +2934,279 @@ fn polling_source_factory_panics_are_returned_as_operator_failures() {
             ..
         }) if node_id == source_node && message == "source factory failed"
     ));
+}
+
+#[test]
+fn polling_source_close_runs_after_completion_and_reports_close_errors() {
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let source_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&close_calls),
+        poll_error: None,
+        close_error: Some("source close failed"),
+    };
+    environment
+        .from_polling_source(move || source_factory.clone())
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }) if message == "source close failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_close_failure_is_reported_with_poll_failure() {
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let source = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&close_calls),
+        poll_error: Some("source poll failed"),
+        close_error: Some("source close failed"),
+    };
+    let source = environment.from_polling_source(move || source.clone());
+    let source_node = source.node_id();
+    source.collect();
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected poll and source close failures to be reported");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            ref message,
+            ..
+        } if node_id == source_node && message == "source poll failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == source_node && message == "source close failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_sources_close_when_a_later_source_factory_panics() {
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let first_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&close_calls),
+        poll_error: None,
+        close_error: Some("first source close failed"),
+    };
+    let first = environment.from_polling_source(move || first_factory.clone());
+    let first_node = first.node_id();
+    let second = environment.from_polling_source(|| -> CloseTrackingPollingSource {
+        panic!("second source factory failed")
+    });
+    let second_node = second.node_id();
+    first.union([second]).unwrap().collect();
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected source setup and cleanup failures to be reported");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            ref message,
+            ..
+        } if node_id == second_node && message == "second source factory failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == first_node && message == "first source close failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_closes_when_it_finishes_before_another_source_fails() {
+    #[derive(Clone)]
+    struct FailsAfterFirstSourceCloses {
+        first_close_calls: Arc<AtomicUsize>,
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl PollingSource<i32> for FailsAfterFirstSourceCloses {
+        fn poll_next(
+            &mut self,
+            _max_wait: Option<std::time::Duration>,
+        ) -> Result<PollingSourcePoll<i32>, String> {
+            if self.first_close_calls.load(Ordering::Relaxed) == 1 {
+                Err("second source failed".to_owned())
+            } else {
+                Err("first source was not closed before polling the second".to_owned())
+            }
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let first_close_calls = Arc::new(AtomicUsize::new(0));
+    let first_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&first_close_calls),
+        poll_error: None,
+        close_error: None,
+    };
+    let first = environment.from_polling_source(move || first_factory.clone());
+    let first_node = first.node_id();
+    let second_close_calls = Arc::new(AtomicUsize::new(0));
+    let second_factory = FailsAfterFirstSourceCloses {
+        first_close_calls: Arc::clone(&first_close_calls),
+        close_calls: Arc::clone(&second_close_calls),
+    };
+    let second = environment.from_polling_source(move || second_factory.clone());
+    let second_node = second.node_id();
+    first.union([second]).unwrap().collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            message,
+            ..
+        }) if node_id == second_node && message == "second source failed"
+    ));
+    assert_ne!(first_node, second_node);
+    assert_eq!(first_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(second_close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_close_failure_still_closes_remaining_sources() {
+    struct CloseTrackingSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for CloseTrackingSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let first_close_calls = Arc::new(AtomicUsize::new(0));
+    let first_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&first_close_calls),
+        poll_error: None,
+        close_error: Some("first source close failed"),
+    };
+    let first = environment.from_polling_source(move || first_factory.clone());
+    let first_node = first.node_id();
+    let second_close_calls = Arc::new(AtomicUsize::new(0));
+    let second_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&second_close_calls),
+        poll_error: None,
+        close_error: Some("second source close failed"),
+    };
+    let second = environment.from_polling_source(move || second_factory.clone());
+    let second_node = second.node_id();
+    let sink_close_calls = Arc::new(AtomicUsize::new(0));
+    first
+        .union([second])
+        .unwrap()
+        .sink_function(CloseTrackingSink(Arc::clone(&sink_close_calls)));
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected both source close failures to be reported");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            ref message,
+            ..
+        } if node_id == first_node && message == "first source close failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == second_node && message == "second source close failed"
+    ));
+    assert_eq!(first_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(second_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(sink_close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_closes_when_a_sink_fails_to_open() {
+    struct OpenFailureSink;
+
+    impl SinkFunction<i32> for OpenFailureSink {
+        fn open(&self) -> Result<(), String> {
+            Err("sink open failed".to_owned())
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let source_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&close_calls),
+        poll_error: None,
+        close_error: None,
+    };
+    let source = environment.from_polling_source(move || source_factory.clone());
+    let source_node = source.node_id();
+    source.sink_function(OpenFailureSink);
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if node_id != source_node && message == "sink open failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

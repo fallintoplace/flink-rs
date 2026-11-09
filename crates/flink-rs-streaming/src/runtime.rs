@@ -366,6 +366,13 @@ impl IncrementalSource {
     fn needs_runtime_completion(&self) -> bool {
         matches!(self, Self::Polling(_))
     }
+
+    fn close(&mut self) -> Result<(), String> {
+        match self {
+            Self::Polling(source) => source.close(),
+            Self::Bounded { .. } => Ok(()),
+        }
+    }
 }
 
 struct IncrementalSourceState {
@@ -374,6 +381,7 @@ struct IncrementalSourceState {
     source: IncrementalSource,
     status: WatermarkStatus,
     finished: bool,
+    closed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -396,44 +404,62 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
     let mut sources = Vec::new();
     let mut operators = HashMap::<StreamNodeId, Box<dyn IncrementalOperator>>::new();
     let mut union_states = HashMap::<StreamNodeId, UnionEventMerger>::new();
-    for (order_index, node_id) in order.iter().enumerate() {
-        let node = graph.nodes.get(node_id).expect("validated graph node");
-        let source = match &node.operator {
-            Operator::Source(factory) => Some(IncrementalSource::Bounded {
-                events: run_source(node, factory)?,
-                next_event: 0,
-            }),
-            Operator::PollingSource(factory) => {
-                let factory = Arc::clone(factory);
-                let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                Some(IncrementalSource::Polling(source))
+    let setup = (|| {
+        for (order_index, node_id) in order.iter().enumerate() {
+            let node = graph.nodes.get(node_id).expect("validated graph node");
+            let source = match &node.operator {
+                Operator::Source(factory) => Some(IncrementalSource::Bounded {
+                    events: run_source(node, factory)?,
+                    next_event: 0,
+                }),
+                Operator::PollingSource(factory) => {
+                    let factory = Arc::clone(factory);
+                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+                    Some(IncrementalSource::Polling(source))
+                }
+                _ => None,
+            };
+            if let Some(source) = source {
+                sources.push(IncrementalSourceState {
+                    node_id: *node_id,
+                    order_index,
+                    source,
+                    status: WatermarkStatus::Active,
+                    finished: false,
+                    closed: false,
+                });
             }
-            _ => None,
-        };
-        if let Some(source) = source {
-            sources.push(IncrementalSourceState {
-                node_id: *node_id,
-                order_index,
-                source,
-                status: WatermarkStatus::Active,
-                finished: false,
-            });
-        }
-        if matches!(node.operator, Operator::Union) {
-            union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
-        }
-        let factory = match &node.operator {
-            Operator::Reduce(factory) | Operator::WindowReduce(factory) => {
-                Some(Arc::clone(factory))
+            if matches!(node.operator, Operator::Union) {
+                union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
             }
-            _ => None,
-        };
-        if let Some(factory) = factory {
-            let operator = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-            operators.insert(*node_id, operator);
+            let factory = match &node.operator {
+                Operator::Reduce(factory) | Operator::WindowReduce(factory) => {
+                    Some(Arc::clone(factory))
+                }
+                _ => None,
+            };
+            if let Some(factory) = factory {
+                let operator = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+                operators.insert(*node_id, operator);
+            }
         }
+        Ok::<(), ExecutionError>(())
+    })();
+    if let Err(error) = setup {
+        return Err(combine_failures(
+            error,
+            close_polling_sources(&mut sources, &graph.nodes),
+        ));
     }
-    let opened_sinks = open_polling_sinks(&sink_ids, &graph.nodes)?;
+    let opened_sinks = match open_polling_sinks(&sink_ids, &graph.nodes) {
+        Ok(opened_sinks) => opened_sinks,
+        Err(error) => {
+            return Err(combine_failures(
+                error,
+                close_polling_sources(&mut sources, &graph.nodes),
+            ));
+        }
+    };
 
     let execution = (|| {
         let mut counters = PollingCounters::new();
@@ -550,6 +576,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                     }
 
                     sources[source_index].finished = true;
+                    close_polling_source(&mut sources[source_index], &graph.nodes)?;
                     if !sources.iter().all(|source| source.finished) {
                         continue;
                     }
@@ -576,8 +603,10 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         }
     })();
 
+    let execution =
+        with_cleanup_failures(execution, close_polling_sinks(&opened_sinks, &graph.nodes));
     let counters =
-        with_cleanup_failures(execution, close_polling_sinks(&opened_sinks, &graph.nodes))?;
+        with_cleanup_failures(execution, close_polling_sources(&mut sources, &graph.nodes))?;
     let metrics = order
         .iter()
         .map(|node_id| {
@@ -595,6 +624,33 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         plan: graph.plan,
         node_metrics: metrics,
     })
+}
+
+fn close_polling_sources(
+    sources: &mut [IncrementalSourceState],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Vec<ExecutionError> {
+    let mut errors = Vec::new();
+    for source in sources {
+        if let Err(error) = close_polling_source(source, nodes) {
+            errors.push(error);
+        }
+    }
+    errors
+}
+
+fn close_polling_source(
+    source: &mut IncrementalSourceState,
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Result<(), ExecutionError> {
+    if source.closed {
+        return Ok(());
+    }
+    source.closed = true;
+    let node = nodes
+        .get(&source.node_id)
+        .expect("validated incremental source node");
+    callback(node, OperatorStage::Close, None, || source.source.close())
 }
 
 fn open_polling_sinks(
