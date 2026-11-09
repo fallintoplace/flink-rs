@@ -88,6 +88,22 @@ pub trait RichFilterFunction<T>: Send + 'static {
     }
 }
 
+/// A stateful per-key reducer with per-execution lifecycle hooks.
+pub trait RichReduceFunction<T>: Send + 'static {
+    /// Prepares this reducer before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Combines the previous aggregate and the current value for a key.
+    fn reduce(&mut self, previous: &T, current: &T) -> Result<T, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// A source that can wait for new stream elements while processing-time timers advance.
 pub trait PollingSource<T>: Send + 'static {
     /// Prepares this source instance before it is first polled.
@@ -1623,6 +1639,78 @@ struct KeyedValue<K, T> {
     value: Arc<T>,
 }
 
+struct RichKeyedReduceOperator<K, T, F> {
+    function: F,
+    state: HashMap<K, Arc<T>>,
+    record_index: usize,
+    _value_type: PhantomData<fn() -> T>,
+}
+
+impl<K, T, F> IncrementalOperator for RichKeyedReduceOperator<K, T, F>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    F: RichReduceFunction<T>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let output = match event {
+            RuntimeEvent::Record(record) => {
+                let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
+                let aggregate = match self.state.get_mut(&keyed.key) {
+                    Some(previous) => {
+                        let aggregate = Arc::new(
+                            self.function
+                                .reduce(previous.as_ref(), keyed.value.as_ref())
+                                .map_err(|message| BatchError {
+                                    record_index: Some(self.record_index),
+                                    message,
+                                })?,
+                        );
+                        *previous = Arc::clone(&aggregate);
+                        aggregate
+                    }
+                    None => {
+                        let aggregate = Arc::clone(&keyed.value);
+                        self.state.insert(keyed.key.clone(), Arc::clone(&aggregate));
+                        aggregate
+                    }
+                };
+                self.record_index += 1;
+                vec![RuntimeEvent::Record(RuntimeRecord::new(
+                    aggregate,
+                    record.timestamp,
+                ))]
+            }
+            event => vec![event.clone()],
+        };
+        Ok(rich_output(output))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}
+
 /// A stream whose records have been grouped by a selected key.
 pub struct KeyedStream<K, T> {
     stream: DataStream<KeyedValue<K, T>>,
@@ -1723,6 +1811,37 @@ where
                 })
             };
             Box::new(ClosureIncrementalOperator::new(process))
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_reduce::<KeyedValue<K, T>, T>(
+                self.stream.node_id,
+                type_name::<KeyedStream<K, T>>(),
+                reduce,
+            );
+        self.stream.stream_for_node(node_id)
+    }
+
+    /// Reduces values independently for each key with a stateful function.
+    ///
+    /// The factory creates a fresh reducer for every execution. The first
+    /// value for each key starts its aggregate; `reduce` combines later values
+    /// in input order. Lifecycle hooks run around processing in bounded and
+    /// polling graphs.
+    pub fn reduce_rich<Factory, Function>(&self, factory: Factory) -> DataStream<T>
+    where
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichReduceFunction<T>,
+    {
+        let reduce: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(RichKeyedReduceOperator::<K, T, Function> {
+                function: factory(),
+                state: HashMap::new(),
+                record_index: 0,
+                _value_type: PhantomData,
+            })
         });
         let node_id = self
             .stream

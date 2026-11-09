@@ -22,7 +22,7 @@ pub use stream::{
     CollectionError, CollectionHandle, DataStream, DataStreamSink, DynamicEventTimeSessionWindows,
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag,
     PollingSource, PollingSourcePoll, ProcessingTimeWindowAssigner, RichFilterFunction,
-    RichFlatMapFunction, RichMapFunction, RichSourceFunction, SinkFunction, SourceContext,
-    StreamBuildError, TriggerContext, TriggerResult, TriggerStateError, WindowAssigner,
-    WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    RichFlatMapFunction, RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction,
+    SourceContext, StreamBuildError, TriggerContext, TriggerResult, TriggerStateError,
+    WindowAssigner, WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
 };
