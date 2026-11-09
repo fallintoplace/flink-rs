@@ -510,6 +510,37 @@ fn reactivated_aligned_channel_can_advance_when_it_is_the_only_aligned_channel()
 }
 
 #[test]
+fn reactivated_high_watermark_advances_and_is_not_flushed_twice() {
+    let mut valve = StatusWatermarkValve::new(3);
+    let mut collector = Collector::default();
+
+    assert!(watermark(&mut valve, &mut collector, 0, 10).is_empty());
+    assert!(watermark(&mut valve, &mut collector, 1, 20).is_empty());
+    assert_eq!(
+        watermark(&mut valve, &mut collector, 2, 30),
+        watermark_event(10)
+    );
+
+    assert!(status(&mut valve, &mut collector, 2, WatermarkStatus::Idle).is_empty());
+    assert_eq!(
+        status(&mut valve, &mut collector, 0, WatermarkStatus::Idle),
+        watermark_event(20)
+    );
+    assert!(status(&mut valve, &mut collector, 0, WatermarkStatus::Active).is_empty());
+    assert!(status(&mut valve, &mut collector, 1, WatermarkStatus::Idle).is_empty());
+
+    assert_eq!(
+        status(&mut valve, &mut collector, 2, WatermarkStatus::Active),
+        watermark_event(30)
+    );
+    assert!(status(&mut valve, &mut collector, 0, WatermarkStatus::Idle).is_empty());
+    assert_eq!(
+        status(&mut valve, &mut collector, 2, WatermarkStatus::Idle),
+        vec![Event::Status(WatermarkStatus::Idle)]
+    );
+}
+
+#[test]
 fn all_idle_reactivation_emits_active_status_without_regressing_watermarks() {
     let mut valve = StatusWatermarkValve::new(3);
     let mut collector = Collector::default();
