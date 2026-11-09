@@ -28,7 +28,7 @@ behavior, not just a similarly named API.
       processing-time timers, fire/purge results, and session-state merging
 - [x] User-defined pairwise window-merging policies for event-time assigners
 - [x] Processing-time window timers during polling-source waits on supported
-      single-source linear paths
+      graphs, including multi-source unions
 
 ## DataStream API and execution
 

@@ -35,7 +35,7 @@ pub enum PollingSourcePoll<T> {
     Event(StreamElement<T>),
     /// The requested wait elapsed without an event.
     Pending,
-    /// The bounded source has completed.
+    /// The polling source has completed.
     Finished,
 }
 
@@ -2610,7 +2610,7 @@ impl std::error::Error for StreamBuildError {
     }
 }
 
-/// Stateful user sink callbacks for the bounded local runtime.
+/// Stateful user sink callbacks for the local runtime.
 ///
 /// A sink instance is shared by one local sink node. `open` runs once before
 /// that node consumes records, `invoke` runs once per input record, and `close`

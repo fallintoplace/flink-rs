@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Typed DataStream graph construction and bounded local execution.
+//! Typed DataStream graph construction and local execution.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 

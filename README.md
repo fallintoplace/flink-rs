@@ -15,8 +15,9 @@ assignment follows Flink's offset and negative-timestamp semantics, with checked
 errors at integer boundaries.
 
 `flink-rs-streaming` provides typed bounded collection and event sources,
-`map`, `try_map`, `flat_map`, `filter`, `key_by`, per-key `reduce`, `union`,
-sinks, a validated execution plan, and a synchronous local executor. Use
+polling sources, `map`, `try_map`, `flat_map`, `filter`, `key_by`, per-key
+`reduce`, `union`, sinks, a validated execution plan, and a synchronous local
+executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
 watermarks, and idle/active status changes.
 Bounded sources reactivate before completion and emit a final `MAX` watermark.

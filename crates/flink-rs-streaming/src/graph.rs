@@ -206,7 +206,7 @@ impl fmt::Display for StreamNodeId {
 /// Kind of transformation represented by a stream graph node.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum StreamNodeKind {
-    /// A bounded collection or timestamped-record source.
+    /// A bounded or polling source.
     Source,
     /// A one-to-one value transformation.
     Map,

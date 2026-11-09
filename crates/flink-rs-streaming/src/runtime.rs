@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Bounded local graph execution and per-node record counts.
+//! Local bounded and polling graph execution and per-node record counts.
 
 use std::collections::HashMap;
 use std::fmt;
