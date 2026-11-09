@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Event-time windows and their assignment rules.
+//! Time windows and their assignment rules.
 
 use std::error::Error;
 use std::fmt;
@@ -7,7 +7,7 @@ use std::fmt;
 /// Maximum `size / slide` ratio accepted by Apache Flink's sliding assigner.
 pub const MAX_WINDOW_NUM: i64 = 10_000_000;
 
-/// A half-open event-time interval: `start <= timestamp < end`.
+/// A half-open time interval: `start <= timestamp < end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimeWindow {
     start: i64,
@@ -67,7 +67,7 @@ impl TimeWindow {
     }
 }
 
-/// Configuration or timestamp errors raised by event-time window operations.
+/// Configuration or timestamp errors raised by window operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
     /// A tumbling or sliding window has a non-positive size.
@@ -132,7 +132,7 @@ impl fmt::Display for WindowError {
                 formatter,
                 "time window must have start < end; got [{start}, {end})"
             ),
-            Self::ArithmeticOverflow => write!(formatter, "event-time window exceeds i64 bounds"),
+            Self::ArithmeticOverflow => write!(formatter, "time window exceeds i64 bounds"),
         }
     }
 }
@@ -159,7 +159,7 @@ pub fn window_start_with_offset(
     i64::try_from(timestamp_wide - remainder).map_err(|_| WindowError::ArithmeticOverflow)
 }
 
-/// A policy for shifting tumbling event-time windows by a runtime offset.
+/// A policy for shifting tumbling windows by a runtime offset.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum WindowStagger {
     /// Aligns windows to the configured global offset.
@@ -180,7 +180,7 @@ impl WindowStagger {
     }
 }
 
-/// Assigns each timestamp to one fixed-size event-time window.
+/// Assigns each event-time timestamp to one fixed-size window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TumblingEventTimeWindows {
     size: i64,
@@ -231,16 +231,73 @@ impl TumblingEventTimeWindows {
         stagger_offset: i64,
     ) -> Result<TimeWindow, WindowError> {
         let timestamp = require_event_timestamp(timestamp)?;
-        let offset = (i128::from(self.offset) + i128::from(stagger_offset))
-            .rem_euclid(i128::from(self.size)) as i64;
-        let start = window_start_with_offset(timestamp, offset, self.size)?;
-        let end = i64::try_from(i128::from(start) + i128::from(self.size))
-            .map_err(|_| WindowError::ArithmeticOverflow)?;
-        TimeWindow::new(start, end)
+        assign_tumbling_window(timestamp, self.size, self.offset, stagger_offset)
     }
 }
 
-/// Assigns each timestamp to every overlapping fixed-size event-time window.
+/// Assigns processing-time timestamps to fixed-size tumbling windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TumblingProcessingTimeWindows {
+    size: i64,
+    offset: i64,
+}
+
+impl TumblingProcessingTimeWindows {
+    /// Creates an assigner with a window size and millisecond offset.
+    pub fn new(size: i64, offset: i64) -> Result<Self, WindowError> {
+        validate_size_and_offset(size, offset)?;
+        Ok(Self { size, offset })
+    }
+
+    /// Returns the window size in milliseconds.
+    pub const fn size(self) -> i64 {
+        self.size
+    }
+
+    /// Returns the alignment offset in milliseconds.
+    pub const fn offset(self) -> i64 {
+        self.offset
+    }
+
+    /// Assigns the current processing time to its tumbling window.
+    pub fn assign_window(self, current_processing_time: i64) -> Result<TimeWindow, WindowError> {
+        assign_tumbling_window(current_processing_time, self.size, self.offset, 0)
+    }
+
+    /// Assigns processing time using a Flink-compatible tumbling-window stagger.
+    pub fn assign_window_with_stagger(
+        self,
+        current_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+    ) -> Result<TimeWindow, WindowError> {
+        self.assign_window_with_stagger_at(
+            current_processing_time,
+            current_processing_time,
+            stagger,
+            random_sample,
+        )
+    }
+
+    /// Assigns processing time using a stagger chosen from an earlier clock sample.
+    pub fn assign_window_with_stagger_at(
+        self,
+        current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+    ) -> Result<TimeWindow, WindowError> {
+        let stagger_offset = stagger.offset(self.size, stagger_processing_time, random_sample);
+        assign_tumbling_window(
+            current_processing_time,
+            self.size,
+            self.offset,
+            stagger_offset,
+        )
+    }
+}
+
+/// Assigns each event-time timestamp to every overlapping fixed-size window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlidingEventTimeWindows {
     size: i64,
@@ -251,22 +308,7 @@ pub struct SlidingEventTimeWindows {
 impl SlidingEventTimeWindows {
     /// Creates an assigner with a size, slide, and millisecond offset.
     pub fn new(size: i64, slide: i64, offset: i64) -> Result<Self, WindowError> {
-        if size <= 0 {
-            return Err(WindowError::InvalidSize { size });
-        }
-        if slide <= 0 {
-            return Err(WindowError::InvalidSlide { slide });
-        }
-        validate_offset(offset, slide)?;
-
-        let ratio = size / slide;
-        if ratio > MAX_WINDOW_NUM {
-            return Err(WindowError::TooManyWindows {
-                ratio,
-                max: MAX_WINDOW_NUM,
-            });
-        }
-
+        validate_sliding_window(size, slide, offset)?;
         Ok(Self {
             size,
             slide,
@@ -292,22 +334,108 @@ impl SlidingEventTimeWindows {
     /// Assigns a timestamp to every sliding window that contains it.
     pub fn assign_windows(self, timestamp: Option<i64>) -> Result<Vec<TimeWindow>, WindowError> {
         let timestamp = require_event_timestamp(timestamp)?;
-        let last_start = window_start_with_offset(timestamp, self.offset, self.slide)?;
-        let lower_bound = i128::from(timestamp) - i128::from(self.size);
-        let expected_count = ((self.size - 1) / self.slide + 1) as usize;
-        let mut windows = Vec::with_capacity(expected_count);
-        let mut start = i128::from(last_start);
-
-        while start > lower_bound {
-            let start_i64 = i64::try_from(start).map_err(|_| WindowError::ArithmeticOverflow)?;
-            let end_i64 = i64::try_from(start + i128::from(self.size))
-                .map_err(|_| WindowError::ArithmeticOverflow)?;
-            windows.push(TimeWindow::new(start_i64, end_i64)?);
-            start -= i128::from(self.slide);
-        }
-
-        Ok(windows)
+        assign_sliding_windows(timestamp, self.size, self.slide, self.offset)
     }
+}
+
+/// Assigns processing-time timestamps to every overlapping sliding window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlidingProcessingTimeWindows {
+    size: i64,
+    slide: i64,
+    offset: i64,
+}
+
+impl SlidingProcessingTimeWindows {
+    /// Creates an assigner with a size, slide, and millisecond offset.
+    pub fn new(size: i64, slide: i64, offset: i64) -> Result<Self, WindowError> {
+        validate_sliding_window(size, slide, offset)?;
+        Ok(Self {
+            size,
+            slide,
+            offset,
+        })
+    }
+
+    /// Returns the window size in milliseconds.
+    pub const fn size(self) -> i64 {
+        self.size
+    }
+
+    /// Returns the slide interval in milliseconds.
+    pub const fn slide(self) -> i64 {
+        self.slide
+    }
+
+    /// Returns the alignment offset in milliseconds.
+    pub const fn offset(self) -> i64 {
+        self.offset
+    }
+
+    /// Assigns processing time to every sliding window that contains it.
+    pub fn assign_windows(
+        self,
+        current_processing_time: i64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        assign_sliding_windows(current_processing_time, self.size, self.slide, self.offset)
+    }
+}
+
+fn assign_tumbling_window(
+    timestamp: i64,
+    size: i64,
+    base_offset: i64,
+    stagger_offset: i64,
+) -> Result<TimeWindow, WindowError> {
+    let offset =
+        (i128::from(base_offset) + i128::from(stagger_offset)).rem_euclid(i128::from(size)) as i64;
+    let start = window_start_with_offset(timestamp, offset, size)?;
+    let end = i64::try_from(i128::from(start) + i128::from(size))
+        .map_err(|_| WindowError::ArithmeticOverflow)?;
+    TimeWindow::new(start, end)
+}
+
+fn assign_sliding_windows(
+    timestamp: i64,
+    size: i64,
+    slide: i64,
+    offset: i64,
+) -> Result<Vec<TimeWindow>, WindowError> {
+    let last_start = window_start_with_offset(timestamp, offset, slide)?;
+    let lower_bound = i128::from(timestamp) - i128::from(size);
+    let expected_count = ((size - 1) / slide + 1) as usize;
+    let mut windows = Vec::with_capacity(expected_count);
+    let mut start = i128::from(last_start);
+
+    while start > lower_bound {
+        let start_i64 = i64::try_from(start).map_err(|_| WindowError::ArithmeticOverflow)?;
+        let end_i64 =
+            i64::try_from(start + i128::from(size)).map_err(|_| WindowError::ArithmeticOverflow)?;
+        windows.push(TimeWindow::new(start_i64, end_i64)?);
+        start -= i128::from(slide);
+    }
+
+    Ok(windows)
+}
+
+fn validate_sliding_window(size: i64, slide: i64, offset: i64) -> Result<(), WindowError> {
+    if size <= 0 {
+        return Err(WindowError::InvalidSize { size });
+    }
+    if slide <= 0 {
+        return Err(WindowError::InvalidSlide { slide });
+    }
+    validate_offset(offset, slide)?;
+
+    let ratio = size / slide;
+    if ratio > MAX_WINDOW_NUM {
+        return Err(WindowError::TooManyWindows {
+            ratio,
+            max: MAX_WINDOW_NUM,
+        });
+    }
+
+    Ok(())
 }
 
 fn validate_size_and_offset(size: i64, offset: i64) -> Result<(), WindowError> {

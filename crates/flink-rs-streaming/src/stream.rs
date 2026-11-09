@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flink_rs_core::{
-    SlidingEventTimeWindows, StatusWatermarkValve, StreamElement, StreamRecord, TimeWindow,
-    TumblingEventTimeWindows, Watermark, WatermarkStatus, WatermarkValveError,
-    WatermarkValveOutput, WindowError, WindowStagger,
+    SlidingEventTimeWindows, SlidingProcessingTimeWindows, StatusWatermarkValve, StreamElement,
+    StreamRecord, TimeWindow, TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark,
+    WatermarkStatus, WatermarkValveError, WatermarkValveOutput, WindowError, WindowStagger,
 };
 
 use crate::ExecutionPlan;
@@ -271,8 +271,8 @@ impl ExecutionEnvironment {
     ///
     /// Polling execution supports one or more polling sources, bounded sources,
     /// unions, single-input transforms, and one or more sinks. Paths can include
-    /// `map`, `flat_map`, `filter`, `key_by`, keyed reductions, event-time window
-    /// reductions, and tagged side outputs.
+    /// `map`, `flat_map`, `filter`, `key_by`, keyed reductions, event-time and
+    /// processing-time window reductions, and tagged side outputs.
     pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
     where
         T: Send + Sync + 'static,
@@ -618,8 +618,9 @@ mod source_element_tests {
 #[cfg(test)]
 mod window_timer_tests {
     use super::{
-        ProcessingTimeTimerIndex, TriggerContext, TriggerResult, WindowAccumulator, WindowTrigger,
-        WindowTriggerState, fire_due_window_timers, merge_trigger_states,
+        ProcessingTimeTimerIndex, TriggerContext, TriggerResult, WindowAccumulator,
+        WindowCleanupConfig, WindowTimeDomain, WindowTrigger, WindowTriggerState,
+        fire_due_window_timers, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
     use flink_rs_core::TimeWindow;
@@ -747,6 +748,7 @@ mod window_timer_tests {
             value: Some(Arc::new(1)),
             insertion_order,
             trigger_state,
+            processing_time_cleanup_timer: None,
         }
     }
 
@@ -771,7 +773,10 @@ mod window_timer_tests {
                 9,
                 0,
                 &mut timer_index,
-                0,
+                WindowCleanupConfig {
+                    allowed_lateness: 0,
+                    time_domain: WindowTimeDomain::EventTime,
+                },
                 &mut output,
             )
             .is_ok()
@@ -787,7 +792,10 @@ mod window_timer_tests {
                 19,
                 0,
                 &mut timer_index,
-                0,
+                WindowCleanupConfig {
+                    allowed_lateness: 0,
+                    time_domain: WindowTimeDomain::EventTime,
+                },
                 &mut output,
             )
             .is_ok()
@@ -1619,6 +1627,7 @@ where
     where
         A: EventTimeWindowAssigner<T>,
     {
+        let assigner = EventTimeAssignerAdapter(assigner);
         WindowedStream {
             stream: self.stream.clone(),
             assigner: Arc::new(assigner),
@@ -1627,6 +1636,31 @@ where
             allowed_lateness: 0,
             late_output_tag: None,
             key_type: PhantomData,
+            assigner_type: PhantomData,
+        }
+    }
+
+    /// Groups keyed records into processing-time windows.
+    ///
+    /// Window assignment uses the execution environment's processing-time
+    /// clock, even when input records have event-time timestamps. The default
+    /// trigger fires at the window's maximum timestamp. Bounded inputs sample
+    /// timers at normal input and completion checkpoints; they do not wait for
+    /// a future deadline. Polling sources wait until pending processing-time
+    /// timers are due.
+    pub fn processing_time_window<A>(&self, assigner: A) -> WindowedStream<K, T, A>
+    where
+        A: ProcessingTimeWindowAssigner<T>,
+    {
+        WindowedStream {
+            stream: self.stream.clone(),
+            assigner: Arc::new(assigner),
+            stagger: WindowStagger::Aligned,
+            trigger: Arc::new(DefaultProcessingTimeTrigger),
+            allowed_lateness: 0,
+            late_output_tag: None,
+            key_type: PhantomData,
+            assigner_type: PhantomData,
         }
     }
 
@@ -1686,6 +1720,148 @@ pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
             .then(|| candidate.cover(existing))
     }
 }
+
+/// The time source used to assign and clean up a window.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WindowTimeDomain {
+    /// Assigns windows from record timestamps and cleans them up by watermark.
+    EventTime,
+    /// Assigns windows from the operator clock and cleans them up by timer.
+    ProcessingTime,
+}
+
+/// Runtime interface for assigning windows in either time domain.
+///
+/// Event-time assigners use [`EventTimeWindowAssigner`] and are adapted by
+/// [`KeyedStream::window`]. Implement this trait and
+/// [`ProcessingTimeWindowAssigner`] to add a custom processing-time assigner.
+pub trait WindowAssigner<T>: Send + Sync + 'static {
+    /// Returns which runtime clock controls assignment and cleanup.
+    fn time_domain(&self) -> WindowTimeDomain;
+
+    /// Assigns windows using the event timestamp or current processing time.
+    ///
+    /// Event-time assigners should implement [`EventTimeWindowAssigner`]; this
+    /// method is primarily for custom processing-time assigners.
+    fn assign_windows_at(
+        &self,
+        value: &T,
+        event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError>;
+
+    /// Returns whether this assigner merges windows per key.
+    fn is_merging(&self) -> bool {
+        false
+    }
+
+    /// Returns the result of merging `candidate` with `existing`, if supported.
+    fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
+        candidate
+            .intersects(existing)
+            .then(|| candidate.cover(existing))
+    }
+}
+
+/// Marks a window assigner as using processing time.
+pub trait ProcessingTimeWindowAssigner<T>: WindowAssigner<T> {}
+
+struct EventTimeAssignerAdapter<A>(A);
+
+impl<T, A> WindowAssigner<T> for EventTimeAssignerAdapter<A>
+where
+    A: EventTimeWindowAssigner<T>,
+{
+    fn time_domain(&self) -> WindowTimeDomain {
+        WindowTimeDomain::EventTime
+    }
+
+    fn assign_windows_at(
+        &self,
+        value: &T,
+        event_timestamp: Option<i64>,
+        _current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        if stagger == WindowStagger::Aligned
+            || !matches!(event_timestamp, Some(timestamp) if timestamp != i64::MIN)
+        {
+            EventTimeWindowAssigner::assign_windows(&self.0, value, event_timestamp)
+        } else {
+            EventTimeWindowAssigner::assign_windows_with_stagger(
+                &self.0,
+                value,
+                event_timestamp,
+                stagger,
+                stagger_processing_time,
+                random_sample,
+            )
+        }
+    }
+
+    fn is_merging(&self) -> bool {
+        EventTimeWindowAssigner::is_merging(&self.0)
+    }
+
+    fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
+        EventTimeWindowAssigner::merge_window(&self.0, candidate, existing)
+    }
+}
+
+impl<T> WindowAssigner<T> for TumblingProcessingTimeWindows {
+    fn time_domain(&self) -> WindowTimeDomain {
+        WindowTimeDomain::ProcessingTime
+    }
+
+    fn assign_windows_at(
+        &self,
+        _value: &T,
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        let window = if stagger == WindowStagger::Aligned {
+            self.assign_window(current_processing_time)?
+        } else {
+            self.assign_window_with_stagger_at(
+                current_processing_time,
+                stagger_processing_time,
+                stagger,
+                random_sample,
+            )?
+        };
+        Ok(vec![window])
+    }
+}
+
+impl<T> ProcessingTimeWindowAssigner<T> for TumblingProcessingTimeWindows {}
+
+impl<T> WindowAssigner<T> for SlidingProcessingTimeWindows {
+    fn time_domain(&self) -> WindowTimeDomain {
+        WindowTimeDomain::ProcessingTime
+    }
+
+    fn assign_windows_at(
+        &self,
+        _value: &T,
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        _stagger_processing_time: i64,
+        _stagger: WindowStagger,
+        _random_sample: u64,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        self.assign_windows(current_processing_time)
+    }
+}
+
+impl<T> ProcessingTimeWindowAssigner<T> for SlidingProcessingTimeWindows {}
 
 impl<T> EventTimeWindowAssigner<T> for TumblingEventTimeWindows {
     fn assign_windows(
@@ -2160,7 +2336,53 @@ impl<T> WindowTrigger<T> for DefaultEventTimeTrigger {
     }
 }
 
-/// A window configuration is invalid for event-time processing.
+struct DefaultProcessingTimeTrigger;
+
+impl<T> WindowTrigger<T> for DefaultProcessingTimeTrigger {
+    fn on_element(
+        &self,
+        _value: &T,
+        _timestamp: Option<i64>,
+        window: TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        if window.max_timestamp() <= context.current_processing_time() {
+            Ok(TriggerResult::Fire)
+        } else {
+            context.register_processing_time_timer(window.max_timestamp());
+            Ok(TriggerResult::Continue)
+        }
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_processing_time(
+        &self,
+        timestamp: i64,
+        window: TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(if timestamp == window.max_timestamp() {
+            TriggerResult::Fire
+        } else {
+            TriggerResult::Continue
+        })
+    }
+
+    fn clear(&self, window: TimeWindow, context: &mut TriggerContext<'_>) -> Result<(), String> {
+        context.delete_processing_time_timer(window.max_timestamp());
+        Ok(())
+    }
+}
+
+/// A window configuration is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowConfigurationError {
     /// The configured session gap is zero after millisecond conversion.
@@ -2170,7 +2392,7 @@ pub enum WindowConfigurationError {
         /// The requested gap after conversion to milliseconds.
         milliseconds: u128,
     },
-    /// Allowed lateness exceeds the supported event-time millisecond range.
+    /// Allowed lateness exceeds the supported millisecond range.
     AllowedLatenessOutOfRange {
         /// The requested lateness after conversion to milliseconds.
         milliseconds: u128,
@@ -2194,7 +2416,7 @@ impl fmt::Display for WindowConfigurationError {
             ),
             Self::AllowedLatenessOutOfRange { milliseconds } => write!(
                 formatter,
-                "allowed lateness {milliseconds}ms exceeds the i64 event-time range"
+                "allowed lateness {milliseconds}ms exceeds the i64 timestamp range"
             ),
             Self::CustomTriggerOnMergingAssigner => {
                 write!(formatter, "custom trigger does not support merging windows")
@@ -2205,21 +2427,23 @@ impl fmt::Display for WindowConfigurationError {
 
 impl std::error::Error for WindowConfigurationError {}
 
-/// A keyed stream after event-time window assignment has been configured.
+/// A keyed stream after window assignment has been configured.
 pub struct WindowedStream<K, T, A> {
     stream: DataStream<KeyedValue<K, T>>,
-    assigner: Arc<A>,
+    assigner: Arc<dyn WindowAssigner<T>>,
     stagger: WindowStagger,
     trigger: Arc<dyn WindowTrigger<T>>,
     allowed_lateness: i64,
     late_output_tag: Option<String>,
     key_type: PhantomData<fn() -> K>,
+    assigner_type: PhantomData<fn() -> A>,
 }
 
 struct WindowAccumulator<T> {
     value: Option<Arc<T>>,
     insertion_order: usize,
     trigger_state: WindowTriggerState,
+    processing_time_cleanup_timer: Option<i64>,
 }
 
 fn window_cleanup_time(window: TimeWindow, allowed_lateness: i64) -> i64 {
@@ -2227,6 +2451,12 @@ fn window_cleanup_time(window: TimeWindow, allowed_lateness: i64) -> i64 {
         .max_timestamp()
         .checked_add(allowed_lateness)
         .unwrap_or(i64::MAX)
+}
+
+#[derive(Clone, Copy)]
+struct WindowCleanupConfig {
+    allowed_lateness: i64,
+    time_domain: WindowTimeDomain,
 }
 
 fn apply_trigger_result<T: Send + Sync + 'static>(
@@ -2254,7 +2484,7 @@ fn fire_due_window_timers<K, T>(
     current_watermark: i64,
     current_processing_time: i64,
     processing_time_timer_index: &mut ProcessingTimeTimerIndex,
-    allowed_lateness: i64,
+    cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
 where
@@ -2265,11 +2495,11 @@ where
     loop {
         let mut due = Vec::new();
         for ((key, window), accumulator) in state.iter() {
-            let cleanup_time = window_cleanup_time(*window, allowed_lateness);
+            let cleanup_time = window_cleanup_time(*window, cleanup.allowed_lateness);
             let mut timestamps = accumulator.trigger_state.event_time_timers.clone();
             // Flink does not schedule cleanup at end-of-time, but an existing
             // trigger timer there still runs the cleanup callback.
-            if cleanup_time != i64::MAX {
+            if cleanup.time_domain == WindowTimeDomain::EventTime && cleanup_time != i64::MAX {
                 timestamps.insert(cleanup_time);
             }
             for timestamp in timestamps {
@@ -2281,7 +2511,8 @@ where
                         accumulator.insertion_order,
                         key.clone(),
                         *window,
-                        timestamp == cleanup_time,
+                        cleanup.time_domain == WindowTimeDomain::EventTime
+                            && timestamp == cleanup_time,
                     ));
                 }
             }
@@ -2339,6 +2570,9 @@ where
                 processing_time_timer_index.delete(*timestamp);
             }
             accumulator.trigger_state.processing_time_timers.clear();
+            if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
+                processing_time_timer_index.delete(timestamp);
+            }
             accumulator.trigger_state.user_state.clear();
             state.remove(&(key, window));
         }
@@ -2369,21 +2603,26 @@ where
 
         let mut due = Vec::new();
         for ((key, window), accumulator) in state.iter() {
-            for timestamp in &accumulator.trigger_state.processing_time_timers {
-                if *timestamp <= current_processing_time
-                    && !handled.contains(&(key.clone(), *window, *timestamp))
+            let mut timestamps = accumulator.trigger_state.processing_time_timers.clone();
+            if let Some(timestamp) = accumulator.processing_time_cleanup_timer {
+                timestamps.insert(timestamp);
+            }
+            for timestamp in timestamps {
+                if timestamp <= current_processing_time
+                    && !handled.contains(&(key.clone(), *window, timestamp))
                 {
                     due.push((
-                        *timestamp,
+                        timestamp,
                         accumulator.insertion_order,
                         key.clone(),
                         *window,
+                        accumulator.processing_time_cleanup_timer == Some(timestamp),
                     ));
                 }
             }
         }
-        due.sort_by_key(|(timestamp, order, _, _)| (*timestamp, *order));
-        let Some((timestamp, _, key, window)) = due.into_iter().next() else {
+        due.sort_by_key(|(timestamp, order, _, _, _)| (*timestamp, *order));
+        let Some((timestamp, _, key, window, is_cleanup)) = due.into_iter().next() else {
             break;
         };
         handled.insert((key.clone(), window, timestamp));
@@ -2396,6 +2635,10 @@ where
             .processing_time_timers
             .remove(&timestamp)
         {
+            processing_time_timer_index.delete(timestamp);
+        }
+        if is_cleanup {
+            accumulator.processing_time_cleanup_timer = None;
             processing_time_timer_index.delete(timestamp);
         }
         let result = {
@@ -2415,6 +2658,35 @@ where
                 })?
         };
         apply_trigger_result(accumulator, result, window, output);
+
+        if is_cleanup {
+            {
+                let mut context = TriggerContext {
+                    window,
+                    current_watermark,
+                    current_processing_time,
+                    state: &mut accumulator.trigger_state,
+                    merge_states: None,
+                    processing_time_timer_index,
+                };
+                trigger
+                    .clear(window, &mut context)
+                    .map_err(|message| BatchError {
+                        record_index: None,
+                        message,
+                    })?;
+            }
+            accumulator.trigger_state.event_time_timers.clear();
+            for timestamp in &accumulator.trigger_state.processing_time_timers {
+                processing_time_timer_index.delete(*timestamp);
+            }
+            accumulator.trigger_state.processing_time_timers.clear();
+            if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
+                processing_time_timer_index.delete(timestamp);
+            }
+            accumulator.trigger_state.user_state.clear();
+            state.remove(&(key, window));
+        }
     }
     Ok(())
 }
@@ -2485,13 +2757,24 @@ impl<K, T> WindowedStream<K, T, TumblingEventTimeWindows> {
     }
 }
 
+impl<K, T> WindowedStream<K, T, TumblingProcessingTimeWindows> {
+    /// Sets how tumbling processing-time windows shift their alignment.
+    ///
+    /// The default is [`WindowStagger::Aligned`]. Random and natural offsets
+    /// are chosen once when the operator receives its first record and are
+    /// reused for the rest of that execution.
+    pub fn stagger(mut self, stagger: WindowStagger) -> Self {
+        self.stagger = stagger;
+        self
+    }
+}
+
 impl<K, T, A> WindowedStream<K, T, A>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
-    A: EventTimeWindowAssigner<T>,
 {
-    /// Replaces the default event-time trigger.
+    /// Replaces the default trigger for this assigner's time domain.
     ///
     /// Triggers used with session windows must opt into merging and implement
     /// [`WindowTrigger::on_merge`].
@@ -2508,10 +2791,9 @@ where
 
     /// Sets how long a window accepts records after its maximum timestamp.
     ///
-    /// Durations are converted to whole milliseconds. Flink's event-time
-    /// timers use millisecond timestamps, so sub-millisecond precision is
-    /// truncated. A window is cleaned up when its maximum timestamp plus this
-    /// duration is reached by the watermark.
+    /// Durations are converted to whole milliseconds, truncating sub-millisecond
+    /// precision. Event-time windows are cleaned up by watermarks; processing-
+    /// time windows are cleaned up by processing-time timers.
     pub fn allowed_lateness(
         mut self,
         lateness: Duration,
@@ -2522,13 +2804,13 @@ where
         Ok(self)
     }
 
-    /// Sends records that are late for every assigned window to `output_tag`.
+    /// Sends event-time records that are late for every assigned window to `output_tag`.
     pub fn side_output_late_data(mut self, output_tag: &OutputTag<T>) -> Self {
         self.late_output_tag = Some(output_tag.id().to_owned());
         self
     }
 
-    /// Reduces each key and event-time window, emitting results when its
+    /// Reduces each key and window, emitting results when its
     /// configured trigger fires. Window state is local to one execution.
     pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
     where
@@ -2537,11 +2819,13 @@ where
         self.try_reduce(move |previous, current| Ok::<T, Infallible>(reducer(previous, current)))
     }
 
-    /// Fallibly reduces each key and event-time window.
+    /// Fallibly reduces each key and window.
     ///
-    /// With the default zero allowed lateness, records assigned to windows
-    /// whose maximum timestamp has already been reached are dropped. For
-    /// sliding windows, a record can still update a later, unexpired window.
+    /// With the default zero allowed lateness, event-time records assigned to
+    /// windows whose cleanup watermark has passed are dropped. For sliding
+    /// event-time windows, a record can still update a later, unexpired
+    /// window. Processing-time windows use the processing clock and do not
+    /// emit late-record side outputs.
     pub fn try_reduce<F, E>(&self, reducer: F) -> DataStream<T>
     where
         F: Fn(&T, &T) -> Result<T, E> + Send + Sync + 'static,
@@ -2551,6 +2835,7 @@ where
         let trigger = Arc::clone(&self.trigger);
         let stagger = self.stagger;
         let processing_time = Arc::clone(&self.stream.environment.processing_time);
+        let time_domain = self.assigner.time_domain();
         let allowed_lateness = self.allowed_lateness;
         let late_output_tag = self.late_output_tag.clone();
         let reducer: ReducerFn<T> = Arc::new(move |previous, current| {
@@ -2597,23 +2882,25 @@ where
                                         message: "runtime value does not match keyed stream type"
                                             .to_owned(),
                                     })?;
-                                let windows_result = if stagger == WindowStagger::Aligned
-                                    || !matches!(record.timestamp, Some(timestamp) if timestamp != i64::MIN)
+                                let (stagger_processing_time, random_sample) = if stagger
+                                    != WindowStagger::Aligned
+                                    && (time_domain == WindowTimeDomain::ProcessingTime
+                                        || matches!(record.timestamp, Some(timestamp) if timestamp != i64::MIN))
                                 {
-                                    assigner.assign_windows(keyed.value.as_ref(), record.timestamp)
+                                    *stagger_context.get_or_insert_with(|| {
+                                        (current_processing_time, random_stagger_sample())
+                                    })
                                 } else {
-                                    let (stagger_processing_time, random_sample) = *stagger_context
-                                        .get_or_insert_with(|| {
-                                            (current_processing_time, random_stagger_sample())
-                                        });
-                                    assigner.assign_windows_with_stagger(
-                                        keyed.value.as_ref(),
-                                        record.timestamp,
-                                        stagger,
-                                        stagger_processing_time,
-                                        random_sample,
-                                    )
+                                    (current_processing_time, 0)
                                 };
+                                let windows_result = assigner.assign_windows_at(
+                                    keyed.value.as_ref(),
+                                    record.timestamp,
+                                    current_processing_time,
+                                    stagger_processing_time,
+                                    stagger,
+                                    random_sample,
+                                );
                                 let windows = windows_result.map_err(|error| BatchError {
                                     record_index: Some(record_index),
                                     message: error.to_string(),
@@ -2657,8 +2944,12 @@ where
                                         merged_windows.push(window);
                                     }
 
+                                    let current_time = match time_domain {
+                                        WindowTimeDomain::EventTime => current_watermark,
+                                        WindowTimeDomain::ProcessingTime => current_processing_time,
+                                    };
                                     if window_cleanup_time(merged_window, allowed_lateness)
-                                        <= current_watermark
+                                        <= current_time
                                     {
                                         // A late element does not merge into existing sessions. Keep
                                         // their state and timers intact, and let the late-data path
@@ -2671,6 +2962,7 @@ where
                                     let mut trigger_state = WindowTriggerState::default();
                                     let mut merged_trigger_states = Vec::new();
                                     let mut window_insertion_order = None::<usize>;
+                                    let mut processing_time_cleanup_timer = None;
                                     for merged_window in merged_windows {
                                         let Some(mut accumulator) =
                                             state.remove(&(keyed_key.clone(), merged_window))
@@ -2684,6 +2976,11 @@ where
                                                 }),
                                         );
                                         if assigner.is_merging() {
+                                            if let Some(timestamp) =
+                                                accumulator.processing_time_cleanup_timer
+                                            {
+                                                processing_time_timer_index.delete(timestamp);
+                                            }
                                             merged_trigger_states.push((
                                                 merged_window,
                                                 std::mem::take(&mut accumulator.trigger_state),
@@ -2691,6 +2988,8 @@ where
                                         } else {
                                             trigger_state =
                                                 std::mem::take(&mut accumulator.trigger_state);
+                                            processing_time_cleanup_timer =
+                                                accumulator.processing_time_cleanup_timer;
                                         }
                                         let Some(accumulator_value) = accumulator.value else {
                                             continue;
@@ -2752,8 +3051,22 @@ where
                                             value: Some(value),
                                             insertion_order,
                                             trigger_state,
+                                            processing_time_cleanup_timer,
                                         },
                                     );
+                                    if time_domain == WindowTimeDomain::ProcessingTime
+                                        && processing_time_cleanup_timer.is_none()
+                                    {
+                                        let cleanup_time =
+                                            window_cleanup_time(merged_window, allowed_lateness);
+                                        if cleanup_time != i64::MAX {
+                                            if let Some(accumulator) = state.get_mut(&key) {
+                                                accumulator.processing_time_cleanup_timer =
+                                                    Some(cleanup_time);
+                                            }
+                                            processing_time_timer_index.register(cleanup_time);
+                                        }
+                                    }
                                     let result = {
                                         let Some(accumulator) = state.get_mut(&key) else {
                                             continue;
@@ -2788,7 +3101,8 @@ where
                                         );
                                     }
                                 }
-                                if is_skipped_element {
+                                if time_domain == WindowTimeDomain::EventTime && is_skipped_element
+                                {
                                     if let Some(timestamp) = record.timestamp {
                                         if timestamp.saturating_add(allowed_lateness)
                                             <= current_watermark
@@ -2822,7 +3136,10 @@ where
                                         current_watermark,
                                         current_processing_time,
                                         &mut processing_time_timer_index,
-                                        allowed_lateness,
+                                        WindowCleanupConfig {
+                                            allowed_lateness,
+                                            time_domain,
+                                        },
                                         &mut output,
                                     )?;
 

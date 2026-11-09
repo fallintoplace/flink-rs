@@ -12,6 +12,8 @@ behavior, not just a similarly named API.
 - [x] Multi-input watermark valve with idle unblocking, max-watermark flush,
       and reactivation catch-up
 - [x] Half-open time windows and offset-aware tumbling/sliding assignment
+- [x] Tumbling and sliding processing-time windows with timer-driven firing
+      and cleanup in bounded and polling executions
 - [x] Negative timestamp, boundary, fan-out, and integer-overflow handling
 - [x] Latency markers and backlog record attributes through transforms and
       union combination

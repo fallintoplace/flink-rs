@@ -10,9 +10,9 @@ reference snapshot is `4fb928ed93fcb24b58beba1b5e5d55b8168b1752`.
 `flink-rs-core` provides timestamped stream records, latency markers, backlog
 attributes, periodic bounded and ascending watermark generators with source
 idleness detection, multi-input and per-subpartition watermark handling, time
-windows, and aligned tumbling and sliding event-time window assigners. Window
-assignment follows Flink's offset and negative-timestamp semantics, with checked
-errors at integer boundaries.
+windows, and aligned tumbling and sliding event-time and processing-time window
+assigners. Window assignment follows Flink's offset and negative-timestamp
+semantics, with checked errors at integer boundaries.
 
 `flink-rs-streaming` provides typed bounded collection and event sources,
 polling sources, `map`, `try_map`, `flat_map`, `try_flat_map`, `filter`,
@@ -33,14 +33,19 @@ Transformations preserve control events and record timestamps; unions merge
 inputs in round-robin order, advance watermarks across active inputs, and combine
 backlog attributes so any backlogged input marks the output as backlogged.
 
-Keyed streams support tumbling and sliding event-time window reductions.
-Windows fire when their maximum timestamp is reached, and their output records
-use that timestamp. Tumbling windows support aligned, random, and natural
-staggering through `.stagger(WindowStagger::...)`; each non-aligned offset is
-chosen on the first record and reused for that operator execution.
-`allowed_lateness` retains window state until its cleanup watermark; accepted
-late records update and emit the window again. Use a typed
-`OutputTag` to collect records that are late for every assigned window.
+Keyed streams support tumbling and sliding event-time window reductions with
+`.window(...)` and processing-time window reductions with
+`.processing_time_window(...)`. Windows fire when their maximum timestamp is
+reached, and output records use that timestamp. Tumbling windows support
+aligned, random, and natural staggering through
+`.stagger(WindowStagger::...)`; each non-aligned offset is chosen on the first
+record and reused for that operator execution. `allowed_lateness` retains
+event-time window state until its cleanup watermark and processing-time window
+state until its cleanup timer. Accepted late event-time records update and emit
+the window again. Use a typed `OutputTag` to collect records that are late for
+every assigned event-time window. Bounded inputs sample processing-time timers
+at normal input and completion checkpoints without delaying completion;
+polling sources can wait until the next processing-time timer is due.
 Fixed-gap and value-dependent event-time sessions merge per key when their
 intervals overlap or touch. Use `EventTimeSessionWindows::with_gap` or
 `KeyedStream::window_with_dynamic_session_gap` to choose the session gap.

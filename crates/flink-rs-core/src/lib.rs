@@ -17,6 +17,7 @@ pub use watermark_generator::{
 };
 pub use watermark_valve::{StatusWatermarkValve, WatermarkValveError, WatermarkValveOutput};
 pub use window::{
-    MAX_WINDOW_NUM, SlidingEventTimeWindows, TimeWindow, TumblingEventTimeWindows, WindowError,
-    WindowStagger, window_start_with_offset,
+    MAX_WINDOW_NUM, SlidingEventTimeWindows, SlidingProcessingTimeWindows, TimeWindow,
+    TumblingEventTimeWindows, TumblingProcessingTimeWindows, WindowError, WindowStagger,
+    window_start_with_offset,
 };

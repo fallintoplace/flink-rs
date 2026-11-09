@@ -8,9 +8,10 @@ use flink_rs_streaming::{
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, ExecutionError,
     GraphValidationError, OperatorStage, OutputTag, PollingSource, PollingSourcePoll,
     RichFilterFunction, RichFlatMapFunction, RichMapFunction, SinkFunction,
-    SlidingEventTimeWindows, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord,
-    TriggerContext, TriggerResult, TumblingEventTimeWindows, Watermark, WatermarkStatus,
-    WindowConfigurationError, WindowError, WindowTrigger,
+    SlidingEventTimeWindows, SlidingProcessingTimeWindows, StreamBuildError, StreamElement,
+    StreamNodeKind, StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
+    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
+    WindowError, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -130,6 +131,107 @@ struct ProcessingTimeTrigger {
     fire_calls: Arc<AtomicUsize>,
     clear_calls: Arc<AtomicUsize>,
     advance_clock_on_clear: Option<Arc<AtomicI64>>,
+}
+
+struct CleanupTimerTrigger {
+    processing_calls: Arc<AtomicUsize>,
+    clear_calls: Arc<AtomicUsize>,
+}
+
+impl WindowTrigger<(char, i32)> for CleanupTimerTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        let timer = window.max_timestamp();
+        context.register_processing_time_timer(timer);
+        context.delete_processing_time_timer(timer);
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_processing_time(
+        &self,
+        timestamp: i64,
+        window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        assert_eq!(timestamp, window.max_timestamp());
+        assert!(context.current_processing_time() >= timestamp);
+        self.processing_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(TriggerResult::Fire)
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct ProcessingWindowLatenessTrigger {
+    processing_calls: Arc<AtomicUsize>,
+    clear_calls: Arc<AtomicUsize>,
+}
+
+impl WindowTrigger<(char, i32)> for ProcessingWindowLatenessTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        context.register_processing_time_timer(window.max_timestamp());
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_processing_time(
+        &self,
+        timestamp: i64,
+        window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        assert!(context.current_processing_time() >= timestamp);
+        self.processing_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(if timestamp == window.max_timestamp() {
+            TriggerResult::Fire
+        } else {
+            TriggerResult::Continue
+        })
+    }
+
+    fn clear(
+        &self,
+        _window: flink_rs_core::TimeWindow,
+        _context: &mut TriggerContext<'_>,
+    ) -> Result<(), String> {
+        self.clear_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 enum PollingAction<T> {
@@ -3678,6 +3780,162 @@ fn custom_processing_time_timers_fire_when_the_clock_reaches_them() {
         vec![StreamRecord::with_timestamp(('x', 2), 9)]
     );
     assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn bounded_processing_time_windows_use_the_operator_clock_and_do_not_wait() {
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 105);
+    let collected = environment
+        .from_records([StreamRecord::with_timestamp(('x', 2), 1)])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    // The source's final MAX watermark must not fire a processing-time window,
+    // and bounded execution does not wait for its future timer deadline.
+    assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
+fn sliding_processing_windows_fire_from_the_clock_after_a_watermark() {
+    let clock = Arc::new(AtomicI64::new(105));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(('x', 2)))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(i64::MAX))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::PendingAfterWait,
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let waits = Arc::clone(&source.waits);
+    let source_factory = source.clone();
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .processing_time_window(SlidingProcessingTimeWindows::new(10, 5, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), 109),
+            StreamRecord::with_timestamp(('x', 2), 114),
+        ]
+    );
+    assert!(
+        waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(4)))
+    );
+    assert!(
+        waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(5)))
+    );
+}
+
+#[test]
+fn processing_window_cleanup_survives_cancellation_of_a_same_time_user_timer() {
+    let clock = Arc::new(AtomicI64::new(105));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(('x', 2)))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(('y', 3)))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let source_factory = source.clone();
+    let processing_calls = Arc::new(AtomicUsize::new(0));
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
+        .trigger(CleanupTimerTrigger {
+            processing_calls: Arc::clone(&processing_calls),
+            clear_calls: Arc::clone(&clear_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), 109),
+            StreamRecord::with_timestamp(('y', 3), 109),
+        ]
+    );
+    assert_eq!(processing_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn processing_window_allowed_lateness_keeps_state_until_its_cleanup_timer() {
+    let clock = Arc::new(AtomicI64::new(105));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(('x', 2)))),
+            PollingAction::Event(StreamElement::WatermarkStatus(WatermarkStatus::Idle)),
+            PollingAction::PendingAfterWait,
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let source_factory = source.clone();
+    let processing_calls = Arc::new(AtomicUsize::new(0));
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .key_by(|(key, _)| *key)
+        .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(3))
+        .unwrap()
+        .trigger(ProcessingWindowLatenessTrigger {
+            processing_calls: Arc::clone(&processing_calls),
+            clear_calls: Arc::clone(&clear_calls),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 109)]
+    );
+    assert_eq!(processing_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

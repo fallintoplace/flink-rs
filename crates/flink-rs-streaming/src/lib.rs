@@ -8,9 +8,10 @@ mod runtime;
 mod stream;
 
 pub use flink_rs_core::{
-    LatencyMarker, RecordAttributes, SlidingEventTimeWindows, StreamElement, StreamRecord,
-    TimeWindow, TumblingEventTimeWindows, Watermark, WatermarkStatus, WatermarkValveError,
-    WindowError, WindowStagger,
+    LatencyMarker, RecordAttributes, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
+    StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
+    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WatermarkValveError, WindowError,
+    WindowStagger,
 };
 pub use graph::{
     ExecutionPlan, GraphValidationError, StreamEdge, StreamGraph, StreamNode, StreamNodeId,
@@ -20,7 +21,8 @@ pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
     CollectionError, CollectionHandle, DataStream, DataStreamSink, DynamicEventTimeSessionWindows,
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag,
-    PollingSource, PollingSourcePoll, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
-    SinkFunction, StreamBuildError, TriggerContext, TriggerResult, TriggerStateError,
-    WindowConfigurationError, WindowTrigger, WindowedStream,
+    PollingSource, PollingSourcePoll, ProcessingTimeWindowAssigner, RichFilterFunction,
+    RichFlatMapFunction, RichMapFunction, SinkFunction, StreamBuildError, TriggerContext,
+    TriggerResult, TriggerStateError, WindowAssigner, WindowConfigurationError, WindowTimeDomain,
+    WindowTrigger, WindowedStream,
 };
