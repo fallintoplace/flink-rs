@@ -264,6 +264,8 @@ pub enum StreamNodeKind {
     Filter,
     /// A key selector used to create a keyed stream.
     KeyBy,
+    /// A key-group partition assignment for a keyed stream.
+    KeyGroupPartition,
     /// A stateful per-key reduction.
     Reduce,
     /// A keyed event-time window reduction.
@@ -287,6 +289,7 @@ impl StreamNodeKind {
             Self::FlatMap => "FlatMap",
             Self::Filter => "Filter",
             Self::KeyBy => "KeyBy",
+            Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Reduce => "KeyedReduce",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
@@ -303,6 +306,7 @@ impl StreamNodeKind {
             | Self::FlatMap
             | Self::Filter
             | Self::KeyBy
+            | Self::KeyGroupPartition
             | Self::Reduce
             | Self::WindowReduce
             | Self::WindowAggregate
@@ -759,6 +763,26 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_key_group_partition<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        output_type_name: &'static str,
+        parallelism: usize,
+        max_parallelism: usize,
+        assign_subtask: MapFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
+            kind: StreamNodeKind::KeyGroupPartition,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(output_type_name),
+            operator: Operator::Map(assign_subtask),
+        })
+    }
+
     pub(crate) fn add_reduce<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
@@ -1068,6 +1092,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::Filter, Operator::Filter(_))
             | (StreamNodeKind::Filter, Operator::RichFilter(_))
             | (StreamNodeKind::KeyBy, Operator::Map(_))
+            | (StreamNodeKind::KeyGroupPartition, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))

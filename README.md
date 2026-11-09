@@ -47,6 +47,11 @@ inputs in round-robin order, advance watermarks across active inputs, and combin
 backlog attributes so any backlogged input marks the output as backlogged.
 Collecting sinks keep records that reached them before an execution failure.
 
+Use `KeyGroupPartitioning` with `KeyedStream::partition_by_key_groups` to map
+32-bit key hashes to stable key groups and current subtasks. The local executor
+carries this owner into keyed reduce and window state. It does not launch task
+threads or perform network shuffle.
+
 Keyed streams support tumbling and sliding event-time windows and
 processing-time windows with `.window(...)` and `.processing_time_window(...)`.
 Both kinds support reductions and aggregations. `AggregateFunction` supports

@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use flink_rs_streaming::{
     AggregateFunction, DataStream, EventTimeSessionWindows, EventTimeWindowAssigner,
-    ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, OutputTag,
-    PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
-    RichAggregateFunction, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
-    RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
+    ExecutionEnvironment, ExecutionError, GraphValidationError, KeyGroupPartitioning,
+    OperatorStage, OutputTag, PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows,
+    ProcessingTimeWindowAssigner, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
+    RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
     SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
     StreamRecord, TriggerContext, TriggerResult, TryAggregateFunction, TumblingEventTimeWindows,
     TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowAssigner,
@@ -5844,6 +5844,88 @@ fn fixed_gap_sessions_merge_touching_windows_per_key_and_keep_gaps_separate() {
             StreamRecord::with_timestamp(('y', 4), 19),
             StreamRecord::with_timestamp(('x', 6), 29),
             StreamRecord::with_timestamp(('x', 5), 40),
+        ]
+    );
+}
+
+#[test]
+fn key_group_partitioning_keeps_keyed_reduce_and_session_state_with_the_owner() {
+    struct SumReducer;
+
+    impl RichReduceFunction<(char, i32)> for SumReducer {
+        fn reduce(
+            &mut self,
+            previous: &(char, i32),
+            current: &(char, i32),
+        ) -> Result<(char, i32), String> {
+            Ok((previous.0, previous.1 + current.1))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let partitioned = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 0)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 3), 20)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 10)),
+            StreamElement::Record(StreamRecord::with_timestamp(('b', 4), 0)),
+        ])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(KeyGroupPartitioning::new(3, 10).unwrap(), |key| *key as i32);
+    let partition_node = partitioned.node_id();
+    let reduced = partitioned
+        .clone()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+    let rich_reduced = partitioned
+        .clone()
+        .reduce_rich(|| SumReducer)
+        .collect_records();
+    let minima = partitioned
+        .clone()
+        .min_by(|(_, value)| *value, true)
+        .collect_records();
+    let session_results = partitioned
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+    let plan = environment.execution_plan().unwrap();
+    let partition_node = plan
+        .graph()
+        .nodes()
+        .iter()
+        .find(|node| node.id() == partition_node)
+        .unwrap();
+
+    assert_eq!(partition_node.kind(), StreamNodeKind::KeyGroupPartition);
+    assert_eq!(partition_node.name(), "KeyGroupPartition(p=3, max=10)");
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        reduced.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 0),
+            StreamRecord::with_timestamp(('a', 4), 20),
+            StreamRecord::with_timestamp(('a', 6), 10),
+            StreamRecord::with_timestamp(('b', 4), 0),
+        ]
+    );
+    assert_eq!(rich_reduced.values().unwrap(), reduced.values().unwrap());
+    assert_eq!(
+        minima.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 0),
+            StreamRecord::with_timestamp(('a', 1), 20),
+            StreamRecord::with_timestamp(('a', 1), 10),
+            StreamRecord::with_timestamp(('b', 4), 0),
+        ]
+    );
+    assert_eq!(
+        session_results.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('b', 4), 9),
+            StreamRecord::with_timestamp(('a', 6), 29),
         ]
     );
 }

@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 
 mod graph;
+pub mod partitioning;
 mod runtime;
 mod stream;
 
@@ -16,6 +17,10 @@ pub use flink_rs_core::{
 pub use graph::{
     ExecutionPlan, GraphValidationError, StreamEdge, StreamGraph, StreamNode, StreamNodeId,
     StreamNodeKind,
+};
+pub use partitioning::{
+    KeyGroupAssignment, KeyGroupPartitioning, KeyGroupPartitioningError, KeyGroupRange,
+    MAX_KEY_GROUP_COUNT,
 };
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{

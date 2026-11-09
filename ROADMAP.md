@@ -56,8 +56,13 @@ behavior, not just a similarly named API.
       fallible selectors, and stable tie order across session merges
 - [x] Fallible window aggregation with record-indexed callback errors
 - [x] Polling-source open and close lifecycle hooks
-- [ ] Physical key partitioning, network side-output routing, value serializers,
-      and task-edge copy semantics
+- [x] Flink key-group hash mixing, owner ranges, and subtask assignment
+      primitives; keyed reduce and window state carry their owner in the local
+      executor
+- [ ] Physical key routing between separate operator subtasks and network
+      shuffle
+- [ ] Network side-output routing, value serializers, and task-edge copy
+      semantics
 - [x] Incremental input processing for bounded and polling graphs, including
       unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel

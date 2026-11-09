@@ -26,6 +26,7 @@ use crate::graph::{
     RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn, SinkOpenFn,
     SourceFn, StreamNodeId, StreamNodeKind,
 };
+use crate::partitioning::KeyGroupPartitioning;
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
@@ -1669,7 +1670,12 @@ where
         let key_selector: MapFn = Arc::new(move |record| {
             let value = typed_arc::<T>(record)?;
             let key = selector(value.as_ref()).map_err(|error| error.to_string())?;
-            Ok(Arc::new(KeyedValue { key, value }) as SharedValue)
+            Ok(Arc::new(KeyedValue {
+                key,
+                value,
+                key_group: None,
+                subtask: 0,
+            }) as SharedValue)
         });
         let node_id = self
             .environment
@@ -2106,6 +2112,8 @@ where
 struct KeyedValue<K, T> {
     key: K,
     value: Arc<T>,
+    key_group: Option<usize>,
+    subtask: usize,
 }
 
 struct KeyedRichMapAdapter<K, T, F> {
@@ -2184,7 +2192,7 @@ where
 
 struct RichKeyedReduceOperator<K, T, F> {
     function: F,
-    state: HashMap<K, Arc<T>>,
+    state: HashMap<(usize, Option<usize>, K), Arc<T>>,
     record_index: usize,
     _value_type: PhantomData<fn() -> T>,
 }
@@ -2203,7 +2211,8 @@ where
         let output = match event {
             RuntimeEvent::Record(record) => {
                 let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
-                let aggregate = match self.state.get_mut(&keyed.key) {
+                let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                let aggregate = match self.state.get_mut(&state_key) {
                     Some(previous) => {
                         let aggregate = Arc::new(
                             self.function
@@ -2218,7 +2227,7 @@ where
                     }
                     None => {
                         let aggregate = Arc::clone(&keyed.value);
-                        self.state.insert(keyed.key.clone(), Arc::clone(&aggregate));
+                        self.state.insert(state_key, Arc::clone(&aggregate));
                         aggregate
                     }
                 };
@@ -2389,6 +2398,47 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
+    /// Assigns each key group to a subtask for keyed state in the local runtime.
+    ///
+    /// `key_hash` must return the same 32-bit hash for equal keys. The local
+    /// executor tags records with their key group and owner subtask, then keeps
+    /// keyed reduce and window state under that owner. It does not start worker
+    /// threads or serialize records across a network.
+    pub fn partition_by_key_groups<H>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+    ) -> Self
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+    {
+        let assign_subtask: MapFn = Arc::new(move |record| {
+            let keyed = typed_value::<KeyedValue<K, T>>(record)?;
+            let hash = key_hash(&keyed.key);
+            let assignment = partitioning.assignment_for_hash(hash);
+            Ok(Arc::new(KeyedValue {
+                key: keyed.key.clone(),
+                value: Arc::clone(&keyed.value),
+                key_group: Some(assignment.key_group()),
+                subtask: assignment.subtask(),
+            }) as SharedValue)
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_key_group_partition::<KeyedValue<K, T>, KeyedValue<K, T>>(
+                self.stream.node_id,
+                type_name::<KeyedValue<K, T>>(),
+                partitioning.parallelism(),
+                partitioning.max_parallelism(),
+                assign_subtask,
+            );
+        Self {
+            stream: self.stream.stream_for_node(node_id),
+        }
+    }
+
     /// Reduces values independently for each key.
     ///
     /// The reducer emits an updated aggregate for every input record. Its state
@@ -2415,7 +2465,7 @@ where
         });
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             let reducer = Arc::clone(&reducer);
-            let mut state = HashMap::<K, Arc<T>>::new();
+            let mut state = HashMap::<(usize, Option<usize>, K), Arc<T>>::new();
             let mut record_index = 0usize;
             let process = move |command: IncrementalCommand<'_>| {
                 let mut output = Vec::new();
@@ -2431,7 +2481,8 @@ where
                                     message: "runtime value does not match keyed stream type"
                                         .to_owned(),
                                 })?;
-                            let aggregate = match state.get_mut(&keyed.key) {
+                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                            let aggregate = match state.get_mut(&state_key) {
                                 Some(previous) => {
                                     let aggregate = Arc::new(
                                         reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
@@ -2446,7 +2497,7 @@ where
                                 }
                                 None => {
                                     let aggregate = Arc::clone(&keyed.value);
-                                    state.insert(keyed.key.clone(), Arc::clone(&aggregate));
+                                    state.insert(state_key, Arc::clone(&aggregate));
                                     aggregate
                                 }
                             };
@@ -2581,7 +2632,7 @@ where
         let selector = Arc::new(selector);
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             let selector = Arc::clone(&selector);
-            let mut state = HashMap::<K, (Arc<T>, Order)>::new();
+            let mut state = HashMap::<(usize, Option<usize>, K), (Arc<T>, Order)>::new();
             let mut record_index = 0usize;
             let process = move |command: IncrementalCommand<'_>| {
                 let mut output = Vec::new();
@@ -2602,7 +2653,8 @@ where
                                     record_index: Some(record_index),
                                     message: error.to_string(),
                                 })?;
-                            let value = match state.entry(keyed.key.clone()) {
+                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                            let value = match state.entry(state_key) {
                                 Entry::Vacant(entry) => {
                                     entry.insert((Arc::clone(&keyed.value), order));
                                     Arc::clone(&keyed.value)
@@ -4274,7 +4326,8 @@ where
             let open_operation = Arc::clone(&operation);
             let close_operation = Arc::clone(&operation);
             let late_output_tag = late_output_tag.clone();
-            let mut state = HashMap::<(K, TimeWindow), WindowAccumulator<ACC>>::new();
+            let mut state =
+                HashMap::<((usize, Option<usize>, K), TimeWindow), WindowAccumulator<ACC>>::new();
             let mut output = Vec::new();
             let mut late_output = Vec::new();
             let mut late_records_dropped = 0usize;
@@ -4338,7 +4391,7 @@ where
                                     record_index: Some(record_index),
                                     message: error.to_string(),
                                 })?;
-                                let keyed_key = keyed.key.clone();
+                                let keyed_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
                                 let mut is_skipped_element = true;
                                 for window in windows {
                                     let mut merged_windows = Vec::new();
