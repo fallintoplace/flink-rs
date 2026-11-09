@@ -24,6 +24,6 @@ pub use stream::{
     ExecutionEnvironment, KeyedStream, OutputTag, PollingSource, PollingSourcePoll,
     ProcessingTimeWindowAssigner, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
     RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext,
-    StreamBuildError, TriggerContext, TriggerResult, TriggerStateError, WindowAssigner,
-    WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    StreamBuildError, TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction,
+    WindowAssigner, WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
 };

@@ -10,7 +10,7 @@ use flink_rs_streaming::{
     PollingSourcePoll, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
     RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
     SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
-    StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
+    StreamRecord, TriggerContext, TriggerResult, TryAggregateFunction, TumblingEventTimeWindows,
     TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowConfigurationError,
     WindowError, WindowTrigger,
 };
@@ -3188,6 +3188,103 @@ impl AggregateFunction<(char, i32), AverageAccumulator, (char, f64)> for Average
     }
 }
 
+#[derive(Clone, Copy)]
+enum AggregateFailure {
+    Create,
+    AddValue(i32),
+    Merge,
+    Result,
+}
+
+struct FallibleAverageAggregate {
+    failure: AggregateFailure,
+}
+
+impl TryAggregateFunction<(char, i32), AverageAccumulator, (char, f64)>
+    for FallibleAverageAggregate
+{
+    type Error = &'static str;
+
+    fn create_accumulator(&self) -> Result<AverageAccumulator, Self::Error> {
+        if matches!(self.failure, AggregateFailure::Create) {
+            Err("aggregate create failed")
+        } else {
+            Ok(AverageAccumulator::default())
+        }
+    }
+
+    fn add(
+        &self,
+        value: &(char, i32),
+        mut accumulator: AverageAccumulator,
+    ) -> Result<AverageAccumulator, Self::Error> {
+        if matches!(self.failure, AggregateFailure::AddValue(expected) if value.1 == expected) {
+            return Err("aggregate add failed");
+        }
+        accumulator.key = Some(value.0);
+        accumulator.sum += i64::from(value.1);
+        accumulator.count += 1;
+        Ok(accumulator)
+    }
+
+    fn get_result(&self, accumulator: &AverageAccumulator) -> Result<(char, f64), Self::Error> {
+        if matches!(self.failure, AggregateFailure::Result) {
+            return Err("aggregate result failed");
+        }
+        Ok((
+            accumulator.key.expect("an emitted window has a key"),
+            accumulator.sum as f64 / accumulator.count as f64,
+        ))
+    }
+
+    fn merge(
+        &self,
+        left: AverageAccumulator,
+        right: AverageAccumulator,
+    ) -> Result<AverageAccumulator, Self::Error> {
+        if matches!(self.failure, AggregateFailure::Merge) {
+            return Err("aggregate merge failed");
+        }
+        Ok(AverageAccumulator {
+            key: left.key.or(right.key),
+            sum: left.sum + right.sum,
+            count: left.count + right.count,
+        })
+    }
+}
+
+fn assert_try_aggregate_failure<A>(
+    assigner: A,
+    failure: AggregateFailure,
+    records: Vec<StreamRecord<(char, i32)>>,
+    expected_record_index: Option<usize>,
+    expected_message: &str,
+) where
+    A: EventTimeWindowAssigner<(char, i32)>,
+{
+    let environment = ExecutionEnvironment::new();
+    let aggregate = environment
+        .from_records(records)
+        .key_by(|(key, _)| *key)
+        .window(assigner)
+        .try_aggregate(FallibleAverageAggregate { failure });
+    let aggregate_node = aggregate.node_id();
+    aggregate.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index,
+            message,
+            ..
+        }) if node_id == aggregate_node
+            && record_index == expected_record_index
+            && message == expected_message
+    ));
+}
+
 struct LifecycleAggregate {
     add_calls: usize,
     events: Arc<Mutex<Vec<&'static str>>>,
@@ -3371,6 +3468,45 @@ fn window_aggregate_on_empty_input_emits_no_values() {
     environment.execute().unwrap();
 
     assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
+fn try_window_aggregate_reports_record_and_timer_failures() {
+    assert_try_aggregate_failure(
+        TumblingEventTimeWindows::new(10, 0).unwrap(),
+        AggregateFailure::Create,
+        vec![StreamRecord::with_timestamp(('x', 1), 1)],
+        Some(0),
+        "aggregate create failed",
+    );
+    assert_try_aggregate_failure(
+        TumblingEventTimeWindows::new(10, 0).unwrap(),
+        AggregateFailure::AddValue(2),
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 1),
+            StreamRecord::with_timestamp(('x', 2), 2),
+        ],
+        Some(1),
+        "aggregate add failed",
+    );
+    assert_try_aggregate_failure(
+        EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap(),
+        AggregateFailure::Merge,
+        vec![
+            StreamRecord::with_timestamp(('x', 1), 0),
+            StreamRecord::with_timestamp(('x', 2), 20),
+            StreamRecord::with_timestamp(('x', 3), 10),
+        ],
+        Some(2),
+        "aggregate merge failed",
+    );
+    assert_try_aggregate_failure(
+        TumblingEventTimeWindows::new(10, 0).unwrap(),
+        AggregateFailure::Result,
+        vec![StreamRecord::with_timestamp(('x', 1), 1)],
+        None,
+        "aggregate result failed",
+    );
 }
 
 #[test]

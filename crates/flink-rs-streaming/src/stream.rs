@@ -164,6 +164,31 @@ pub trait AggregateFunction<T, ACC, OUT>: Send + Sync + 'static {
     fn merge(&self, left: ACC, right: ACC) -> ACC;
 }
 
+/// A fallible window aggregate with a separate accumulator and result type.
+///
+/// Callback errors become operator failures. Errors raised while processing a
+/// record include that record's index; errors raised while firing a timer do
+/// not have a record index. Implementations should make `merge` associative
+/// and commutative because Flink may combine accumulators in different orders.
+pub trait TryAggregateFunction<T, ACC, OUT>: Send + Sync + 'static {
+    /// The error returned by this aggregate's callbacks.
+    type Error: fmt::Display;
+
+    /// Creates the initial accumulator for a key and window.
+    fn create_accumulator(&self) -> Result<ACC, Self::Error>;
+
+    /// Adds one input value and returns the updated accumulator.
+    fn add(&self, value: &T, accumulator: ACC) -> Result<ACC, Self::Error>;
+
+    /// Converts an accumulator to the emitted result.
+    fn get_result(&self, accumulator: &ACC) -> Result<OUT, Self::Error>;
+
+    /// Combines accumulators when windows merge. This operation should be
+    /// associative and commutative because Flink may combine accumulators in
+    /// different orders.
+    fn merge(&self, left: ACC, right: ACC) -> Result<ACC, Self::Error>;
+}
+
 /// A window aggregate with mutable per-execution state and lifecycle hooks.
 ///
 /// The factory passed to WindowedStream::aggregate_rich creates one function
@@ -319,6 +344,46 @@ where
 
     fn get_result(&self, accumulator: &ACC) -> Result<Arc<OUT>, String> {
         Ok(Arc::new(self.function.get_result(accumulator)))
+    }
+}
+
+struct TryAggregateWindowOperation<T, ACC, OUT, F> {
+    function: Arc<F>,
+    _input_accumulator: PhantomData<fn(T) -> ACC>,
+    _output: PhantomData<fn() -> OUT>,
+}
+
+impl<T, ACC, OUT, F> WindowOperation<T, ACC, OUT> for TryAggregateWindowOperation<T, ACC, OUT, F>
+where
+    T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
+    F: TryAggregateFunction<T, ACC, OUT>,
+{
+    fn add(&self, accumulator: Option<ACC>, value: &Arc<T>) -> Result<ACC, String> {
+        let accumulator = match accumulator {
+            Some(accumulator) => accumulator,
+            None => self
+                .function
+                .create_accumulator()
+                .map_err(|error| error.to_string())?,
+        };
+        self.function
+            .add(value.as_ref(), accumulator)
+            .map_err(|error| error.to_string())
+    }
+
+    fn merge(&self, left: ACC, right: ACC) -> Result<ACC, String> {
+        self.function
+            .merge(left, right)
+            .map_err(|error| error.to_string())
+    }
+
+    fn get_result(&self, accumulator: &ACC) -> Result<Arc<OUT>, String> {
+        self.function
+            .get_result(accumulator)
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -3429,6 +3494,30 @@ where
         self.window_with_operation_factory(
             move || {
                 Box::new(AggregateWindowOperation {
+                    function: Arc::clone(&function),
+                    _input_accumulator: PhantomData,
+                    _output: PhantomData,
+                })
+            },
+            StreamNodeKind::WindowAggregate,
+        )
+    }
+
+    /// Fallibly aggregates each key and window with a separate accumulator and
+    /// result type.
+    ///
+    /// Callback errors are reported as operator failures. Record callbacks
+    /// include the input record index; timer callbacks do not.
+    pub fn try_aggregate<ACC, OUT, Function>(&self, function: Function) -> DataStream<OUT>
+    where
+        ACC: Send + 'static,
+        OUT: Send + Sync + 'static,
+        Function: TryAggregateFunction<T, ACC, OUT>,
+    {
+        let function = Arc::new(function);
+        self.window_with_operation_factory(
+            move || {
+                Box::new(TryAggregateWindowOperation {
                     function: Arc::clone(&function),
                     _input_accumulator: PhantomData,
                     _output: PhantomData,
