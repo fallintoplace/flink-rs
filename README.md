@@ -37,6 +37,7 @@ before downstream operators and close on completion or execution failure.
 Transformations preserve control events and record timestamps; unions merge
 inputs in round-robin order, advance watermarks across active inputs, and combine
 backlog attributes so any backlogged input marks the output as backlogged.
+Collecting sinks keep records that reached them before an execution failure.
 
 Keyed streams support tumbling and sliding event-time window reductions with
 `.window(...)` and processing-time window reductions with

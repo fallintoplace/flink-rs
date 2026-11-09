@@ -1447,19 +1447,19 @@ fn rich_transforms_process_bounded_records_with_lifecycle_hooks() {
         *events.lock().unwrap(),
         vec![
             "map.open",
-            "map.process",
-            "map.process",
-            "map.close",
             "flat_map.open",
-            "flat_map.process",
-            "flat_map.process",
-            "flat_map.close",
             "filter.open",
+            "map.process",
+            "flat_map.process",
             "filter.process",
             "filter.process",
+            "map.process",
+            "flat_map.process",
             "filter.process",
             "filter.process",
             "filter.close",
+            "flat_map.close",
+            "map.close",
         ]
     );
 }
@@ -2746,7 +2746,7 @@ fn try_map_errors_identify_the_operator_and_record_index() {
         }
     });
     let map_node = mapped.node_id();
-    mapped.collect();
+    let collected = mapped.collect();
 
     assert!(matches!(
         environment.execute(),
@@ -2758,6 +2758,7 @@ fn try_map_errors_identify_the_operator_and_record_index() {
             ..
         }) if node_id == map_node && message == "division by zero"
     ));
+    assert_eq!(collected.values().unwrap(), vec![5]);
 }
 
 #[test]
@@ -3278,7 +3279,7 @@ fn fallible_keyed_reducer_reports_the_failing_record() {
             ..
         }) if node_id == reduce_node && message == "sum overflow"
     ));
-    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(collected.values().unwrap(), vec![('x', i32::MAX)]);
 }
 
 #[test]

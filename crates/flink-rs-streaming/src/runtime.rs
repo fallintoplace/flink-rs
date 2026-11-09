@@ -88,7 +88,7 @@ pub enum ExecutionError {
         /// The valve error.
         message: String,
     },
-    /// A polling source is connected to a graph shape that does not support incremental execution.
+    /// A source graph uses a shape unsupported by the incremental executor.
     UnsupportedPollingGraph {
         /// The reason incremental execution cannot run this graph.
         reason: &'static str,
@@ -239,14 +239,30 @@ impl ExecutionReport {
 }
 
 pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
-    if graph
-        .nodes
-        .values()
-        .any(|node| matches!(node.operator, Operator::PollingSource(_)))
-    {
-        return execute_polling_graph(graph);
+    if supports_incremental_graph(&graph) {
+        return execute_incremental_graph(graph);
     }
     execute_bounded(graph)
+}
+
+// Keep the batch executor as a fallback when a future operator lacks incremental support.
+fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
+    graph.nodes.values().all(|node| match &node.operator {
+        Operator::Source(_)
+        | Operator::PollingSource(_)
+        | Operator::RichBoundedSource(_)
+        | Operator::Map(_)
+        | Operator::FlatMap(_)
+        | Operator::Filter(_)
+        | Operator::RichMap(_)
+        | Operator::RichFlatMap(_)
+        | Operator::RichFilter(_)
+        | Operator::Reduce(_)
+        | Operator::WindowReduce(_)
+        | Operator::SideOutput(_)
+        | Operator::Union
+        | Operator::Sink { .. } => true,
+    })
 }
 
 fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
@@ -408,8 +424,9 @@ struct PollingTimerSnapshot {
 
 type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
 
-fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
-    let order = polling_graph_order(&graph)?;
+/// Runs bounded and polling inputs through the event-at-a-time executor.
+fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
+    let order = incremental_graph_order(&graph)?;
     let sink_ids = order
         .iter()
         .filter_map(|node_id| {
@@ -502,6 +519,9 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
             ));
         }
     };
+    let has_polling_sources = sources
+        .iter()
+        .any(|source| matches!(&source.source, IncrementalSource::Polling(_)));
 
     let execution = (|| {
         run_rich_bounded_sources(&mut sources, &graph.nodes)?;
@@ -509,13 +529,17 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         let mut next_source_index = 0;
 
         loop {
-            let (max_wait, timer_snapshots) = prepare_polling_source_wait(
-                &order,
-                &graph.nodes,
-                &mut operators,
-                &mut union_states,
-                &mut counters,
-            )?;
+            let (max_wait, timer_snapshots) = if has_polling_sources {
+                prepare_polling_source_wait(
+                    &order,
+                    &graph.nodes,
+                    &mut operators,
+                    &mut union_states,
+                    &mut counters,
+                )?
+            } else {
+                (None, PollingTimerSnapshots::new())
+            };
             let (source_index, result, waited) = if sources.len() == 1 {
                 let source = &mut sources[0];
                 let node = graph
@@ -867,14 +891,13 @@ fn with_cleanup_failures<T>(
     }
 }
 
-fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, ExecutionError> {
+fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, ExecutionError> {
     let order = graph.plan.topological_order();
     if order.len() < 2 {
-        return Err(unsupported_polling_graph());
+        return Err(unsupported_incremental_graph());
     }
 
     let mut source_count = 0;
-    let mut polling_source_count = 0;
     let mut sink_count = 0;
     for node_id in order {
         let node = graph
@@ -884,9 +907,6 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
         let supported = match &node.operator {
             Operator::PollingSource(_) | Operator::RichBoundedSource(_) => {
                 source_count += 1;
-                if matches!(node.operator, Operator::PollingSource(_)) {
-                    polling_source_count += 1;
-                }
                 node.parents.is_empty()
             }
             Operator::Source(_) => {
@@ -909,20 +929,20 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
             }
         };
         if !supported {
-            return Err(unsupported_polling_graph());
+            return Err(unsupported_incremental_graph());
         }
     }
 
-    if source_count == 0 || polling_source_count == 0 || sink_count == 0 {
-        return Err(unsupported_polling_graph());
+    if source_count == 0 || sink_count == 0 {
+        return Err(unsupported_incremental_graph());
     }
 
     Ok(order.to_vec())
 }
 
-fn unsupported_polling_graph() -> ExecutionError {
+fn unsupported_incremental_graph() -> ExecutionError {
     ExecutionError::UnsupportedPollingGraph {
-        reason: "polling execution requires a polling source and supported source, transform, union, and sink nodes",
+        reason: "incremental execution requires supported source, transform, union, and sink nodes",
     }
 }
 
@@ -1174,7 +1194,7 @@ fn process_polling_output(
                 OperatorOutput::default()
             }
             Operator::PollingSource(_) | Operator::RichBoundedSource(_) | Operator::Source(_) => {
-                return Err(unsupported_polling_graph());
+                return Err(unsupported_incremental_graph());
             }
         };
 

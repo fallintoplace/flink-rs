@@ -1379,7 +1379,8 @@ where
     }
 
     /// Adds a collecting sink and returns a handle for reading its output after
-    /// the environment executes.
+    /// the environment executes. If execution fails, emitted values remain in
+    /// the handle.
     pub fn collect(&self) -> CollectionHandle<T>
     where
         T: Clone,
@@ -1412,6 +1413,7 @@ where
     }
 
     /// Adds a collecting sink that retains each value and optional timestamp.
+    /// If execution fails, records emitted before the failure remain in the handle.
     pub fn collect_records(&self) -> CollectionHandle<StreamRecord<T>>
     where
         T: Clone,
