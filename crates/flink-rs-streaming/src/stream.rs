@@ -43,8 +43,11 @@ pub enum PollingSourcePoll<T> {
 pub trait PollingSource<T>: Send + 'static {
     /// Waits for the next element or until `max_wait` elapses.
     ///
+    /// `Some(Duration::ZERO)` requests a non-blocking availability check.
     /// When `max_wait` is `None`, the source waits until an element is ready or
-    /// the source finishes. Return `Pending` only after a finite wait expires.
+    /// the source finishes. A multi-source graph can use zero-duration checks
+    /// and short finite waits to poll sources fairly. Return `Pending` only
+    /// after a finite wait expires.
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<PollingSourcePoll<T>, String>;
 }
 
@@ -191,11 +194,11 @@ impl ExecutionEnvironment {
     /// reactivates an idle source and emits the final `MAX` watermark. Each
     /// execution creates a new source with `source_factory`.
     ///
-    /// Polling execution supports one source, unions across branches of that
-    /// source, single-input transforms, and one or more sinks. Paths can include
-    /// `map`, `flat_map`, `filter`, `key_by`, keyed reductions, event-time window
-    /// reductions, and tagged side outputs. Bounded and multiple polling sources
-    /// are not supported yet.
+    /// Polling execution supports one or more polling sources, unions,
+    /// single-input transforms, and one or more sinks. Paths can include `map`,
+    /// `flat_map`, `filter`, `key_by`, keyed reductions, event-time window
+    /// reductions, and tagged side outputs. Bounded sources are not supported
+    /// yet.
     pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
     where
         T: Send + Sync + 'static,
@@ -891,10 +894,11 @@ where
 
     /// Merges this stream with streams from the same environment.
     ///
-    /// The local runtime merges input events in deterministic round-robin
-    /// order and combines watermarks across active inputs. The source stream
-    /// is first. Passing no other streams returns a clone of this handle
-    /// without adding a graph node.
+    /// The bounded runtime merges input events in deterministic round-robin
+    /// order. The polling runtime checks independent sources round-robin and
+    /// forwards available events; both combine watermarks across active inputs.
+    /// The source stream is first. Passing no other streams returns a clone of
+    /// this handle without adding a graph node.
     pub fn union<I>(&self, others: I) -> Result<DataStream<T>, StreamBuildError>
     where
         I: IntoIterator<Item = DataStream<T>>,

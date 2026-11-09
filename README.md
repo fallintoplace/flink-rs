@@ -101,11 +101,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The local executor keeps bounded edge outputs in memory and runs one job at a
 time per environment. It checks processing-time window timers at bounded input
 checkpoints. A polling source can also wait for a timer while it has no
-event to return. Polling execution supports one source, unions across branches
-of that source, single-input transforms, and one or more sinks. Paths can include
-`map`, `flat_map`, `filter`, `key_by`, keyed reductions, event-time window
-reductions, and tagged side outputs. It does not support bounded or multiple
-polling sources in the same graph. The executor does not provide parallel
+event to return. Polling execution supports multiple polling sources, unions,
+single-input transforms, and one or more sinks. Independent sources are checked
+round-robin, and paths can include `map`, `flat_map`, `filter`, `key_by`, keyed
+reductions, event-time window reductions, and tagged side outputs. It does not
+support bounded sources in the same graph. The executor does not provide parallel
 execution, arbitrary unbounded sources, durable keyed state, checkpointing, or
 distributed scheduling yet.
 

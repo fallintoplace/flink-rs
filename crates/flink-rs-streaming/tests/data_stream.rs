@@ -135,6 +135,7 @@ enum PollingAction<T> {
     Event(StreamElement<T>),
     PendingAfterWait,
     EventAfterWait(StreamElement<T>),
+    Failed(String),
     Finished,
 }
 
@@ -170,6 +171,13 @@ impl<T: Send + 'static> PollingSource<T> for ScriptedPollingSource<T> {
                 let waited = max_wait.ok_or_else(|| {
                     "script requested a timeout when none was scheduled".to_owned()
                 })?;
+                if waited.is_zero() {
+                    self.actions
+                        .lock()
+                        .map_err(|error| error.to_string())?
+                        .push_front(PollingAction::PendingAfterWait);
+                    return Ok(PollingSourcePoll::Pending);
+                }
                 self.clock.fetch_add(
                     i64::try_from(waited.as_millis()).unwrap_or(i64::MAX),
                     Ordering::Relaxed,
@@ -180,12 +188,20 @@ impl<T: Send + 'static> PollingSource<T> for ScriptedPollingSource<T> {
                 let waited = max_wait.ok_or_else(|| {
                     "script requested a timeout when none was scheduled".to_owned()
                 })?;
+                if waited.is_zero() {
+                    self.actions
+                        .lock()
+                        .map_err(|error| error.to_string())?
+                        .push_front(PollingAction::EventAfterWait(event));
+                    return Ok(PollingSourcePoll::Pending);
+                }
                 self.clock.fetch_add(
                     i64::try_from(waited.as_millis()).unwrap_or(i64::MAX),
                     Ordering::Relaxed,
                 );
                 Ok(PollingSourcePoll::Event(event))
             }
+            PollingAction::Failed(message) => Err(message),
             PollingAction::Finished => Ok(PollingSourcePoll::Finished),
         }
     }
@@ -3096,22 +3112,239 @@ fn polling_source_union_duplicates_a_repeated_input() {
 }
 
 #[test]
-fn polling_source_union_rejects_independent_source_roots() {
+fn polling_sources_are_polled_in_round_robin_order() {
     let environment = ExecutionEnvironment::new();
-    let first_source =
-        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
-    let second_source =
-        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let first_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(1))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(2))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let second_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(10))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
     let first_factory = first_source.clone();
     let second_factory = second_source.clone();
     let first = environment.from_polling_source(move || first_factory.clone());
     let second = environment.from_polling_source(move || second_factory.clone());
-    first.union([second]).unwrap().collect();
+    let collected = first.union([second]).unwrap().collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![1, 10, 2]);
+}
+
+#[test]
+fn polling_union_waits_for_every_source_watermark_after_early_finish() {
+    let environment = ExecutionEnvironment::new();
+    let first_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 1),
+                1,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let second_source = ScriptedPollingSource::new(
+        [
+            PollingAction::PendingAfterWait,
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let first_factory = first_source.clone();
+    let second_factory = second_source.clone();
+    let first = environment.from_polling_source(move || first_factory.clone());
+    let second = environment.from_polling_source(move || second_factory.clone());
+    let windowed = first
+        .union([second])
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let collected = windowed.collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 9)]
+    );
+}
+
+#[test]
+fn polling_source_timers_advance_while_another_source_is_idle() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let timed_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let idle_source = ScriptedPollingSource::new(
+        [PollingAction::PendingAfterWait, PollingAction::Finished],
+        Arc::clone(&clock),
+    );
+    let timed_factory = timed_source.clone();
+    let idle_factory = idle_source.clone();
+    let idle_waits = Arc::clone(&idle_source.waits);
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let timed_branch = environment
+        .from_polling_source(move || timed_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 5,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let idle_input = environment.from_polling_source(move || idle_factory.clone());
+    let collected = timed_branch.union([idle_input]).unwrap().collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        idle_waits
+            .lock()
+            .unwrap()
+            .contains(&Some(Duration::from_millis(5)))
+    );
+}
+
+#[test]
+fn polling_source_timers_fire_before_an_event_after_another_source_waits() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.load(Ordering::Relaxed)
+    });
+    let timed_source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                1,
+            ))),
+            PollingAction::PendingAfterWait,
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let event_source = ScriptedPollingSource::new(
+        [
+            PollingAction::EventAfterWait(StreamElement::Record(StreamRecord::with_timestamp(
+                ('y', 10),
+                42,
+            ))),
+            PollingAction::Finished,
+        ],
+        Arc::clone(&clock),
+    );
+    let timed_factory = timed_source.clone();
+    let event_factory = event_source.clone();
+    let fire_calls = Arc::new(AtomicUsize::new(0));
+    let timed_branch = environment
+        .from_polling_source(move || timed_factory.clone())
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(ProcessingTimeTrigger {
+            timer_delay: 5,
+            cancel_on_second_element: false,
+            processing_result: TriggerResult::Fire,
+            event_time_result: TriggerResult::Continue,
+            fire_calls: Arc::clone(&fire_calls),
+            clear_calls: Arc::new(AtomicUsize::new(0)),
+            advance_clock_on_clear: None,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let event_input = environment.from_polling_source(move || event_factory.clone());
+    let collected = timed_branch.union([event_input]).unwrap().collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 2), 9),
+            StreamRecord::with_timestamp(('y', 10), 42),
+        ]
+    );
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_source_failure_reports_the_failing_source_node() {
+    let environment = ExecutionEnvironment::new();
+    let finished_source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let failing_source = ScriptedPollingSource::<i32>::new(
+        [PollingAction::Failed("source failed".to_owned())],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let finished_factory = finished_source.clone();
+    let failing_factory = failing_source.clone();
+    let finished = environment.from_polling_source(move || finished_factory.clone());
+    let failing = environment.from_polling_source(move || failing_factory.clone());
+    let failing_node = failing.node_id();
+    finished.union([failing]).unwrap().collect();
 
     assert!(matches!(
         environment.execute(),
-        Err(ExecutionError::UnsupportedPollingGraph { reason })
-            if reason.contains("multiple polling sources")
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            message,
+            ..
+        }) if node_id == failing_node && message == "source failed"
+    ));
+}
+
+#[test]
+fn polling_graph_still_rejects_bounded_source_inputs() {
+    let environment = ExecutionEnvironment::new();
+    let source =
+        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let source_factory = source.clone();
+    let polling = environment.from_polling_source(move || source_factory.clone());
+    let bounded = environment.from_collection([1]);
+    polling.union([bounded]).unwrap().collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::UnsupportedPollingGraph { reason }) if reason.contains("bounded sources")
     ));
 }
 
