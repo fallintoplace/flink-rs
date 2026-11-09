@@ -7,12 +7,13 @@ use std::time::Duration;
 use flink_rs_streaming::{
     AggregateFunction, DataStream, EventTimeSessionWindows, EventTimeWindowAssigner,
     ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, OutputTag,
-    PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, RichAggregateFunction,
-    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichReduceFunction,
-    RichSourceFunction, SinkFunction, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
-    SourceContext, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext,
-    TriggerResult, TryAggregateFunction, TumblingEventTimeWindows, TumblingProcessingTimeWindows,
-    Watermark, WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
+    PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
+    RichAggregateFunction, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
+    RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
+    SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
+    StreamRecord, TriggerContext, TriggerResult, TryAggregateFunction, TumblingEventTimeWindows,
+    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowAssigner,
+    WindowConfigurationError, WindowError, WindowTimeDomain, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -95,6 +96,79 @@ impl EventTimeWindowAssigner<(char, i32)> for NearbyStartMergingAssigner {
         (candidate.start().abs_diff(existing.start()) <= 3).then(|| candidate.cover(existing))
     }
 }
+
+struct BackdatingMergingAssigner;
+
+impl EventTimeWindowAssigner<(char, i32)> for BackdatingMergingAssigner {
+    fn assign_windows(
+        &self,
+        _value: &(char, i32),
+        timestamp: Option<i64>,
+    ) -> Result<Vec<flink_rs_core::TimeWindow>, WindowError> {
+        let Some(timestamp) = timestamp.filter(|timestamp| *timestamp != i64::MIN) else {
+            return Err(WindowError::MissingTimestamp);
+        };
+        let end = timestamp
+            .checked_add(10)
+            .ok_or(WindowError::ArithmeticOverflow)?;
+        Ok(vec![flink_rs_core::TimeWindow::new(timestamp, end)?])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+
+    fn merge_window(
+        &self,
+        candidate: flink_rs_core::TimeWindow,
+        existing: flink_rs_core::TimeWindow,
+    ) -> Option<flink_rs_core::TimeWindow> {
+        let starts_backdated_merge = candidate.start() == 30 && existing.start() == 10;
+        let includes_next_existing_window = candidate.start() == 0 && existing.start() == 20;
+        (starts_backdated_merge || includes_next_existing_window)
+            .then(|| flink_rs_core::TimeWindow::new(0, 2).unwrap())
+    }
+}
+
+struct BackdatingProcessingTimeMergingAssigner;
+
+impl WindowAssigner<(char, i32)> for BackdatingProcessingTimeMergingAssigner {
+    fn time_domain(&self) -> WindowTimeDomain {
+        WindowTimeDomain::ProcessingTime
+    }
+
+    fn assign_windows_at(
+        &self,
+        _value: &(char, i32),
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        _stagger_processing_time: i64,
+        _stagger: flink_rs_streaming::WindowStagger,
+        _random_sample: u64,
+    ) -> Result<Vec<flink_rs_core::TimeWindow>, WindowError> {
+        let end = current_processing_time
+            .checked_add(1_000_000)
+            .ok_or(WindowError::ArithmeticOverflow)?;
+        Ok(vec![flink_rs_core::TimeWindow::new(
+            current_processing_time,
+            end,
+        )?])
+    }
+
+    fn is_merging(&self) -> bool {
+        true
+    }
+
+    fn merge_window(
+        &self,
+        _candidate: flink_rs_core::TimeWindow,
+        _existing: flink_rs_core::TimeWindow,
+    ) -> Option<flink_rs_core::TimeWindow> {
+        Some(flink_rs_core::TimeWindow::new(i64::MIN, i64::MIN + 1).unwrap())
+    }
+}
+
+impl ProcessingTimeWindowAssigner<(char, i32)> for BackdatingProcessingTimeMergingAssigner {}
 
 impl WindowTrigger<(char, i32)> for EveryTwoElements {
     fn on_element(
@@ -5792,6 +5866,65 @@ fn custom_window_assigner_controls_its_pairwise_merge_policy() {
     assert_eq!(
         collected.values().unwrap(),
         vec![StreamRecord::with_timestamp(('x', 3), 4)]
+    );
+}
+
+#[test]
+fn custom_window_merging_rejects_a_result_that_is_already_late() {
+    let environment = ExecutionEnvironment::new();
+    let window = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 10)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 20)),
+            StreamElement::Watermark(Watermark::new(15)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 30)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(BackdatingMergingAssigner)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = window.node_id();
+    window.collect();
+
+    let execution_result = environment.execute();
+    assert!(
+        matches!(
+            execution_result.as_ref(),
+            Err(ExecutionError::OperatorFailed {
+                node_id,
+                stage: OperatorStage::Process,
+                record_index: Some(2),
+                message,
+                ..
+            }) if *node_id == window_node && message.contains("merged event-time window")
+        ),
+        "unexpected result: {execution_result:?}"
+    );
+}
+
+#[test]
+fn custom_processing_time_window_merging_rejects_a_result_that_is_expired() {
+    let environment = ExecutionEnvironment::new();
+    let window = environment
+        .from_collection([('x', 1), ('x', 2)])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(BackdatingProcessingTimeMergingAssigner)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let window_node = window.node_id();
+    window.collect();
+
+    let execution_result = environment.execute();
+    assert!(
+        matches!(
+            execution_result.as_ref(),
+            Err(ExecutionError::OperatorFailed {
+                node_id,
+                stage: OperatorStage::Process,
+                record_index: Some(1),
+                message,
+                ..
+            }) if *node_id == window_node && message.contains("merged processing-time window")
+        ),
+        "unexpected result: {execution_result:?}"
     );
 }
 

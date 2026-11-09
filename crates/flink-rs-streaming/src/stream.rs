@@ -2742,7 +2742,10 @@ pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
     /// The runtime checks existing windows in start/end order and repeats the
     /// scan when a merge expands the candidate. Merging assigners can override
     /// this method to define a custom policy. By default, overlapping or
-    /// boundary-adjacent windows merge into their covering window.
+    /// boundary-adjacent windows merge into their covering window. When the
+    /// assigned window is still active, merging it into a window whose cleanup
+    /// time has passed is rejected as an operator error. Already-late assigned
+    /// windows continue through the late-data path.
     fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
         candidate
             .intersects(existing)
@@ -2788,6 +2791,8 @@ pub trait WindowAssigner<T>: Send + Sync + 'static {
     }
 
     /// Returns the result of merging `candidate` with `existing`, if supported.
+    /// When the assigned window is still active, merging it into a window
+    /// whose cleanup time has passed is rejected as an operator error.
     fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
         candidate
             .intersects(existing)
@@ -4376,12 +4381,34 @@ where
                                         WindowTimeDomain::EventTime => current_watermark,
                                         WindowTimeDomain::ProcessingTime => current_processing_time,
                                     };
-                                    if window_cleanup_time(
+                                    let cleanup_time = window_cleanup_time(
                                         merged_window,
                                         allowed_lateness,
                                         time_domain,
-                                    ) <= current_time
-                                    {
+                                    );
+                                    if cleanup_time <= current_time {
+                                        if assigner.is_merging()
+                                            && !merged_windows.is_empty()
+                                            && window_cleanup_time(
+                                                window,
+                                                allowed_lateness,
+                                                time_domain,
+                                            ) > current_time
+                                        {
+                                            let message = match time_domain {
+                                                WindowTimeDomain::EventTime => format!(
+                                                    "merged event-time window {merged_window:?} has cleanup time {cleanup_time}, which is not after current watermark {current_time}"
+                                                ),
+                                                WindowTimeDomain::ProcessingTime => format!(
+                                                    "merged processing-time window {merged_window:?} has cleanup time {cleanup_time}, which is not after current processing time {current_time}"
+                                                ),
+                                            };
+                                            return Err(BatchError {
+                                                record_index: Some(record_index),
+                                                message,
+                                            });
+                                        }
+
                                         // A late element does not merge into existing sessions. Keep
                                         // their state and timers intact, and let the late-data path
                                         // below account for the skipped record.
