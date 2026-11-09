@@ -316,10 +316,37 @@ type PollingCounters = HashMap<StreamNodeId, PollingNodeCounters>;
 // Bound blocking so other sources and processing-time timers get regular turns.
 const MULTI_SOURCE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-struct PollingSourceState {
+enum IncrementalSource {
+    Polling(Box<dyn RuntimePollingSource>),
+    Bounded {
+        events: Vec<RuntimeEvent>,
+        next_event: usize,
+    },
+}
+
+impl IncrementalSource {
+    fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String> {
+        match self {
+            Self::Polling(source) => source.poll_next(max_wait),
+            Self::Bounded { events, next_event } => {
+                let Some(event) = events.get(*next_event) else {
+                    return Ok(RuntimeSourcePoll::Finished);
+                };
+                *next_event += 1;
+                Ok(RuntimeSourcePoll::Event(event.clone()))
+            }
+        }
+    }
+
+    fn needs_runtime_completion(&self) -> bool {
+        matches!(self, Self::Polling(_))
+    }
+}
+
+struct IncrementalSourceState {
     node_id: StreamNodeId,
     order_index: usize,
-    source: Box<dyn RuntimePollingSource>,
+    source: IncrementalSource,
     status: WatermarkStatus,
     finished: bool,
 }
@@ -346,10 +373,20 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
     let mut union_states = HashMap::<StreamNodeId, UnionEventMerger>::new();
     for (order_index, node_id) in order.iter().enumerate() {
         let node = graph.nodes.get(node_id).expect("validated graph node");
-        if let Operator::PollingSource(factory) = &node.operator {
-            let factory = Arc::clone(factory);
-            let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-            sources.push(PollingSourceState {
+        let source = match &node.operator {
+            Operator::Source(factory) => Some(IncrementalSource::Bounded {
+                events: run_source(node, factory)?,
+                next_event: 0,
+            }),
+            Operator::PollingSource(factory) => {
+                let factory = Arc::clone(factory);
+                let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+                Some(IncrementalSource::Polling(source))
+            }
+            _ => None,
+        };
+        if let Some(source) = source {
+            sources.push(IncrementalSourceState {
                 node_id: *node_id,
                 order_index,
                 source,
@@ -390,7 +427,7 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                 let node = graph
                     .nodes
                     .get(&source.node_id)
-                    .expect("validated polling source node");
+                    .expect("validated incremental source node");
                 let result = callback(node, OperatorStage::Process, None, || {
                     source.source.poll_next(max_wait)
                 })?;
@@ -458,7 +495,9 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                     )?;
                 }
                 RuntimeSourcePoll::Finished => {
-                    if sources[source_index].status.is_idle() {
+                    if sources[source_index].source.needs_runtime_completion()
+                        && sources[source_index].status.is_idle()
+                    {
                         process_polling_output(
                             OperatorOutput::main(vec![RuntimeEvent::WatermarkStatus(
                                 WatermarkStatus::Active,
@@ -471,17 +510,19 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                             &mut counters,
                         )?;
                     }
-                    process_polling_output(
-                        OperatorOutput::main(vec![RuntimeEvent::Watermark(
-                            flink_rs_core::Watermark::MAX,
-                        )]),
-                        source_order_index,
-                        &order,
-                        &graph.nodes,
-                        &mut operators,
-                        &mut union_states,
-                        &mut counters,
-                    )?;
+                    if sources[source_index].source.needs_runtime_completion() {
+                        process_polling_output(
+                            OperatorOutput::main(vec![RuntimeEvent::Watermark(
+                                flink_rs_core::Watermark::MAX,
+                            )]),
+                            source_order_index,
+                            &order,
+                            &graph.nodes,
+                            &mut operators,
+                            &mut union_states,
+                            &mut counters,
+                        )?;
+                    }
 
                     sources[source_index].finished = true;
                     if !sources.iter().all(|source| source.finished) {
@@ -585,6 +626,7 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
     }
 
     let mut source_count = 0;
+    let mut polling_source_count = 0;
     let mut sink_count = 0;
     for node_id in order {
         let node = graph
@@ -593,6 +635,11 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
             .expect("plan references present nodes");
         let supported = match &node.operator {
             Operator::PollingSource(_) => {
+                source_count += 1;
+                polling_source_count += 1;
+                node.parents.is_empty()
+            }
+            Operator::Source(_) => {
                 source_count += 1;
                 node.parents.is_empty()
             }
@@ -607,14 +654,13 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
                 sink_count += 1;
                 node.parents.len() == 1
             }
-            Operator::Source(_) => false,
         };
         if !supported {
             return Err(unsupported_polling_graph());
         }
     }
 
-    if source_count == 0 || sink_count == 0 {
+    if source_count == 0 || polling_source_count == 0 || sink_count == 0 {
         return Err(unsupported_polling_graph());
     }
 
@@ -623,12 +669,12 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
 
 fn unsupported_polling_graph() -> ExecutionError {
     ExecutionError::UnsupportedPollingGraph {
-        reason: "polling execution requires one or more polling sources and single-input transforms; bounded sources are not supported yet",
+        reason: "polling execution requires a polling source and supported source, transform, union, and sink nodes",
     }
 }
 
 fn poll_multi_source(
-    sources: &mut [PollingSourceState],
+    sources: &mut [IncrementalSourceState],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
     max_wait: Option<Duration>,
     next_source_index: &mut usize,
@@ -641,7 +687,7 @@ fn poll_multi_source(
         let source = &mut sources[source_index];
         let node = nodes
             .get(&source.node_id)
-            .expect("validated polling source node");
+            .expect("validated incremental source node");
         let result = callback(node, OperatorStage::Process, None, || {
             source.source.poll_next(Some(Duration::ZERO))
         })?;
@@ -655,14 +701,14 @@ fn poll_multi_source(
     let source_index = (0..sources.len())
         .map(|offset| (*next_source_index + offset) % sources.len())
         .find(|index| !sources[*index].finished)
-        .expect("at least one polling source is still active");
+        .expect("at least one source is still active");
     let wait = max_wait
         .unwrap_or(MULTI_SOURCE_POLL_INTERVAL)
         .min(MULTI_SOURCE_POLL_INTERVAL);
     let source = &mut sources[source_index];
     let node = nodes
         .get(&source.node_id)
-        .expect("validated polling source node");
+        .expect("validated incremental source node");
     let result = callback(node, OperatorStage::Process, None, || {
         source.source.poll_next(Some(wait))
     })?;

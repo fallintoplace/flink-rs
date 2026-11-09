@@ -42,8 +42,8 @@ behavior, not just a similarly named API.
       backlog combination; keyed windows, session merging, and tagged side outputs
 - [ ] Physical key partitioning, network side-output routing, rich transforms,
       value serializers, and task-edge copy semantics
-- [x] Incremental input processing for polling sources, including unions,
-      keyed and window reductions, and tagged side outputs
+- [x] Incremental input processing for mixed bounded and polling sources,
+      including unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel
       mailbox scheduling
 - [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics

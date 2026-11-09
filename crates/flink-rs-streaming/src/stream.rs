@@ -85,7 +85,7 @@ where
     }
 }
 
-/// Builds typed stream graphs and executes them with the bounded local runtime.
+/// Builds typed stream graphs and executes them with the local runtime.
 #[derive(Clone)]
 pub struct ExecutionEnvironment {
     graph: Arc<Mutex<GraphBuilder>>,
@@ -187,18 +187,17 @@ impl ExecutionEnvironment {
         self.add_collection_source(events)
     }
 
-    /// Creates a bounded source that can wait between stream elements.
+    /// Creates a polling source that can wait between stream elements.
     ///
     /// When the source returns `Pending`, window processing-time timers advance
     /// during the requested wait. When it returns `Finished`, the runtime
     /// reactivates an idle source and emits the final `MAX` watermark. Each
     /// execution creates a new source with `source_factory`.
     ///
-    /// Polling execution supports one or more polling sources, unions,
-    /// single-input transforms, and one or more sinks. Paths can include `map`,
-    /// `flat_map`, `filter`, `key_by`, keyed reductions, event-time window
-    /// reductions, and tagged side outputs. Bounded sources are not supported
-    /// yet.
+    /// Polling execution supports one or more polling sources, bounded sources,
+    /// unions, single-input transforms, and one or more sinks. Paths can include
+    /// `map`, `flat_map`, `filter`, `key_by`, keyed reductions, event-time window
+    /// reductions, and tagged side outputs.
     pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
     where
         T: Send + Sync + 'static,
@@ -324,7 +323,10 @@ impl ExecutionEnvironment {
         Ok(graph.plan)
     }
 
-    /// Executes every sink-reachable operator once over its bounded inputs.
+    /// Executes the sink-reachable graph with the local runtime.
+    ///
+    /// Bounded sources are drained alongside polling sources. Polling sources
+    /// are polled until they report that they have finished.
     pub fn execute(&self) -> Result<ExecutionReport, ExecutionError> {
         let _execution_guard = self.try_lock_execution()?;
         let graph = self.lock_graph().executable_graph()?;

@@ -3333,19 +3333,107 @@ fn polling_source_failure_reports_the_failing_source_node() {
 }
 
 #[test]
-fn polling_graph_still_rejects_bounded_source_inputs() {
+fn polling_graph_round_robins_bounded_and_polling_sources() {
     let environment = ExecutionEnvironment::new();
-    let source =
-        ScriptedPollingSource::<i32>::new([PollingAction::Finished], Arc::new(AtomicI64::new(0)));
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(10))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::new(20))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let bounded = environment.from_collection([1]);
+    let polling = environment.from_polling_source(move || source_factory.clone());
+    let bounded_node = bounded.node_id();
+    let polling_node = polling.node_id();
+    let collected = bounded.union([polling]).unwrap().collect();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![1, 10, 20]);
+    assert_eq!(report.metrics_for(bounded_node).unwrap().records_out(), 1);
+    assert_eq!(report.metrics_for(polling_node).unwrap().records_out(), 2);
+}
+
+#[test]
+fn bounded_source_completion_does_not_hold_back_polling_window_watermarks() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::PendingAfterWait,
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
     let source_factory = source.clone();
     let polling = environment.from_polling_source(move || source_factory.clone());
-    let bounded = environment.from_collection([1]);
-    polling.union([bounded]).unwrap().collect();
+    let bounded = environment.from_elements([
+        StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+        StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+    ]);
+    let windowed = polling
+        .union([bounded])
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let collected = windowed.collect_records();
 
-    assert!(matches!(
-        environment.execute(),
-        Err(ExecutionError::UnsupportedPollingGraph { reason }) if reason.contains("bounded sources")
-    ));
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 9)]
+    );
+}
+
+#[test]
+fn subpartitioned_bounded_source_runs_with_a_polling_source() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::PendingAfterWait,
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(
+                ('x', 2),
+                2,
+            ))),
+            PollingAction::Event(StreamElement::Watermark(Watermark::new(9))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let polling = environment.from_polling_source(move || source_factory.clone());
+    let bounded = environment
+        .from_subpartitioned_elements(
+            vec![2, 7],
+            [(
+                2,
+                StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            )],
+        )
+        .unwrap();
+    let windowed = polling
+        .union([bounded])
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let collected = windowed.collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 3), 9)]
+    );
 }
 
 #[test]
