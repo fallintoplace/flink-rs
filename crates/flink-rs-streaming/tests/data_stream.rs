@@ -3148,6 +3148,64 @@ fn keyed_reduce_emits_the_running_value_for_each_key() {
     );
 }
 
+#[test]
+fn keyed_min_by_keeps_the_first_value_on_ties_per_key() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 5, "high"), 10),
+            StreamRecord::with_timestamp(('b', 4, "other"), 20),
+            StreamRecord::with_timestamp(('a', 2, "first min"), 30),
+            StreamRecord::with_timestamp(('a', 2, "second min"), 40),
+            StreamRecord::with_timestamp(('b', 3, "lower"), 50),
+        ])
+        .key_by(|(key, _, _)| *key)
+        .min_by(|(_, value, _)| *value, true)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 5, "high"), 10),
+            StreamRecord::with_timestamp(('b', 4, "other"), 20),
+            StreamRecord::with_timestamp(('a', 2, "first min"), 30),
+            StreamRecord::with_timestamp(('a', 2, "first min"), 40),
+            StreamRecord::with_timestamp(('b', 3, "lower"), 50),
+        ]
+    );
+}
+
+#[test]
+fn keyed_max_by_keeps_the_last_value_on_ties_per_key() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 1, "low"), 10),
+            StreamRecord::with_timestamp(('b', 4, "other"), 20),
+            StreamRecord::with_timestamp(('a', 7, "first max"), 30),
+            StreamRecord::with_timestamp(('a', 7, "last max"), 40),
+            StreamRecord::with_timestamp(('b', 2, "lower"), 50),
+        ])
+        .key_by(|(key, _, _)| *key)
+        .max_by(|(_, value, _)| *value, false)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1, "low"), 10),
+            StreamRecord::with_timestamp(('b', 4, "other"), 20),
+            StreamRecord::with_timestamp(('a', 7, "first max"), 30),
+            StreamRecord::with_timestamp(('a', 7, "last max"), 40),
+            StreamRecord::with_timestamp(('b', 4, "other"), 50),
+        ]
+    );
+}
+
 #[derive(Default)]
 struct AverageAccumulator {
     key: Option<char>,

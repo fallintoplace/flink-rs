@@ -17,9 +17,9 @@ semantics, with checked errors at integer boundaries.
 `flink-rs-streaming` provides typed bounded collection and event sources,
 rich bounded sources, polling sources, `map`, `try_map`, `flat_map`,
 `try_flat_map`, `filter`,
-`try_filter`, `key_by`, per-key and window `reduce`, window `aggregate` and
-`try_aggregate`, `union`, sinks, a validated execution plan, and a synchronous
-local executor. Use
+`try_filter`, `key_by`, per-key `reduce`, `min_by`, and `max_by`, window
+`reduce`, window `aggregate` and `try_aggregate`, `union`, sinks, a validated
+execution plan, and a synchronous local executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
 watermarks, and idle/active status changes.
 Bounded sources reactivate before completion and emit a final `MAX` watermark.

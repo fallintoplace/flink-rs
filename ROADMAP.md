@@ -39,7 +39,8 @@ behavior, not just a similarly named API.
       flat-map, try-flat-map, filter, try-filter, union, and sinks
 - [x] Validated sink-reachable stream graph and deterministic execution plan
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
-- [x] Local key selection and per-key reductions that emit on each input
+- [x] Local key selection, per-key reductions, and first/last-tie min/max
+      selection that emit on each input
 - [x] Watermark/status, latency-marker, and record-attribute propagation
       through transforms; round-robin unions with watermark alignment and
       backlog combination; keyed windows, session merging, and tagged side outputs

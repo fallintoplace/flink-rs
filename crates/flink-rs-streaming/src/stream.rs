@@ -2211,6 +2211,48 @@ where
         self.stream.stream_for_node(node_id)
     }
 
+    /// Emits the current minimum value for each key after every input.
+    ///
+    /// `first` keeps the earlier value when selected values compare equal;
+    /// otherwise the latest value wins ties. The input value must be cloneable
+    /// because the selected value is emitted as the keyed aggregate.
+    pub fn min_by<F, Order>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        T: Clone,
+        Order: Ord,
+        F: Fn(&T) -> Order + Send + Sync + 'static,
+    {
+        self.reduce(move |previous, current| {
+            let ordering = selector(current).cmp(&selector(previous));
+            if ordering.is_lt() || (ordering.is_eq() && !first) {
+                current.clone()
+            } else {
+                previous.clone()
+            }
+        })
+    }
+
+    /// Emits the current maximum value for each key after every input.
+    ///
+    /// `first` keeps the earlier value when selected values compare equal;
+    /// otherwise the latest value wins ties. The input value must be cloneable
+    /// because the selected value is emitted as the keyed aggregate.
+    pub fn max_by<F, Order>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        T: Clone,
+        Order: Ord,
+        F: Fn(&T) -> Order + Send + Sync + 'static,
+    {
+        self.reduce(move |previous, current| {
+            let ordering = selector(current).cmp(&selector(previous));
+            if ordering.is_gt() || (ordering.is_eq() && !first) {
+                current.clone()
+            } else {
+                previous.clone()
+            }
+        })
+    }
+
     /// Groups keyed records into event-time windows.
     pub fn window<A>(&self, assigner: A) -> WindowedStream<K, T, A>
     where
