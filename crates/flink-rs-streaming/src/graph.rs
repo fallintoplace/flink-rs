@@ -83,9 +83,15 @@ pub(crate) struct IncrementalOutput {
 }
 
 pub(crate) trait IncrementalOperator: Send {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError>;
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError>;
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError>;
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn current_processing_time(&self) -> i64;
     fn next_processing_time_timer(&self) -> Option<i64>;
 }
@@ -156,6 +162,9 @@ pub(crate) enum Operator {
     Map(MapFn),
     FlatMap(FlatMapFn),
     Filter(FilterFn),
+    RichMap(IncrementalFactoryFn),
+    RichFlatMap(IncrementalFactoryFn),
+    RichFilter(IncrementalFactoryFn),
     Reduce(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
@@ -622,6 +631,57 @@ impl GraphBuilder {
         })
     }
 
+    pub(crate) fn add_rich_map<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        map: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "RichMap".to_owned(),
+            kind: StreamNodeKind::Map,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::RichMap(map),
+        })
+    }
+
+    pub(crate) fn add_rich_flat_map<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        flat_map: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "RichFlatMap".to_owned(),
+            kind: StreamNodeKind::FlatMap,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::RichFlatMap(flat_map),
+        })
+    }
+
+    pub(crate) fn add_rich_filter<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        filter: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "RichFilter".to_owned(),
+            kind: StreamNodeKind::Filter,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<T>()],
+            output_type_id: Some(TypeId::of::<T>()),
+            input_types: vec![type_name::<T>()],
+            output_type: Some(type_name::<T>()),
+            operator: Operator::RichFilter(filter),
+        })
+    }
+
     pub(crate) fn add_key_by<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
@@ -924,8 +984,11 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
         (StreamNodeKind::Source, Operator::Source(_))
             | (StreamNodeKind::Source, Operator::PollingSource(_))
             | (StreamNodeKind::Map, Operator::Map(_))
+            | (StreamNodeKind::Map, Operator::RichMap(_))
             | (StreamNodeKind::FlatMap, Operator::FlatMap(_))
+            | (StreamNodeKind::FlatMap, Operator::RichFlatMap(_))
             | (StreamNodeKind::Filter, Operator::Filter(_))
+            | (StreamNodeKind::Filter, Operator::RichFilter(_))
             | (StreamNodeKind::KeyBy, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))

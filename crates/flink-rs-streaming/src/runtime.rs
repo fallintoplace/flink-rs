@@ -294,10 +294,11 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
             Operator::Filter(predicate) => {
                 OperatorOutput::main(run_filter(node, &input_outputs[0].main, predicate)?)
             }
-            Operator::Reduce(reducer) => {
-                run_incremental_batch(node, &input_outputs[0].main, reducer)?
-            }
-            Operator::WindowReduce(reducer) => {
+            Operator::Reduce(reducer)
+            | Operator::WindowReduce(reducer)
+            | Operator::RichMap(reducer)
+            | Operator::RichFlatMap(reducer)
+            | Operator::RichFilter(reducer) => {
                 run_incremental_batch(node, &input_outputs[0].main, reducer)?
             }
             Operator::SideOutput(tag_id) => {
@@ -433,9 +434,11 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
                 union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
             }
             let factory = match &node.operator {
-                Operator::Reduce(factory) | Operator::WindowReduce(factory) => {
-                    Some(Arc::clone(factory))
-                }
+                Operator::Reduce(factory)
+                | Operator::WindowReduce(factory)
+                | Operator::RichMap(factory)
+                | Operator::RichFlatMap(factory)
+                | Operator::RichFilter(factory) => Some(Arc::clone(factory)),
                 _ => None,
             };
             if let Some(factory) = factory {
@@ -451,9 +454,22 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
             close_polling_sources(&mut sources, &graph.nodes),
         ));
     }
+    let opened_operators = match open_polling_operators(&order, &mut operators, &graph.nodes) {
+        Ok(opened_operators) => opened_operators,
+        Err(error) => {
+            return Err(combine_failures(
+                error,
+                close_polling_sources(&mut sources, &graph.nodes),
+            ));
+        }
+    };
     let opened_sinks = match open_polling_sinks(&sink_ids, &graph.nodes) {
         Ok(opened_sinks) => opened_sinks,
         Err(error) => {
+            let error = combine_failures(
+                error,
+                close_polling_operators(&opened_operators, &mut operators, &graph.nodes),
+            );
             return Err(combine_failures(
                 error,
                 close_polling_sources(&mut sources, &graph.nodes),
@@ -605,6 +621,10 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
 
     let execution =
         with_cleanup_failures(execution, close_polling_sinks(&opened_sinks, &graph.nodes));
+    let execution = with_cleanup_failures(
+        execution,
+        close_polling_operators(&opened_operators, &mut operators, &graph.nodes),
+    );
     let counters =
         with_cleanup_failures(execution, close_polling_sources(&mut sources, &graph.nodes))?;
     let metrics = order
@@ -633,6 +653,51 @@ fn close_polling_sources(
     let mut errors = Vec::new();
     for source in sources {
         if let Err(error) = close_polling_source(source, nodes) {
+            errors.push(error);
+        }
+    }
+    errors
+}
+
+fn open_polling_operators(
+    order: &[StreamNodeId],
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Result<Vec<StreamNodeId>, ExecutionError> {
+    let mut opened = Vec::new();
+    for node_id in order {
+        let Some(operator) = operators.get_mut(node_id) else {
+            continue;
+        };
+        let node = nodes
+            .get(node_id)
+            .expect("validated stateful operator node");
+        let open_result = callback(node, OperatorStage::Open, None, || operator.open());
+        if let Err(error) = open_result {
+            return Err(combine_failures(
+                error,
+                close_polling_operators(&opened, operators, nodes),
+            ));
+        }
+        opened.push(*node_id);
+    }
+    Ok(opened)
+}
+
+fn close_polling_operators(
+    opened: &[StreamNodeId],
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Vec<ExecutionError> {
+    let mut errors = Vec::new();
+    for node_id in opened.iter().rev() {
+        let node = nodes
+            .get(node_id)
+            .expect("validated stateful operator node");
+        let operator = operators
+            .get_mut(node_id)
+            .expect("opened stateful operator is still initialized");
+        if let Err(error) = callback(node, OperatorStage::Close, None, || operator.close()) {
             errors.push(error);
         }
     }
@@ -761,6 +826,9 @@ fn polling_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>, Exe
             Operator::Map(_)
             | Operator::FlatMap(_)
             | Operator::Filter(_)
+            | Operator::RichMap(_)
+            | Operator::RichFlatMap(_)
+            | Operator::RichFilter(_)
             | Operator::Reduce(_)
             | Operator::WindowReduce(_)
             | Operator::SideOutput(_) => node.parents.len() == 1,
@@ -979,16 +1047,28 @@ fn process_polling_output(
             Operator::Map(mapper) => run_polling_map(node, &events, mapper, counters)?,
             Operator::FlatMap(mapper) => run_polling_flat_map(node, &events, mapper, counters)?,
             Operator::Filter(predicate) => run_polling_filter(node, &events, predicate, counters)?,
-            Operator::Reduce(_) | Operator::WindowReduce(_) => {
+            Operator::Reduce(_)
+            | Operator::WindowReduce(_)
+            | Operator::RichMap(_)
+            | Operator::RichFlatMap(_)
+            | Operator::RichFilter(_) => {
                 let input_records = record_count(&events);
-                add_polling_records_in(counters, *node_id, input_records)?;
+                let mut record_index = add_polling_records_in(counters, *node_id, input_records)?;
                 let operator = operators
                     .get_mut(node_id)
                     .expect("stateful operator factory was initialized");
                 let mut output = OperatorOutput::default();
                 for event in &events {
-                    let next = run_incremental_call(node, || operator.process_event(event))?;
+                    let is_record = matches!(event, RuntimeEvent::Record(_));
+                    let next = run_incremental_call_with_record_index(
+                        node,
+                        is_record.then_some(record_index),
+                        || operator.process_event(event),
+                    )?;
                     append_operator_output(&mut output, next.output);
+                    if is_record {
+                        record_index += 1;
+                    }
                 }
                 output
             }
@@ -1187,10 +1267,18 @@ fn run_incremental_call(
     node: &OperatorNode,
     operation: impl FnOnce() -> Result<crate::graph::IncrementalOutput, BatchError>,
 ) -> Result<crate::graph::IncrementalOutput, ExecutionError> {
+    run_incremental_call_with_record_index(node, None, operation)
+}
+
+fn run_incremental_call_with_record_index(
+    node: &OperatorNode,
+    record_index: Option<usize>,
+    operation: impl FnOnce() -> Result<crate::graph::IncrementalOutput, BatchError>,
+) -> Result<crate::graph::IncrementalOutput, ExecutionError> {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(operator_failure(node, error.record_index, error.message)),
-        Err(payload) => Err(operator_failure(node, None, panic_message(payload))),
+        Err(payload) => Err(operator_failure(node, record_index, panic_message(payload))),
     }
 }
 
@@ -1293,31 +1381,33 @@ fn run_incremental_batch(
     input: &[RuntimeEvent],
     factory: &IncrementalFactoryFn,
 ) -> Result<OperatorOutput, ExecutionError> {
-    match catch_unwind(AssertUnwindSafe(|| {
-        let mut operation = factory();
+    let mut operation = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+    callback(node, OperatorStage::Open, None, || operation.open())?;
+
+    let execution = (|| {
         let mut output = OperatorOutput::default();
+        let mut record_index = 0;
         for event in input {
-            append_operator_output(&mut output, operation.process_event(event)?.output);
+            let is_record = matches!(event, RuntimeEvent::Record(_));
+            let next = run_incremental_call_with_record_index(
+                node,
+                is_record.then_some(record_index),
+                || operation.process_event(event),
+            )?;
+            append_operator_output(&mut output, next.output);
+            if is_record {
+                record_index += 1;
+            }
         }
-        append_operator_output(&mut output, operation.finish()?.output);
-        Ok::<_, crate::graph::BatchError>(output)
-    })) {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(ExecutionError::OperatorFailed {
-            node_id: node.descriptor.id,
-            operator: node.descriptor.name.clone(),
-            stage: OperatorStage::Process,
-            record_index: error.record_index,
-            message: error.message,
-        }),
-        Err(payload) => Err(ExecutionError::OperatorFailed {
-            node_id: node.descriptor.id,
-            operator: node.descriptor.name.clone(),
-            stage: OperatorStage::Process,
-            record_index: None,
-            message: panic_message(payload),
-        }),
-    }
+        let finished = run_incremental_call(node, || operation.finish())?;
+        append_operator_output(&mut output, finished.output);
+        Ok(output)
+    })();
+    let close_errors = callback(node, OperatorStage::Close, None, || operation.close())
+        .err()
+        .into_iter()
+        .collect();
+    with_cleanup_failures(execution, close_errors)
 }
 
 fn append_operator_output(target: &mut OperatorOutput, mut next: OperatorOutput) {

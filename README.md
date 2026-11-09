@@ -24,6 +24,9 @@ Bounded sources reactivate before completion and emit a final `MAX` watermark.
 Use `from_subpartitioned_elements` when one bounded input channel carries
 multiple physical subpartitions; pair each element with its subpartition index
 so the runtime can combine their watermarks before forwarding them.
+The `map_rich`, `flat_map_rich`, and `filter_rich` variants accept a factory
+that creates fresh mutable function state for each execution. Their `open` and
+`close` hooks run once around record processing in bounded and polling graphs.
 Transformations preserve control events and record timestamps; unions merge
 inputs in round-robin order, advance watermarks across active inputs, and combine
 backlog attributes so any backlogged input marks the output as backlogged.

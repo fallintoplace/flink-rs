@@ -40,8 +40,10 @@ behavior, not just a similarly named API.
 - [x] Watermark/status, latency-marker, and record-attribute propagation
       through transforms; round-robin unions with watermark alignment and
       backlog combination; keyed windows, session merging, and tagged side outputs
-- [ ] Physical key partitioning, network side-output routing, rich transforms,
-      value serializers, and task-edge copy semantics
+- [x] Stateful rich map, flat-map, and filter transforms with per-execution
+      open and close lifecycle hooks
+- [ ] Physical key partitioning, network side-output routing, rich source and
+      keyed operators, value serializers, and task-edge copy semantics
 - [x] Incremental input processing for mixed bounded and polling sources,
       including unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel

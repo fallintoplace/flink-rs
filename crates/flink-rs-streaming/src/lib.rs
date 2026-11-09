@@ -20,6 +20,7 @@ pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
     CollectionError, CollectionHandle, DataStream, DataStreamSink, DynamicEventTimeSessionWindows,
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, KeyedStream, OutputTag,
-    PollingSource, PollingSourcePoll, SinkFunction, StreamBuildError, TriggerContext,
-    TriggerResult, TriggerStateError, WindowConfigurationError, WindowTrigger, WindowedStream,
+    PollingSource, PollingSourcePoll, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
+    SinkFunction, StreamBuildError, TriggerContext, TriggerResult, TriggerStateError,
+    WindowConfigurationError, WindowTrigger, WindowedStream,
 };

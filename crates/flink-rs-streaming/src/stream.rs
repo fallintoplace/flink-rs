@@ -20,9 +20,9 @@ use flink_rs_core::{
 use crate::ExecutionPlan;
 use crate::graph::{
     BatchError, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder, IncrementalCommand,
-    IncrementalFactoryFn, IncrementalOutput, MapFn, OperatorOutput, PollingSourceFn, RuntimeEvent,
-    RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn,
-    SinkOpenFn, SourceFn, StreamNodeId,
+    IncrementalFactoryFn, IncrementalOperator, IncrementalOutput, MapFn, OperatorOutput,
+    PollingSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeSourcePoll,
+    SharedValue, SinkCloseFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId,
 };
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
@@ -37,6 +37,54 @@ pub enum PollingSourcePoll<T> {
     Pending,
     /// The polling source has completed.
     Finished,
+}
+
+/// A stateful one-to-one mapping function with per-execution lifecycle hooks.
+pub trait RichMapFunction<T, U>: Send + 'static {
+    /// Prepares this function before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Maps one input value to an output value.
+    fn map(&mut self, value: &T) -> Result<U, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A stateful zero-to-many mapping function with per-execution lifecycle hooks.
+pub trait RichFlatMapFunction<T, U>: Send + 'static {
+    /// Prepares this function before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Maps one input value to zero or more output values.
+    fn flat_map(&mut self, value: &T) -> Result<Vec<U>, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A stateful record predicate with per-execution lifecycle hooks.
+pub trait RichFilterFunction<T>: Send + 'static {
+    /// Prepares this function before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Returns whether the input value should be kept.
+    fn filter(&mut self, value: &T) -> Result<bool, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A source that can wait for new stream elements while processing-time timers advance.
@@ -837,6 +885,31 @@ where
         self.add_map(map)
     }
 
+    /// Maps each value with a stateful function and preserves its timestamp.
+    ///
+    /// `factory` creates a fresh function instance for every execution. The
+    /// runtime calls `open` once before records, then `close` after processing,
+    /// including when record processing fails.
+    pub fn map_rich<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichMapFunction<T, U>,
+    {
+        let map: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(RichMapOperator::<T, U, Function> {
+                function: factory(),
+                record_index: 0,
+                _types: PhantomData,
+            })
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_rich_map::<T, U>(self.node_id, map);
+        self.stream_for_node(node_id)
+    }
+
     /// Maps each input value to zero or more output values and preserves the
     /// input timestamp on every emitted record.
     pub fn flat_map<U, F, I>(&self, mapper: F) -> DataStream<U>
@@ -859,6 +932,31 @@ where
         self.stream_for_node(node_id)
     }
 
+    /// Maps values to zero or more outputs with a stateful function.
+    ///
+    /// `factory` creates a fresh function instance for every execution. Every
+    /// emitted record keeps the input timestamp. The runtime calls `open`
+    /// before processing and `close` after processing, including on failures.
+    pub fn flat_map_rich<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichFlatMapFunction<T, U>,
+    {
+        let flat_map: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(RichFlatMapOperator::<T, U, Function> {
+                function: factory(),
+                record_index: 0,
+                _types: PhantomData,
+            })
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_rich_flat_map::<T, U>(self.node_id, flat_map);
+        self.stream_for_node(node_id)
+    }
+
     /// Keeps values for which the predicate returns `true`.
     pub fn filter<F>(&self, predicate: F) -> DataStream<T>
     where
@@ -869,6 +967,30 @@ where
             .environment
             .lock_graph()
             .add_filter::<T>(self.node_id, filter);
+        self.stream_for_node(node_id)
+    }
+
+    /// Filters values with a stateful function that has per-execution lifecycle hooks.
+    ///
+    /// `factory` creates a fresh function instance for every execution. The
+    /// runtime calls `open` before processing and `close` after processing,
+    /// including on failures. Kept records retain their timestamp.
+    pub fn filter_rich<Factory, Function>(&self, factory: Factory) -> DataStream<T>
+    where
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichFilterFunction<T>,
+    {
+        let filter: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(RichFilterOperator::<T, Function> {
+                function: factory(),
+                record_index: 0,
+                _value_type: PhantomData,
+            })
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_rich_filter::<T>(self.node_id, filter);
         self.stream_for_node(node_id)
     }
 
@@ -1117,6 +1239,198 @@ fn typed_arc<T: Send + Sync + 'static>(record: &RuntimeRecord) -> Result<Arc<T>,
             type_name::<T>()
         )
     })
+}
+
+fn rich_output(events: Vec<RuntimeEvent>) -> IncrementalOutput {
+    IncrementalOutput {
+        output: OperatorOutput::main(events),
+        current_processing_time: i64::MIN,
+        next_processing_time_timer: None,
+    }
+}
+
+fn rich_input<T: 'static>(record: &RuntimeRecord, record_index: usize) -> Result<&T, BatchError> {
+    record
+        .value
+        .as_ref()
+        .downcast_ref::<T>()
+        .ok_or_else(|| BatchError {
+            record_index: Some(record_index),
+            message: format!(
+                "runtime value does not match expected type {}",
+                type_name::<T>()
+            ),
+        })
+}
+
+struct RichMapOperator<T, U, F> {
+    function: F,
+    record_index: usize,
+    _types: PhantomData<fn(&T) -> U>,
+}
+
+impl<T, U, F> IncrementalOperator for RichMapOperator<T, U, F>
+where
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: RichMapFunction<T, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let output = match event {
+            RuntimeEvent::Record(record) => {
+                let input = rich_input::<T>(record, self.record_index)?;
+                let value = self.function.map(input).map_err(|message| BatchError {
+                    record_index: Some(self.record_index),
+                    message,
+                })?;
+                self.record_index += 1;
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+            }
+            event => event.clone(),
+        };
+        Ok(rich_output(vec![output]))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}
+
+struct RichFlatMapOperator<T, U, F> {
+    function: F,
+    record_index: usize,
+    _types: PhantomData<fn(&T) -> U>,
+}
+
+impl<T, U, F> IncrementalOperator for RichFlatMapOperator<T, U, F>
+where
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: RichFlatMapFunction<T, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let output = match event {
+            RuntimeEvent::Record(record) => {
+                let input = rich_input::<T>(record, self.record_index)?;
+                let values = self
+                    .function
+                    .flat_map(input)
+                    .map_err(|message| BatchError {
+                        record_index: Some(self.record_index),
+                        message,
+                    })?;
+                self.record_index += 1;
+                values
+                    .into_iter()
+                    .map(|value| {
+                        RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+                    })
+                    .collect()
+            }
+            event => vec![event.clone()],
+        };
+        Ok(rich_output(output))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}
+
+struct RichFilterOperator<T, F> {
+    function: F,
+    record_index: usize,
+    _value_type: PhantomData<fn(&T)>,
+}
+
+impl<T, F> IncrementalOperator for RichFilterOperator<T, F>
+where
+    T: Send + Sync + 'static,
+    F: RichFilterFunction<T>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let output = match event {
+            RuntimeEvent::Record(record) => {
+                let input = rich_input::<T>(record, self.record_index)?;
+                let keep = self.function.filter(input).map_err(|message| BatchError {
+                    record_index: Some(self.record_index),
+                    message,
+                })?;
+                self.record_index += 1;
+                if keep {
+                    vec![event.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            event => vec![event.clone()],
+        };
+        Ok(rich_output(output))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
 }
 
 struct KeyedValue<K, T> {

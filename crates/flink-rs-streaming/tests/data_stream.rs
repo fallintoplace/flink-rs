@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use flink_rs_streaming::{
     EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment, ExecutionError,
-    GraphValidationError, OperatorStage, OutputTag, PollingSource, PollingSourcePoll, SinkFunction,
+    GraphValidationError, OperatorStage, OutputTag, PollingSource, PollingSourcePoll,
+    RichFilterFunction, RichFlatMapFunction, RichMapFunction, SinkFunction,
     SlidingEventTimeWindows, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord,
     TriggerContext, TriggerResult, TumblingEventTimeWindows, Watermark, WatermarkStatus,
     WindowConfigurationError, WindowError, WindowTrigger,
@@ -231,6 +232,74 @@ impl PollingSource<i32> for CloseTrackingPollingSource {
             Some(message) => Err(message.to_owned()),
             None => Ok(()),
         }
+    }
+}
+
+#[derive(Clone)]
+struct LifecycleRichMap {
+    calls: usize,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RichMapFunction<i32, i32> for LifecycleRichMap {
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("map.open");
+        Ok(())
+    }
+
+    fn map(&mut self, value: &i32) -> Result<i32, String> {
+        self.events.lock().unwrap().push("map.process");
+        self.calls += 1;
+        Ok(value + self.calls as i32)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("map.close");
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct DuplicateRichFlatMap {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RichFlatMapFunction<i32, i32> for DuplicateRichFlatMap {
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("flat_map.open");
+        Ok(())
+    }
+
+    fn flat_map(&mut self, value: &i32) -> Result<Vec<i32>, String> {
+        self.events.lock().unwrap().push("flat_map.process");
+        Ok(vec![*value, *value + 1])
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("flat_map.close");
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct EvenRichFilter {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RichFilterFunction<i32> for EvenRichFilter {
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("filter.open");
+        Ok(())
+    }
+
+    fn filter(&mut self, value: &i32) -> Result<bool, String> {
+        self.events.lock().unwrap().push("filter.process");
+        Ok(value % 2 == 0)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("filter.close");
+        Ok(())
     }
 }
 
@@ -711,6 +780,491 @@ fn bounded_source_map_filter_flat_map_and_collect_run_in_order() {
             .collect::<Vec<_>>(),
         vec![(0, 4), (4, 4), (4, 2), (2, 4), (4, 0)]
     );
+}
+
+#[test]
+fn rich_map_has_per_execution_state_and_lifecycle() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let collected = environment
+        .from_collection([10, 20])
+        .map_rich(move || LifecycleRichMap {
+            calls: 0,
+            events: Arc::clone(&factory_events),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![11, 22]);
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![11, 22]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "map.open",
+            "map.process",
+            "map.process",
+            "map.close",
+            "map.open",
+            "map.process",
+            "map.process",
+            "map.close",
+        ]
+    );
+}
+
+#[test]
+fn rich_transforms_process_bounded_records_with_lifecycle_hooks() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let map_events = Arc::clone(&events);
+    let flat_map_events = Arc::clone(&events);
+    let filter_events = Arc::clone(&events);
+    let collected = environment
+        .from_collection([1, 2])
+        .map_rich(move || LifecycleRichMap {
+            calls: 0,
+            events: Arc::clone(&map_events),
+        })
+        .flat_map_rich(move || DuplicateRichFlatMap {
+            events: Arc::clone(&flat_map_events),
+        })
+        .filter_rich(move || EvenRichFilter {
+            events: Arc::clone(&filter_events),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![2, 4]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "map.open",
+            "map.process",
+            "map.process",
+            "map.close",
+            "flat_map.open",
+            "flat_map.process",
+            "flat_map.process",
+            "flat_map.close",
+            "filter.open",
+            "filter.process",
+            "filter.process",
+            "filter.process",
+            "filter.process",
+            "filter.close",
+        ]
+    );
+}
+
+#[test]
+fn rich_transforms_preserve_polling_records_and_close_in_reverse_order() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(1, 10))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(2, 20))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let map_events = Arc::clone(&events);
+    let flat_map_events = Arc::clone(&events);
+    let filter_events = Arc::clone(&events);
+    let transformed = environment
+        .from_polling_source(move || source_factory.clone())
+        .map_rich(move || LifecycleRichMap {
+            calls: 0,
+            events: Arc::clone(&map_events),
+        })
+        .flat_map_rich(move || DuplicateRichFlatMap {
+            events: Arc::clone(&flat_map_events),
+        })
+        .filter_rich(move || EvenRichFilter {
+            events: Arc::clone(&filter_events),
+        });
+    let collected = transformed.collect_records();
+    let windowed = transformed
+        .key_by(|_| "all")
+        .window(TumblingEventTimeWindows::new(100, 0).unwrap())
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 10),
+            StreamRecord::with_timestamp(4, 20),
+        ]
+    );
+    assert_eq!(
+        windowed.values().unwrap(),
+        vec![StreamRecord::with_timestamp(6, 99)]
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "map.open",
+            "flat_map.open",
+            "filter.open",
+            "map.process",
+            "flat_map.process",
+            "filter.process",
+            "filter.process",
+            "map.process",
+            "flat_map.process",
+            "filter.process",
+            "filter.process",
+            "filter.close",
+            "flat_map.close",
+            "map.close",
+        ]
+    );
+}
+
+#[test]
+fn rich_map_closes_and_reports_its_error_when_record_processing_fails() {
+    struct FailingRichMap {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for FailingRichMap {
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            if *value == 2 {
+                Err("rich map failed".to_owned())
+            } else {
+                Ok(*value)
+            }
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("rich map close failed".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let factory_close_calls = Arc::clone(&close_calls);
+    environment
+        .from_collection([1, 2])
+        .map_rich(move || FailingRichMap {
+            close_calls: Arc::clone(&factory_close_calls),
+        })
+        .collect();
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected rich map processing and close failures");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            ref message,
+            ..
+        } if message == "rich map failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if message == "rich map close failed"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rich_map_reports_close_failure_after_successful_processing() {
+    struct CloseFailureMap;
+
+    impl RichMapFunction<i32, i32> for CloseFailureMap {
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            Err("rich map close failed".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let mapped = environment
+        .from_collection([1])
+        .map_rich(|| CloseFailureMap);
+    let mapped_node = mapped.node_id();
+    mapped.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }) if node_id == mapped_node && message == "rich map close failed"
+    ));
+}
+
+#[test]
+fn rich_map_panic_reports_the_failing_record_and_still_closes() {
+    struct PanickingMap {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for PanickingMap {
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            if *value == 2 {
+                panic!("rich mapper panicked");
+            }
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let factory_close_calls = Arc::clone(&close_calls);
+    environment
+        .from_collection([1, 2])
+        .map_rich(move || PanickingMap {
+            close_calls: Arc::clone(&factory_close_calls),
+        })
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message == "rich mapper panicked"
+    ));
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_rich_process_failure_closes_sink_operator_and_source() {
+    struct OneRecordSource {
+        yielded: bool,
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl PollingSource<i32> for OneRecordSource {
+        fn poll_next(
+            &mut self,
+            _max_wait: Option<std::time::Duration>,
+        ) -> Result<PollingSourcePoll<i32>, String> {
+            if self.yielded {
+                Ok(PollingSourcePoll::Finished)
+            } else {
+                self.yielded = true;
+                Ok(PollingSourcePoll::Event(StreamElement::Record(
+                    StreamRecord::new(1),
+                )))
+            }
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("source close failed".to_owned())
+        }
+    }
+
+    struct FailingRichMap {
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for FailingRichMap {
+        fn map(&mut self, _value: &i32) -> Result<i32, String> {
+            Err("rich map failed".to_owned())
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("rich map close failed".to_owned())
+        }
+    }
+
+    struct ClosingSink {
+        close_calls: Arc<AtomicUsize>,
+        invoke_calls: Arc<AtomicUsize>,
+    }
+
+    impl SinkFunction<i32> for ClosingSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.invoke_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("sink close failed".to_owned())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source_close_calls = Arc::new(AtomicUsize::new(0));
+    let source_factory_close_calls = Arc::clone(&source_close_calls);
+    let source = environment.from_polling_source(move || OneRecordSource {
+        yielded: false,
+        close_calls: Arc::clone(&source_factory_close_calls),
+    });
+    let source_node = source.node_id();
+    let map_close_calls = Arc::new(AtomicUsize::new(0));
+    let factory_map_close_calls = Arc::clone(&map_close_calls);
+    let mapped = source.map_rich(move || FailingRichMap {
+        close_calls: Arc::clone(&factory_map_close_calls),
+    });
+    let map_node = mapped.node_id();
+    let sink_close_calls = Arc::new(AtomicUsize::new(0));
+    let sink_invoke_calls = Arc::new(AtomicUsize::new(0));
+    let sink = mapped.sink_function(ClosingSink {
+        close_calls: Arc::clone(&sink_close_calls),
+        invoke_calls: Arc::clone(&sink_invoke_calls),
+    });
+    let sink_node = sink.node_id();
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected rich map processing and cleanup failures");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            ref message,
+            ..
+        } if node_id == map_node && message == "rich map failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [
+            ExecutionError::OperatorFailed {
+                node_id: sink_id,
+                stage: OperatorStage::Close,
+                message: sink_message,
+                ..
+            },
+            ExecutionError::OperatorFailed {
+                node_id: map_id,
+                stage: OperatorStage::Close,
+                message: map_message,
+                ..
+            },
+            ExecutionError::OperatorFailed {
+                node_id: source_id,
+                stage: OperatorStage::Close,
+                message: source_message,
+                ..
+            },
+        ] if *sink_id == sink_node
+            && sink_message == "sink close failed"
+            && *map_id == map_node
+            && map_message == "rich map close failed"
+            && *source_id == source_node
+            && source_message == "source close failed"
+    ));
+    assert_eq!(sink_invoke_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(sink_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(map_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(source_close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn polling_rich_open_failure_closes_opened_operators_and_source() {
+    struct OpenTrackingSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for OpenTrackingSink {
+        fn open(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct OpenFailureFilter {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RichFilterFunction<i32> for OpenFailureFilter {
+        fn open(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("filter.open");
+            Err("filter open failed".to_owned())
+        }
+
+        fn filter(&mut self, _value: &i32) -> Result<bool, String> {
+            unreachable!("filter is not called after open fails")
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("filter.close");
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let source_close_calls = Arc::new(AtomicUsize::new(0));
+    let source_factory = CloseTrackingPollingSource {
+        close_calls: Arc::clone(&source_close_calls),
+        poll_error: None,
+        close_error: None,
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let map_events = Arc::clone(&events);
+    let filter_events = Arc::clone(&events);
+    let input = environment.from_polling_source(move || source_factory.clone());
+    let mapped = input.map_rich(move || LifecycleRichMap {
+        calls: 0,
+        events: Arc::clone(&map_events),
+    });
+    let filtered = mapped.filter_rich(move || OpenFailureFilter {
+        events: Arc::clone(&filter_events),
+    });
+    let failing_node = filtered.node_id();
+    let sink_open_calls = Arc::new(AtomicUsize::new(0));
+    filtered.sink_function(OpenTrackingSink(Arc::clone(&sink_open_calls)));
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if node_id == failing_node && message == "filter open failed"
+    ));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["map.open", "filter.open", "map.close"]
+    );
+    assert_eq!(source_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(sink_open_calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
