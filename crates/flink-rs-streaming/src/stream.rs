@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,7 @@ use crate::graph::{
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
+type WindowExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
 
 /// Result of polling a source for one stream element.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +319,93 @@ where
 
     fn has_lifecycle(&self) -> bool {
         self.reducer.has_lifecycle()
+    }
+}
+
+struct WindowExtremumAccumulator<T, Order> {
+    value: Arc<T>,
+    order: Order,
+    input_order: usize,
+}
+
+struct WindowExtremumOperation<T, Order> {
+    selector: WindowExtremumSelector<T, Order>,
+    sequence: AtomicUsize,
+    first: bool,
+    maximum: bool,
+}
+
+impl<T, Order> WindowExtremumOperation<T, Order>
+where
+    Order: Ord,
+{
+    fn select(
+        &self,
+        left: WindowExtremumAccumulator<T, Order>,
+        right: WindowExtremumAccumulator<T, Order>,
+    ) -> WindowExtremumAccumulator<T, Order> {
+        let ordering = left.order.cmp(&right.order);
+        let select_right = if ordering.is_eq() {
+            if self.first {
+                right.input_order < left.input_order
+            } else {
+                right.input_order > left.input_order
+            }
+        } else if self.maximum {
+            ordering.is_lt()
+        } else {
+            ordering.is_gt()
+        };
+
+        if select_right { right } else { left }
+    }
+}
+
+impl<T, Order> WindowOperation<T, WindowExtremumAccumulator<T, Order>, T>
+    for WindowExtremumOperation<T, Order>
+where
+    T: Send + Sync + 'static,
+    Order: Ord + Send + 'static,
+{
+    fn add(
+        &self,
+        accumulator: Option<WindowExtremumAccumulator<T, Order>>,
+        value: &Arc<T>,
+    ) -> Result<WindowExtremumAccumulator<T, Order>, String> {
+        let order = (self.selector)(value.as_ref())?;
+        let input_order = self
+            .sequence
+            .fetch_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |sequence| sequence.checked_add(1),
+            )
+            .map_err(|_| "window input order overflowed".to_owned())?;
+        let current = WindowExtremumAccumulator {
+            value: Arc::clone(value),
+            order,
+            input_order,
+        };
+
+        Ok(match accumulator {
+            Some(previous) => self.select(previous, current),
+            None => current,
+        })
+    }
+
+    fn merge(
+        &self,
+        left: WindowExtremumAccumulator<T, Order>,
+        right: WindowExtremumAccumulator<T, Order>,
+    ) -> Result<WindowExtremumAccumulator<T, Order>, String> {
+        Ok(self.select(left, right))
+    }
+
+    fn get_result(
+        &self,
+        accumulator: &WindowExtremumAccumulator<T, Order>,
+    ) -> Result<Arc<T>, String> {
+        Ok(Arc::clone(&accumulator.value))
     }
 }
 
@@ -3970,6 +4059,66 @@ where
         self.reduce_with_factory(move || WindowReducer::Stateless(Arc::clone(&reducer)))
     }
 
+    /// Selects the minimum value for each key and window using `selector`.
+    ///
+    /// When selector values tie, `first` keeps the earliest input record and
+    /// `false` keeps the latest. This tie order is preserved when sessions merge.
+    pub fn min_by<F, Order>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        F: Fn(&T) -> Order + Send + Sync + 'static,
+    {
+        self.extremum_by(
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            first,
+            false,
+        )
+    }
+
+    /// Selects the maximum value for each key and window using `selector`.
+    ///
+    /// When selector values tie, `first` keeps the earliest input record and
+    /// `false` keeps the latest. This tie order is preserved when sessions merge.
+    pub fn max_by<F, Order>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        F: Fn(&T) -> Order + Send + Sync + 'static,
+    {
+        self.extremum_by(
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            first,
+            true,
+        )
+    }
+
+    /// Fallibly selects the minimum value for each key and window.
+    ///
+    /// Selector errors fail the operator and include the input record index.
+    /// When selector values tie, `first` keeps the earliest input record and
+    /// `false` keeps the latest.
+    pub fn try_min_by<F, Order, E>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+    {
+        self.extremum_by(selector, first, false)
+    }
+
+    /// Fallibly selects the maximum value for each key and window.
+    ///
+    /// Selector errors fail the operator and include the input record index.
+    /// When selector values tie, `first` keeps the earliest input record and
+    /// `false` keeps the latest.
+    pub fn try_max_by<F, Order, E>(&self, selector: F, first: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+    {
+        self.extremum_by(selector, first, true)
+    }
+
     /// Aggregates each key and window with a separate accumulator and result
     /// type.
     ///
@@ -4053,6 +4202,27 @@ where
             move || {
                 Box::new(ReduceWindowOperation {
                     reducer: reducer_factory(),
+                })
+            },
+            StreamNodeKind::WindowReduce,
+        )
+    }
+
+    fn extremum_by<F, Order, E>(&self, selector: F, first: bool, maximum: bool) -> DataStream<T>
+    where
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+    {
+        let selector: WindowExtremumSelector<T, Order> =
+            Arc::new(move |value: &T| selector(value).map_err(|error| error.to_string()));
+        self.window_with_operation_factory(
+            move || {
+                Box::new(WindowExtremumOperation::<T, Order> {
+                    selector: Arc::clone(&selector),
+                    sequence: AtomicUsize::new(0),
+                    first,
+                    maximum,
                 })
             },
             StreamNodeKind::WindowReduce,

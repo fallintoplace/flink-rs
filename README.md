@@ -18,8 +18,9 @@ semantics, with checked errors at integer boundaries.
 rich bounded sources, polling sources, `map`, `try_map`, `flat_map`,
 `try_flat_map`, `filter`,
 `try_filter`, `key_by`, per-key `reduce`, `min_by`, `max_by`, `try_min_by`, and
-`try_max_by`, window `reduce`, window `aggregate` and `try_aggregate`, `union`,
-sinks, a validated execution plan, and a synchronous local executor. Use
+`try_max_by`, window `reduce`, window `min_by`, `max_by`, `try_min_by`,
+`try_max_by`, window `aggregate` and `try_aggregate`, `union`, sinks, a
+validated execution plan, and a synchronous local executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
 watermarks, and idle/active status changes.
 `KeyedStream` also supports `map`, `try_map`, `flat_map`, `try_flat_map`,

@@ -3768,6 +3768,244 @@ fn keyed_extrema_support_non_clone_values() {
     );
 }
 
+#[test]
+fn window_extrema_support_first_and_last_tie_policies() {
+    let environment = ExecutionEnvironment::new();
+    let records = vec![
+        StreamRecord::with_timestamp(('x', 1, "first minimum"), 1),
+        StreamRecord::with_timestamp(('y', 5, "other key"), 2),
+        StreamRecord::with_timestamp(('x', 1, "last minimum"), 3),
+        StreamRecord::with_timestamp(('x', 9, "first maximum"), 4),
+        StreamRecord::with_timestamp(('x', 9, "last maximum"), 5),
+        StreamRecord::with_timestamp(('x', 5, "middle"), 6),
+    ];
+    let first_minimum = environment
+        .from_records(records.clone())
+        .key_by(|(key, _, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .min_by(|(_, score, _)| *score, true)
+        .collect_records();
+    let last_minimum = environment
+        .from_records(records.clone())
+        .key_by(|(key, _, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .min_by(|(_, score, _)| *score, false)
+        .collect_records();
+    let first_maximum = environment
+        .from_records(records.clone())
+        .key_by(|(key, _, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .max_by(|(_, score, _)| *score, true)
+        .collect_records();
+    let last_maximum = environment
+        .from_records(records)
+        .key_by(|(key, _, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .max_by(|(_, score, _)| *score, false)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        first_minimum.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1, "first minimum"), 9),
+            StreamRecord::with_timestamp(('y', 5, "other key"), 9),
+        ]
+    );
+    assert_eq!(
+        last_minimum.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1, "last minimum"), 9),
+            StreamRecord::with_timestamp(('y', 5, "other key"), 9),
+        ]
+    );
+    assert_eq!(
+        first_maximum.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 9, "first maximum"), 9),
+            StreamRecord::with_timestamp(('y', 5, "other key"), 9),
+        ]
+    );
+    assert_eq!(
+        last_maximum.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 9, "last maximum"), 9),
+            StreamRecord::with_timestamp(('y', 5, "other key"), 9),
+        ]
+    );
+}
+
+#[test]
+fn window_extrema_preserve_tie_order_when_sessions_merge() {
+    let environment = ExecutionEnvironment::new();
+    let records = vec![
+        StreamRecord::with_timestamp(('x', 4, "first arrival"), 20),
+        StreamRecord::with_timestamp(('x', 4, "second arrival"), 0),
+        StreamRecord::with_timestamp(('x', 4, "last arrival"), 10),
+    ];
+    let first = environment
+        .from_records(records.clone())
+        .key_by(|(key, _, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .min_by(|(_, score, _)| *score, true)
+        .collect_records();
+    let last = environment
+        .from_records(records)
+        .key_by(|(key, _, _)| *key)
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .max_by(|(_, score, _)| *score, false)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        first.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 4, "first arrival"), 29)]
+    );
+    assert_eq!(
+        last.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 4, "last arrival"), 29)]
+    );
+}
+
+#[test]
+fn window_extrema_keep_independent_state_for_overlapping_windows() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 5, "early"), 4),
+            StreamRecord::with_timestamp(('x', 1, "late"), 8),
+        ])
+        .key_by(|(key, _, _)| *key)
+        .window(SlidingEventTimeWindows::new(10, 5, 0).unwrap())
+        .min_by(|(_, score, _)| *score, true)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 5, "early"), 4),
+            StreamRecord::with_timestamp(('x', 1, "late"), 9),
+            StreamRecord::with_timestamp(('x', 1, "late"), 14),
+        ]
+    );
+}
+
+#[test]
+fn fallible_window_extrema_report_selector_errors_with_record_context() {
+    let min_environment = ExecutionEnvironment::new();
+    let minimum = min_environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 5), 1),
+            StreamRecord::with_timestamp(('x', 0), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .try_min_by(
+            |(_, score)| {
+                if *score == 0 {
+                    Err("minimum selector failed")
+                } else {
+                    Ok(*score)
+                }
+            },
+            true,
+        );
+    let minimum_node = minimum.node_id();
+    minimum.collect_records();
+
+    assert!(matches!(
+        min_environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == minimum_node && message == "minimum selector failed"
+    ));
+
+    let max_environment = ExecutionEnvironment::new();
+    let maximum = max_environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 5), 1),
+            StreamRecord::with_timestamp(('x', 0), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .try_max_by(
+            |(_, score)| {
+                if *score == 0 {
+                    Err("maximum selector failed")
+                } else {
+                    Ok(*score)
+                }
+            },
+            false,
+        );
+    let maximum_node = maximum.node_id();
+    maximum.collect_records();
+
+    assert!(matches!(
+        max_environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == maximum_node && message == "maximum selector failed"
+    ));
+}
+
+#[test]
+fn window_extrema_support_non_clone_values() {
+    struct Value {
+        key: char,
+        score: i32,
+        label: &'static str,
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink_seen = Arc::clone(&seen);
+    environment
+        .from_records([
+            StreamRecord::with_timestamp(
+                Value {
+                    key: 'x',
+                    score: 8,
+                    label: "high",
+                },
+                1,
+            ),
+            StreamRecord::with_timestamp(
+                Value {
+                    key: 'x',
+                    score: 1,
+                    label: "minimum",
+                },
+                2,
+            ),
+        ])
+        .key_by(|value| value.key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .min_by(|value| value.score, true)
+        .for_each(move |value| {
+            sink_seen
+                .lock()
+                .unwrap()
+                .push((value.key, value.score, value.label));
+        });
+
+    environment.execute().unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), vec![('x', 1, "minimum")]);
+}
+
 #[derive(Default)]
 struct AverageAccumulator {
     key: Option<char>,
