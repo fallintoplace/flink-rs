@@ -3141,14 +3141,11 @@ impl fmt::Display for WindowConfigurationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSessionGap => {
-                write!(
-                    formatter,
-                    "event-time session gap must be at least one millisecond"
-                )
+                write!(formatter, "session gap must be at least one millisecond")
             }
             Self::SessionGapOutOfRange { milliseconds } => write!(
                 formatter,
-                "event-time session gap {milliseconds}ms exceeds the i64 timestamp range"
+                "session gap {milliseconds}ms exceeds the i64 time range"
             ),
             Self::AllowedLatenessOutOfRange { milliseconds } => write!(
                 formatter,

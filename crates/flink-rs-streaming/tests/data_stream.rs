@@ -5198,6 +5198,14 @@ fn dynamic_gap_sessions_reject_invalid_gaps_and_timestamp_overflow() {
 #[test]
 fn processing_time_sessions_reject_invalid_gaps_and_time_overflow() {
     assert_eq!(
+        WindowConfigurationError::InvalidSessionGap.to_string(),
+        "session gap must be at least one millisecond"
+    );
+    assert_eq!(
+        WindowConfigurationError::SessionGapOutOfRange { milliseconds: 10 }.to_string(),
+        "session gap 10ms exceeds the i64 time range"
+    );
+    assert_eq!(
         ProcessingTimeSessionWindows::with_gap(Duration::ZERO),
         Err(WindowConfigurationError::InvalidSessionGap)
     );
