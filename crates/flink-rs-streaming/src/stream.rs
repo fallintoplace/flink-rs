@@ -89,6 +89,15 @@ pub trait RichFilterFunction<T>: Send + 'static {
 
 /// A source that can wait for new stream elements while processing-time timers advance.
 pub trait PollingSource<T>: Send + 'static {
+    /// Prepares this source instance before it is first polled.
+    ///
+    /// The runtime calls this once for each instance created for an execution.
+    /// If it returns an error, the runtime closes created source instances and
+    /// stops before opening downstream operators or sinks.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Waits for the next element or until `max_wait` elapses.
     ///
     /// `Some(Duration::ZERO)` requests a non-blocking availability check.
@@ -117,6 +126,10 @@ where
     T: Send + Sync + 'static,
     S: PollingSource<T>,
 {
+    fn open(&mut self) -> Result<(), String> {
+        self.source.open()
+    }
+
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String> {
         let poll = self.source.poll_next(max_wait)?;
         Ok(match poll {
@@ -252,7 +265,9 @@ impl ExecutionEnvironment {
     /// When the source returns `Pending`, window processing-time timers advance
     /// during the requested wait. When it returns `Finished`, the runtime
     /// reactivates an idle source and emits the final `MAX` watermark. Each
-    /// execution creates a new source with `source_factory`.
+    /// execution creates a new source with `source_factory`; the runtime calls
+    /// its `open` hook before polling and its `close` hook after completion or
+    /// failure.
     ///
     /// Polling execution supports one or more polling sources, bounded sources,
     /// unions, single-input transforms, and one or more sinks. Paths can include

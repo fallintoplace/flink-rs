@@ -1268,6 +1268,272 @@ fn polling_rich_open_failure_closes_opened_operators_and_source() {
 }
 
 #[test]
+fn polling_source_lifecycle_opens_before_operators_and_closes_after_completion() {
+    struct LifecycleSource {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        yielded: bool,
+    }
+
+    impl PollingSource<i32> for LifecycleSource {
+        fn open(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("source.open");
+            Ok(())
+        }
+
+        fn poll_next(
+            &mut self,
+            _max_wait: Option<std::time::Duration>,
+        ) -> Result<PollingSourcePoll<i32>, String> {
+            self.events.lock().unwrap().push("source.poll");
+            if self.yielded {
+                Ok(PollingSourcePoll::Finished)
+            } else {
+                self.yielded = true;
+                Ok(PollingSourcePoll::Event(StreamElement::Record(
+                    StreamRecord::new(1),
+                )))
+            }
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("source.close");
+            Ok(())
+        }
+    }
+
+    struct LifecycleSink(Arc<Mutex<Vec<&'static str>>>);
+
+    impl SinkFunction<i32> for LifecycleSink {
+        fn open(&self) -> Result<(), String> {
+            self.0.lock().unwrap().push("sink.open");
+            Ok(())
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.0.lock().unwrap().push("sink.invoke");
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.0.lock().unwrap().push("sink.close");
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let source_events = Arc::clone(&events);
+    let source = environment.from_polling_source(move || LifecycleSource {
+        events: Arc::clone(&source_events),
+        yielded: false,
+    });
+    let map_events = Arc::clone(&events);
+    let mapped = source.map_rich(move || LifecycleRichMap {
+        calls: 0,
+        events: Arc::clone(&map_events),
+    });
+    mapped.sink_function(LifecycleSink(Arc::clone(&events)));
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "source.open",
+            "map.open",
+            "sink.open",
+            "source.poll",
+            "map.process",
+            "sink.invoke",
+            "source.poll",
+            "source.close",
+            "sink.close",
+            "map.close",
+        ]
+    );
+}
+
+#[test]
+fn polling_source_open_failure_stops_execution_and_reports_close_failure() {
+    struct OpenFailureSource {
+        open_calls: Arc<AtomicUsize>,
+        poll_calls: Arc<AtomicUsize>,
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl PollingSource<i32> for OpenFailureSource {
+        fn open(&mut self) -> Result<(), String> {
+            self.open_calls.fetch_add(1, Ordering::Relaxed);
+            Err("source open failed".to_owned())
+        }
+
+        fn poll_next(
+            &mut self,
+            _max_wait: Option<std::time::Duration>,
+        ) -> Result<PollingSourcePoll<i32>, String> {
+            self.poll_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(PollingSourcePoll::Finished)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Err("source close failed".to_owned())
+        }
+    }
+
+    struct OpenTrackingSink(Arc<AtomicUsize>);
+
+    impl SinkFunction<i32> for OpenTrackingSink {
+        fn open(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let source = environment.from_polling_source({
+        let open_calls = Arc::clone(&open_calls);
+        let poll_calls = Arc::clone(&poll_calls);
+        let close_calls = Arc::clone(&close_calls);
+        move || OpenFailureSource {
+            open_calls: Arc::clone(&open_calls),
+            poll_calls: Arc::clone(&poll_calls),
+            close_calls: Arc::clone(&close_calls),
+        }
+    });
+    let source_node = source.node_id();
+    let sink_open_calls = Arc::new(AtomicUsize::new(0));
+    source.sink_function(OpenTrackingSink(Arc::clone(&sink_open_calls)));
+
+    let Err(ExecutionError::MultipleFailures {
+        primary,
+        additional,
+    }) = environment.execute()
+    else {
+        panic!("expected source open and close failures");
+    };
+    assert!(matches!(
+        *primary,
+        ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            ref message,
+            ..
+        } if node_id == source_node && message == "source open failed"
+    ));
+    assert!(matches!(
+        additional.as_slice(),
+        [ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }] if *node_id == source_node && message == "source close failed"
+    ));
+    assert_eq!(open_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(poll_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(sink_open_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn polling_source_open_failure_closes_sources_opened_earlier() {
+    #[derive(Clone)]
+    struct TrackingSource {
+        fail_open: bool,
+        open_calls: Arc<AtomicUsize>,
+        poll_calls: Arc<AtomicUsize>,
+        close_calls: Arc<AtomicUsize>,
+    }
+
+    impl PollingSource<i32> for TrackingSource {
+        fn open(&mut self) -> Result<(), String> {
+            self.open_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_open {
+                Err("second source open failed".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn poll_next(
+            &mut self,
+            _max_wait: Option<std::time::Duration>,
+        ) -> Result<PollingSourcePoll<i32>, String> {
+            self.poll_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(PollingSourcePoll::Finished)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.close_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn source(
+        environment: &ExecutionEnvironment,
+        fail_open: bool,
+        open_calls: Arc<AtomicUsize>,
+        poll_calls: Arc<AtomicUsize>,
+        close_calls: Arc<AtomicUsize>,
+    ) -> flink_rs_streaming::DataStream<i32> {
+        environment.from_polling_source(move || TrackingSource {
+            fail_open,
+            open_calls: Arc::clone(&open_calls),
+            poll_calls: Arc::clone(&poll_calls),
+            close_calls: Arc::clone(&close_calls),
+        })
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let first_open_calls = Arc::new(AtomicUsize::new(0));
+    let first_poll_calls = Arc::new(AtomicUsize::new(0));
+    let first_close_calls = Arc::new(AtomicUsize::new(0));
+    let first = source(
+        &environment,
+        false,
+        Arc::clone(&first_open_calls),
+        Arc::clone(&first_poll_calls),
+        Arc::clone(&first_close_calls),
+    );
+    let second_open_calls = Arc::new(AtomicUsize::new(0));
+    let second_poll_calls = Arc::new(AtomicUsize::new(0));
+    let second_close_calls = Arc::new(AtomicUsize::new(0));
+    let second = source(
+        &environment,
+        true,
+        Arc::clone(&second_open_calls),
+        Arc::clone(&second_poll_calls),
+        Arc::clone(&second_close_calls),
+    );
+    let second_node = second.node_id();
+    first.union([second]).unwrap().collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if node_id == second_node && message == "second source open failed"
+    ));
+    assert_eq!(first_open_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(first_poll_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(first_close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(second_open_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(second_poll_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(second_close_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn records_keep_present_missing_and_sentinel_timestamps_through_transforms() {
     let environment = ExecutionEnvironment::new();
     let collected = environment

@@ -60,6 +60,7 @@ pub(crate) enum RuntimeSourcePoll {
 }
 
 pub(crate) trait RuntimePollingSource: Send {
+    fn open(&mut self) -> Result<(), String>;
     fn poll_next(&mut self, max_wait: Option<Duration>) -> Result<RuntimeSourcePoll, String>;
     fn close(&mut self) -> Result<(), String>;
 }

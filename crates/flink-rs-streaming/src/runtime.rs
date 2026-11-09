@@ -374,6 +374,13 @@ impl IncrementalSource {
             Self::Bounded { .. } => Ok(()),
         }
     }
+
+    fn open(&mut self) -> Result<(), String> {
+        match self {
+            Self::Polling(source) => source.open(),
+            Self::Bounded { .. } => Ok(()),
+        }
+    }
 }
 
 struct IncrementalSourceState {
@@ -449,6 +456,12 @@ fn execute_polling_graph(graph: ExecutableGraph) -> Result<ExecutionReport, Exec
         Ok::<(), ExecutionError>(())
     })();
     if let Err(error) = setup {
+        return Err(combine_failures(
+            error,
+            close_polling_sources(&mut sources, &graph.nodes),
+        ));
+    }
+    if let Err(error) = open_polling_sources(&mut sources, &graph.nodes) {
         return Err(combine_failures(
             error,
             close_polling_sources(&mut sources, &graph.nodes),
@@ -657,6 +670,19 @@ fn close_polling_sources(
         }
     }
     errors
+}
+
+fn open_polling_sources(
+    sources: &mut [IncrementalSourceState],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Result<(), ExecutionError> {
+    for source in sources {
+        let node = nodes
+            .get(&source.node_id)
+            .expect("validated incremental source node");
+        callback(node, OperatorStage::Open, None, || source.source.open())?;
+    }
+    Ok(())
 }
 
 fn open_polling_operators(
