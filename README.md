@@ -22,6 +22,10 @@ rich bounded sources, polling sources, `map`, `try_map`, `flat_map`,
 sinks, a validated execution plan, and a synchronous local executor. Use
 `from_elements` to supply records, latency markers, backlog attributes,
 watermarks, and idle/active status changes.
+`KeyedStream` also supports `map`, `try_map`, `flat_map`, `try_flat_map`,
+`filter`, and `try_filter`, plus `map_rich`, `flat_map_rich`, and `filter_rich`.
+These transforms return ordinary value streams and preserve timestamps and
+control events.
 Bounded sources reactivate before completion and emit a final `MAX` watermark.
 Use `from_subpartitioned_elements` when one bounded input channel carries
 multiple physical subpartitions; pair each element with its subpartition index

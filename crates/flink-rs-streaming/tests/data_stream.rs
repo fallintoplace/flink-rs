@@ -5,14 +5,14 @@ use std::thread;
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    AggregateFunction, EventTimeSessionWindows, EventTimeWindowAssigner, ExecutionEnvironment,
-    ExecutionError, GraphValidationError, OperatorStage, OutputTag, PollingSource,
-    PollingSourcePoll, ProcessingTimeSessionWindows, RichAggregateFunction, RichFilterFunction,
-    RichFlatMapFunction, RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction,
-    SlidingEventTimeWindows, SlidingProcessingTimeWindows, SourceContext, StreamBuildError,
-    StreamElement, StreamNodeKind, StreamRecord, TriggerContext, TriggerResult,
-    TryAggregateFunction, TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark,
-    WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
+    AggregateFunction, DataStream, EventTimeSessionWindows, EventTimeWindowAssigner,
+    ExecutionEnvironment, ExecutionError, GraphValidationError, OperatorStage, OutputTag,
+    PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, RichAggregateFunction,
+    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichReduceFunction,
+    RichSourceFunction, SinkFunction, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
+    SourceContext, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext,
+    TriggerResult, TryAggregateFunction, TumblingEventTimeWindows, TumblingProcessingTimeWindows,
+    Watermark, WatermarkStatus, WindowConfigurationError, WindowError, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -3145,6 +3145,328 @@ fn keyed_reduce_emits_the_running_value_for_each_key() {
     assert_eq!(
         report.metrics_for(reduced.node_id()).unwrap().records_out(),
         4
+    );
+}
+
+fn assert_keyed_transform_failure<T>(
+    environment: ExecutionEnvironment,
+    stream: DataStream<T>,
+    expected_operator: &str,
+    expected_record_index: usize,
+    expected_message: &str,
+) where
+    T: Send + Sync + 'static,
+{
+    stream.sink(|_| Ok::<(), std::convert::Infallible>(()));
+    let expected_node = environment
+        .execution_plan()
+        .unwrap()
+        .graph()
+        .nodes()
+        .iter()
+        .find(|node| node.name() == expected_operator)
+        .unwrap_or_else(|| panic!("missing {expected_operator} node"))
+        .id();
+
+    let result = environment.execute();
+    assert!(
+        matches!(
+            &result,
+            Err(ExecutionError::OperatorFailed {
+                node_id: failed_node,
+                stage: OperatorStage::Process,
+                record_index: Some(record_index),
+                operator,
+                message,
+                ..
+            }) if *failed_node == expected_node
+                && operator == expected_operator
+                && *record_index == expected_record_index
+                && message == expected_message
+        ),
+        "unexpected keyed transform result: {result:?}"
+    );
+}
+
+#[test]
+fn keyed_stream_value_transforms_preserve_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let keyed = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 1), 10),
+            StreamRecord::with_timestamp(('b', 2), 20),
+            StreamRecord::with_timestamp(('a', 3), 30),
+        ])
+        .key_by(|(key, _)| *key);
+    let mapped = keyed.clone().map(|(_, value)| value * 2).collect_records();
+    let flat_mapped = keyed
+        .clone()
+        .flat_map(|(_, value)| [*value, *value + 10])
+        .collect_records();
+    let filtered = keyed.filter(|(_, value)| value % 2 == 1).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 10),
+            StreamRecord::with_timestamp(4, 20),
+            StreamRecord::with_timestamp(6, 30),
+        ]
+    );
+    assert_eq!(
+        flat_mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, 10),
+            StreamRecord::with_timestamp(11, 10),
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(12, 20),
+            StreamRecord::with_timestamp(3, 30),
+            StreamRecord::with_timestamp(13, 30),
+        ]
+    );
+    assert_eq!(
+        filtered.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 10),
+            StreamRecord::with_timestamp(('a', 3), 30),
+        ]
+    );
+}
+
+#[test]
+fn keyed_value_transforms_accept_non_hashable_keys() {
+    struct NonHashableKey;
+
+    let environment = ExecutionEnvironment::new();
+    let keyed = environment
+        .from_collection([1, 2])
+        .key_by(|_| NonHashableKey);
+    let mapped = keyed.clone().map(|value| value * 2).collect();
+    let try_mapped = keyed
+        .clone()
+        .try_map(|value| Ok::<_, std::convert::Infallible>(value * 3))
+        .collect();
+    let map_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&map_events);
+    let rich_mapped = keyed
+        .clone()
+        .map_rich(move || LifecycleRichMap {
+            calls: 0,
+            events: Arc::clone(&factory_events),
+        })
+        .collect();
+    let flat_mapped = keyed
+        .clone()
+        .flat_map(|value| [*value, *value + 10])
+        .collect();
+    let try_flat_mapped = keyed
+        .clone()
+        .try_flat_map(|value| Ok::<_, std::convert::Infallible>([*value * 2]))
+        .collect();
+    let flat_map_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&flat_map_events);
+    let rich_flat_mapped = keyed
+        .clone()
+        .flat_map_rich(move || DuplicateRichFlatMap {
+            events: Arc::clone(&factory_events),
+        })
+        .collect();
+    let filtered = keyed.clone().filter(|value| value % 2 == 1).collect();
+    let try_filtered = keyed
+        .clone()
+        .try_filter(|value| Ok::<_, std::convert::Infallible>(value % 2 == 0))
+        .collect();
+    let filter_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&filter_events);
+    let rich_filtered = keyed
+        .filter_rich(move || EvenRichFilter {
+            events: Arc::clone(&factory_events),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(mapped.values().unwrap(), vec![2, 4]);
+    assert_eq!(try_mapped.values().unwrap(), vec![3, 6]);
+    assert_eq!(rich_mapped.values().unwrap(), vec![2, 4]);
+    assert_eq!(flat_mapped.values().unwrap(), vec![1, 11, 2, 12]);
+    assert_eq!(try_flat_mapped.values().unwrap(), vec![2, 4]);
+    assert_eq!(rich_flat_mapped.values().unwrap(), vec![1, 2, 2, 3]);
+    assert_eq!(filtered.values().unwrap(), vec![1]);
+    assert_eq!(try_filtered.values().unwrap(), vec![2]);
+    assert_eq!(rich_filtered.values().unwrap(), vec![2]);
+}
+
+#[test]
+fn keyed_filters_preserve_watermarks_for_downstream_windows() {
+    let environment = ExecutionEnvironment::new();
+    let filtered = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('b', 2), 11)),
+            StreamElement::Watermark(Watermark::new(19)),
+        ])
+        .key_by(|(key, _)| *key)
+        .filter(|(_, value)| *value == 1)
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        filtered.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('a', 1), 9)]
+    );
+}
+
+#[test]
+fn keyed_stream_fallible_transforms_report_record_errors() {
+    let map_environment = ExecutionEnvironment::new();
+    let map = map_environment
+        .from_collection([1, 2])
+        .key_by(|value| value % 2)
+        .try_map(|value| {
+            if *value == 2 {
+                Err("keyed map failed")
+            } else {
+                Ok(*value)
+            }
+        });
+    assert_keyed_transform_failure(map_environment, map, "Map", 1, "keyed map failed");
+
+    let flat_map_environment = ExecutionEnvironment::new();
+    let flat_map = flat_map_environment
+        .from_collection([1, 2])
+        .key_by(|value| value % 2)
+        .try_flat_map(|value| {
+            if *value == 2 {
+                Err("keyed flat-map failed")
+            } else {
+                Ok(vec![*value])
+            }
+        });
+    assert_keyed_transform_failure(
+        flat_map_environment,
+        flat_map,
+        "FlatMap",
+        1,
+        "keyed flat-map failed",
+    );
+
+    let filter_environment = ExecutionEnvironment::new();
+    let filter = filter_environment
+        .from_collection([1, 2])
+        .key_by(|value| value % 2)
+        .try_filter(|value| {
+            if *value == 2 {
+                Err("keyed filter failed")
+            } else {
+                Ok(true)
+            }
+        });
+    assert_keyed_transform_failure(
+        filter_environment,
+        filter,
+        "Filter",
+        1,
+        "keyed filter failed",
+    );
+}
+
+#[test]
+fn keyed_rich_transforms_run_their_lifecycle_hooks() {
+    let map_environment = ExecutionEnvironment::new();
+    let map_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&map_events);
+    let mapped = map_environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 10),
+            StreamRecord::with_timestamp(3, 30),
+        ])
+        .key_by(|_| 0)
+        .map_rich(move || LifecycleRichMap {
+            calls: 0,
+            events: Arc::clone(&factory_events),
+        })
+        .collect_records();
+
+    map_environment.execute().unwrap();
+
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 10),
+            StreamRecord::with_timestamp(5, 30),
+        ]
+    );
+    assert_eq!(
+        *map_events.lock().unwrap(),
+        vec!["map.open", "map.process", "map.process", "map.close"]
+    );
+
+    let flat_map_environment = ExecutionEnvironment::new();
+    let flat_map_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&flat_map_events);
+    let flat_mapped = flat_map_environment
+        .from_records([StreamRecord::with_timestamp(2, 20)])
+        .key_by(|_| 0)
+        .flat_map_rich(move || DuplicateRichFlatMap {
+            events: Arc::clone(&factory_events),
+        })
+        .collect_records();
+
+    flat_map_environment.execute().unwrap();
+
+    assert_eq!(
+        flat_mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(3, 20),
+        ]
+    );
+    assert_eq!(
+        *flat_map_events.lock().unwrap(),
+        vec!["flat_map.open", "flat_map.process", "flat_map.close"]
+    );
+
+    let filter_environment = ExecutionEnvironment::new();
+    let filter_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&filter_events);
+    let filtered = filter_environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 10),
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(4, 40),
+        ])
+        .key_by(|_| 0)
+        .filter_rich(move || EvenRichFilter {
+            events: Arc::clone(&factory_events),
+        })
+        .collect_records();
+
+    filter_environment.execute().unwrap();
+
+    assert_eq!(
+        filtered.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(4, 40),
+        ]
+    );
+    assert_eq!(
+        *filter_events.lock().unwrap(),
+        vec![
+            "filter.open",
+            "filter.process",
+            "filter.process",
+            "filter.process",
+            "filter.close",
+        ]
     );
 }
 

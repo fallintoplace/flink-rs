@@ -1575,7 +1575,7 @@ where
             .lock_graph()
             .add_key_by::<T, KeyedValue<K, T>>(
                 self.node_id,
-                type_name::<KeyedStream<K, T>>(),
+                type_name::<KeyedValue<K, T>>(),
                 key_selector,
             );
         KeyedStream {
@@ -1769,6 +1769,18 @@ where
             .lock_graph()
             .add_map::<T, U>(self.node_id, map);
         self.stream_for_node(node_id)
+    }
+
+    fn map_shared<U, F>(&self, mapper: F) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> Arc<U> + Send + Sync + 'static,
+    {
+        let map: MapFn = Arc::new(move |record| {
+            let input = typed_value::<T>(record)?;
+            Ok(mapper(input) as SharedValue)
+        });
+        self.add_map(map)
     }
 
     fn stream_for_node<U>(&self, node_id: StreamNodeId) -> DataStream<U> {
@@ -1995,6 +2007,80 @@ struct KeyedValue<K, T> {
     value: Arc<T>,
 }
 
+struct KeyedRichMapAdapter<K, T, F> {
+    function: F,
+    _types: PhantomData<fn(&K, &T)>,
+}
+
+impl<K, T, U, F> RichMapFunction<KeyedValue<K, T>, U> for KeyedRichMapAdapter<K, T, F>
+where
+    K: Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: RichMapFunction<T, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn map(&mut self, value: &KeyedValue<K, T>) -> Result<U, String> {
+        self.function.map(value.value.as_ref())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+}
+
+struct KeyedRichFlatMapAdapter<K, T, F> {
+    function: F,
+    _types: PhantomData<fn(&K, &T)>,
+}
+
+impl<K, T, U, F> RichFlatMapFunction<KeyedValue<K, T>, U> for KeyedRichFlatMapAdapter<K, T, F>
+where
+    K: Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: RichFlatMapFunction<T, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn flat_map(&mut self, value: &KeyedValue<K, T>) -> Result<Vec<U>, String> {
+        self.function.flat_map(value.value.as_ref())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+}
+
+struct KeyedRichFilterAdapter<K, T, F> {
+    function: F,
+    _types: PhantomData<fn(&K, &T)>,
+}
+
+impl<K, T, F> RichFilterFunction<KeyedValue<K, T>> for KeyedRichFilterAdapter<K, T, F>
+where
+    K: Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    F: RichFilterFunction<T>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn filter(&mut self, value: &KeyedValue<K, T>) -> Result<bool, String> {
+        self.function.filter(value.value.as_ref())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+}
+
 struct RichKeyedReduceOperator<K, T, F> {
     function: F,
     state: HashMap<K, Arc<T>>,
@@ -2082,14 +2168,126 @@ impl<K, T> Clone for KeyedStream<K, T> {
 
 impl<K, T> KeyedStream<K, T>
 where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
+    K: Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
+    /// Maps keyed values and returns an unkeyed stream of the outputs.
+    pub fn map<U, F>(&self, mapper: F) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> U + Send + Sync + 'static,
+    {
+        self.stream.map(move |keyed| mapper(keyed.value.as_ref()))
+    }
+
+    /// Maps keyed values with a fallible function.
+    pub fn try_map<U, F, E>(&self, mapper: F) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> Result<U, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        self.stream
+            .try_map(move |keyed| mapper(keyed.value.as_ref()))
+    }
+
+    /// Maps keyed values with a stateful function and per-execution lifecycle.
+    pub fn map_rich<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichMapFunction<T, U>,
+    {
+        self.stream
+            .map_rich(move || KeyedRichMapAdapter::<K, T, Function> {
+                function: factory(),
+                _types: PhantomData,
+            })
+    }
+
+    /// Maps each keyed value to zero or more outputs.
+    pub fn flat_map<U, F, I>(&self, mapper: F) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> I + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+    {
+        self.stream
+            .flat_map(move |keyed| mapper(keyed.value.as_ref()))
+    }
+
+    /// Maps each keyed value to zero or more outputs with a fallible function.
+    pub fn try_flat_map<U, F, I, E>(&self, mapper: F) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> Result<I, E> + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+        E: fmt::Display,
+    {
+        self.stream
+            .try_flat_map(move |keyed| mapper(keyed.value.as_ref()))
+    }
+
+    /// Maps keyed values to zero or more outputs with a stateful function.
+    pub fn flat_map_rich<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichFlatMapFunction<T, U>,
+    {
+        self.stream
+            .flat_map_rich(move || KeyedRichFlatMapAdapter::<K, T, Function> {
+                function: factory(),
+                _types: PhantomData,
+            })
+    }
+
+    /// Keeps keyed values for which the predicate returns `true`.
+    pub fn filter<F>(&self, predicate: F) -> DataStream<T>
+    where
+        F: Fn(&T) -> bool + Send + Sync + 'static,
+    {
+        self.stream
+            .filter(move |keyed| predicate(keyed.value.as_ref()))
+            .map_shared(|keyed| Arc::clone(&keyed.value))
+    }
+
+    /// Keeps keyed values for which the fallible predicate returns `true`.
+    pub fn try_filter<F, E>(&self, predicate: F) -> DataStream<T>
+    where
+        F: Fn(&T) -> Result<bool, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        self.stream
+            .try_filter(move |keyed| predicate(keyed.value.as_ref()))
+            .map_shared(|keyed| Arc::clone(&keyed.value))
+    }
+
+    /// Filters keyed values with a stateful function and per-execution lifecycle.
+    pub fn filter_rich<Factory, Function>(&self, factory: Factory) -> DataStream<T>
+    where
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichFilterFunction<T>,
+    {
+        self.stream
+            .filter_rich(move || KeyedRichFilterAdapter::<K, T, Function> {
+                function: factory(),
+                _types: PhantomData,
+            })
+            .map_shared(|keyed| Arc::clone(&keyed.value))
+    }
+
     /// Returns the graph node that applies the key selector.
     pub const fn node_id(&self) -> StreamNodeId {
         self.stream.node_id
     }
+}
 
+impl<K, T> KeyedStream<K, T>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
     /// Reduces values independently for each key.
     ///
     /// The reducer emits an updated aggregate for every input record. Its state
@@ -2174,7 +2372,7 @@ where
             .lock_graph()
             .add_reduce::<KeyedValue<K, T>, T>(
                 self.stream.node_id,
-                type_name::<KeyedStream<K, T>>(),
+                type_name::<KeyedValue<K, T>>(),
                 reduce,
             );
         self.stream.stream_for_node(node_id)
@@ -2205,7 +2403,7 @@ where
             .lock_graph()
             .add_reduce::<KeyedValue<K, T>, T>(
                 self.stream.node_id,
-                type_name::<KeyedStream<K, T>>(),
+                type_name::<KeyedValue<K, T>>(),
                 reduce,
             );
         self.stream.stream_for_node(node_id)
@@ -2346,7 +2544,7 @@ where
             .lock_graph()
             .add_reduce::<KeyedValue<K, T>, T>(
                 self.stream.node_id,
-                type_name::<KeyedStream<K, T>>(),
+                type_name::<KeyedValue<K, T>>(),
                 reduce,
             );
         self.stream.stream_for_node(node_id)
@@ -4262,13 +4460,13 @@ where
             match node_kind {
                 StreamNodeKind::WindowReduce => graph.add_window_reduce::<KeyedValue<K, T>, OUT>(
                     self.stream.node_id,
-                    type_name::<KeyedStream<K, T>>(),
+                    type_name::<KeyedValue<K, T>>(),
                     window_reduce,
                 ),
                 StreamNodeKind::WindowAggregate => graph
                     .add_window_aggregate::<KeyedValue<K, T>, OUT>(
                         self.stream.node_id,
-                        type_name::<KeyedStream<K, T>>(),
+                        type_name::<KeyedValue<K, T>>(),
                         window_reduce,
                     ),
                 _ => unreachable!("window operation must use a window node kind"),
