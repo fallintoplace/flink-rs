@@ -1675,6 +1675,115 @@ fn try_map_errors_identify_the_operator_and_record_index() {
 }
 
 #[test]
+fn try_flat_map_and_try_filter_preserve_timestamps_and_empty_outputs() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 10),
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(3, 30),
+        ])
+        .try_flat_map(|value| match *value {
+            1 => Ok::<_, &'static str>(vec![10, 11]),
+            2 => Ok(vec![]),
+            _ => Ok(vec![30]),
+        })
+        .try_filter(|value| Ok::<_, &'static str>(*value != 11))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(10, 10),
+            StreamRecord::with_timestamp(30, 30),
+        ]
+    );
+}
+
+#[test]
+fn try_flat_map_and_try_filter_run_with_polling_sources() {
+    let environment = ExecutionEnvironment::new();
+    let source = ScriptedPollingSource::new(
+        [
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(1, 10))),
+            PollingAction::Event(StreamElement::Record(StreamRecord::with_timestamp(2, 20))),
+            PollingAction::Finished,
+        ],
+        Arc::new(AtomicI64::new(0)),
+    );
+    let source_factory = source.clone();
+    let collected = environment
+        .from_polling_source(move || source_factory.clone())
+        .try_flat_map(|value| Ok::<_, &'static str>(vec![*value, *value + 10]))
+        .try_filter(|value| Ok::<_, &'static str>(*value % 2 == 0))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(12, 20),
+        ]
+    );
+}
+
+#[test]
+fn try_flat_map_errors_identify_the_operator_and_record_index() {
+    let environment = ExecutionEnvironment::new();
+    let expanded = environment
+        .from_collection([1, 2, 3])
+        .try_flat_map(|value| {
+            if *value == 2 {
+                Err("cannot expand this value")
+            } else {
+                Ok([*value, *value])
+            }
+        });
+    let node_id = expanded.node_id();
+    expanded.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id: failed_node,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if failed_node == node_id && message == "cannot expand this value"
+    ));
+}
+
+#[test]
+fn try_filter_errors_identify_the_operator_and_record_index() {
+    let environment = ExecutionEnvironment::new();
+    let filtered = environment.from_collection([1, 2, 3]).try_filter(|value| {
+        if *value == 2 {
+            Err("cannot inspect this value")
+        } else {
+            Ok(true)
+        }
+    });
+    let node_id = filtered.node_id();
+    filtered.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id: failed_node,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if failed_node == node_id && message == "cannot inspect this value"
+    ));
+}
+
+#[test]
 fn mapper_panics_are_returned_as_operator_failures() {
     let environment = ExecutionEnvironment::new();
     let mapped = environment

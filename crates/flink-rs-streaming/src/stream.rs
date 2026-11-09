@@ -932,6 +932,34 @@ where
         self.stream_for_node(node_id)
     }
 
+    /// Maps each input value to zero or more outputs, returning an execution
+    /// error if the mapper rejects a record. Every emitted record keeps the
+    /// input timestamp.
+    pub fn try_flat_map<U, F, I, E>(&self, mapper: F) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> Result<I, E> + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+        E: fmt::Display,
+    {
+        let flat_map: FlatMapFn = Arc::new(move |record| {
+            let input = typed_value::<T>(record)?;
+            mapper(input)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|value| Arc::new(value) as SharedValue)
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_flat_map::<T, U>(self.node_id, flat_map);
+        self.stream_for_node(node_id)
+    }
+
     /// Maps values to zero or more outputs with a stateful function.
     ///
     /// `factory` creates a fresh function instance for every execution. Every
@@ -963,6 +991,26 @@ where
         F: Fn(&T) -> bool + Send + Sync + 'static,
     {
         let filter: FilterFn = Arc::new(move |record| typed_value::<T>(record).map(&predicate));
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_filter::<T>(self.node_id, filter);
+        self.stream_for_node(node_id)
+    }
+
+    /// Keeps values for which the fallible predicate returns `true`.
+    ///
+    /// If the predicate returns an error, execution stops and reports the
+    /// failing operator and record index. Kept records retain their timestamp.
+    pub fn try_filter<F, E>(&self, predicate: F) -> DataStream<T>
+    where
+        F: Fn(&T) -> Result<bool, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        let filter: FilterFn = Arc::new(move |record| {
+            let input = typed_value::<T>(record)?;
+            predicate(input).map_err(|error| error.to_string())
+        });
         let node_id = self
             .environment
             .lock_graph()

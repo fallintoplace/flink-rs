@@ -33,7 +33,7 @@ behavior, not just a similarly named API.
 ## DataStream API and execution
 
 - [x] Bounded collection, event, and polling sources; typed map, try-map,
-      flat-map, filter, union, and sinks
+      flat-map, try-flat-map, filter, try-filter, union, and sinks
 - [x] Validated sink-reachable stream graph and deterministic execution plan
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
 - [x] Local key selection and per-key reductions that emit on each input
