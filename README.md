@@ -176,5 +176,29 @@ and single-process throughput numbers are not intended to match Beam's
 reference generator or compare with published Nexmark performance results.
 The unnumbered bounded-side-input join extension is not part of Q0 through Q12.
 
+## Yahoo Streaming Benchmark workload
+
+The `flink-rs-ysb` package runs the
+[Yahoo advertising pipeline](https://github.com/dataArtisans/yahoo-streaming-benchmark/blob/master/flink-benchmarks/src/main/java/flink/benchmark/AdvertisingTopologyFlinkWindows.java):
+generate JSON events, filter `view` events, look up each ad's campaign, and
+count views in 10-second event-time windows with 1-second early updates. The
+defaults use 100 campaigns with 10 ads each and generate 240,000 events at
+1,000 events per second.
+
+Run the default workload or a shorter local smoke run:
+
+```sh
+cargo run --release -p flink-rs-ysb
+cargo run --release -p flink-rs-ysb -- --events 10000 --load 1000
+```
+
+By default, campaign lookup and results stay in memory. Pass a `redis://` URL
+with `--redis-url` to use Redis for campaign lookups and result updates. The
+generator follows Yahoo's embedded local event generator, so the default run
+does not use Kafka.
+Local throughput is useful for checking the pipeline and this executor; it is
+not comparable with published Yahoo benchmark results, which depend on their
+own deployment and measurement setup.
+
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

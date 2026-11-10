@@ -81,4 +81,5 @@ behavior, not just a similarly named API.
 - [ ] Table API and SQL planning, catalogs, and execution
 - [ ] Connectors, formats, deployment modes, REST APIs, and command-line tools
 - [x] Local deterministic Nexmark smoke runner for numbered queries Q0-Q12
+- [x] Local Yahoo Streaming Benchmark pipeline workload (YSB)
 - [ ] Compatibility, fault-injection, throughput, latency, and recovery benchmarks
