@@ -3792,8 +3792,25 @@ where
     }
 }
 
+#[cfg(test)]
 fn fire_due_window_timers<K, T, ACC, OUT>(
     state: &mut HashMap<(K, TimeWindow), WindowAccumulator<ACC>>,
+    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT>,
+    cleanup: WindowCleanupConfig,
+    output: &mut Vec<RuntimeEvent>,
+) -> Result<(), BatchError>
+where
+    K: Clone + Eq + Hash,
+    T: Send + Sync + 'static,
+    ACC: Send + 'static,
+    OUT: Send + Sync + 'static,
+{
+    fire_due_window_timers_with_index(state, None, timer_context, cleanup, output)
+}
+
+fn fire_due_window_timers_with_index<K, T, ACC, OUT>(
+    state: &mut HashMap<(K, TimeWindow), WindowAccumulator<ACC>>,
+    mut windows_by_key: Option<&mut HashMap<K, HashSet<TimeWindow>>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT>,
     cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
@@ -3912,7 +3929,10 @@ where
                 timer_context.processing_time_timer_index.delete(timestamp);
             }
             accumulator.trigger_state.user_state.clear();
-            state.remove(&(key, window));
+            state.remove(&(key.clone(), window));
+            if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
+                remove_window_from_index(windows_by_key, &key, window);
+            }
         } else if let Some(accumulator) = state.get(&(key.clone(), window)) {
             let cleanup_time =
                 window_cleanup_time(window, cleanup.allowed_lateness, cleanup.time_domain);
@@ -3933,8 +3953,23 @@ where
     Ok(())
 }
 
-fn fire_due_processing_time_timers<K, T, ACC, OUT>(
+fn remove_window_from_index<K: Eq + Hash>(
+    windows_by_key: &mut HashMap<K, HashSet<TimeWindow>>,
+    key: &K,
+    window: TimeWindow,
+) {
+    let remove_key = windows_by_key.get_mut(key).is_some_and(|windows| {
+        windows.remove(&window);
+        windows.is_empty()
+    });
+    if remove_key {
+        windows_by_key.remove(key);
+    }
+}
+
+fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT>(
     state: &mut HashMap<(K, TimeWindow), WindowAccumulator<ACC>>,
+    mut windows_by_key: Option<&mut HashMap<K, HashSet<TimeWindow>>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT>,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
@@ -4047,7 +4082,10 @@ where
                 timer_context.processing_time_timer_index.delete(timestamp);
             }
             accumulator.trigger_state.user_state.clear();
-            state.remove(&(key, window));
+            state.remove(&(key.clone(), window));
+            if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
+                remove_window_from_index(windows_by_key, &key, window);
+            }
         }
     }
     Ok(())
@@ -4415,6 +4453,8 @@ where
             let late_output_tag = late_output_tag.clone();
             let mut state =
                 HashMap::<((usize, Option<usize>, K), TimeWindow), WindowAccumulator<ACC>>::new();
+            let mut windows_by_key =
+                HashMap::<(usize, Option<usize>, K), HashSet<TimeWindow>>::new();
             let mut output = Vec::new();
             let mut late_output = Vec::new();
             let mut late_records_dropped = 0usize;
@@ -4437,8 +4477,9 @@ where
                                 current_processing_time,
                                 processing_time_timer_index: &mut processing_time_timer_index,
                             };
-                            fire_due_processing_time_timers(
+                            fire_due_processing_time_timers_with_index(
                                 &mut state,
+                                Some(&mut windows_by_key),
                                 &mut timer_context,
                                 &mut output,
                             )?;
@@ -4485,14 +4526,19 @@ where
                                     let mut merged_window = window;
                                     if assigner.is_merging() {
                                         loop {
-                                            let mut existing_windows = state
-                                                .keys()
-                                                .filter_map(|(state_key, state_window)| {
-                                                    (state_key == &keyed_key
-                                                        && !merged_windows.contains(state_window))
-                                                    .then_some(*state_window)
-                                                })
-                                                .collect::<Vec<_>>();
+                                            let mut existing_windows: Vec<TimeWindow> =
+                                                windows_by_key
+                                                    .get(&keyed_key)
+                                                    .map(|windows| {
+                                                        windows
+                                                            .iter()
+                                                            .copied()
+                                                            .filter(|window| {
+                                                                !merged_windows.contains(window)
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default();
                                             existing_windows.sort_by_key(|window| {
                                                 (window.start(), window.end())
                                             });
@@ -4562,11 +4608,24 @@ where
                                     let mut window_insertion_order = None::<usize>;
                                     let mut processing_time_cleanup_timer = None;
                                     for merged_window in merged_windows {
-                                        let Some(mut accumulator) =
-                                            state.remove(&(keyed_key.clone(), merged_window))
-                                        else {
+                                        let state_key = (keyed_key.clone(), merged_window);
+                                        let Some(mut accumulator) = state.remove(&state_key) else {
+                                            if assigner.is_merging() {
+                                                remove_window_from_index(
+                                                    &mut windows_by_key,
+                                                    &keyed_key,
+                                                    merged_window,
+                                                );
+                                            }
                                             continue;
                                         };
+                                        if assigner.is_merging() {
+                                            remove_window_from_index(
+                                                &mut windows_by_key,
+                                                &keyed_key,
+                                                merged_window,
+                                            );
+                                        }
                                         window_insertion_order = Some(
                                             window_insertion_order
                                                 .map_or(accumulator.insertion_order, |order| {
@@ -4644,6 +4703,12 @@ where
                                             processing_time_cleanup_timer,
                                         },
                                     );
+                                    if assigner.is_merging() {
+                                        windows_by_key
+                                            .entry(keyed_key.clone())
+                                            .or_default()
+                                            .insert(merged_window);
+                                    }
                                     if time_domain == WindowTimeDomain::ProcessingTime
                                         && processing_time_cleanup_timer.is_none()
                                     {
@@ -4734,8 +4799,9 @@ where
                                             processing_time_timer_index:
                                                 &mut processing_time_timer_index,
                                         };
-                                        fire_due_window_timers(
+                                        fire_due_window_timers_with_index(
                                             &mut state,
+                                            Some(&mut windows_by_key),
                                             &mut timer_context,
                                             WindowCleanupConfig {
                                                 allowed_lateness,
@@ -4768,8 +4834,9 @@ where
                                 current_processing_time,
                                 processing_time_timer_index: &mut processing_time_timer_index,
                             };
-                            fire_due_processing_time_timers(
+                            fire_due_processing_time_timers_with_index(
                                 &mut state,
+                                Some(&mut windows_by_key),
                                 &mut timer_context,
                                 &mut output,
                             )?;
@@ -4785,8 +4852,9 @@ where
                                 current_processing_time,
                                 processing_time_timer_index: &mut processing_time_timer_index,
                             };
-                            fire_due_processing_time_timers(
+                            fire_due_processing_time_timers_with_index(
                                 &mut state,
+                                Some(&mut windows_by_key),
                                 &mut timer_context,
                                 &mut output,
                             )?;
