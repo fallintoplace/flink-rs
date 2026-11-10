@@ -221,6 +221,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flink-rs-linearroad"
+version = "0.1.0"
+dependencies = [
+ "flink-rs-streaming",
+]
+
+[[package]]
 name = "flink-rs-nexmark"
 version = "0.1.0"
 dependencies = [
