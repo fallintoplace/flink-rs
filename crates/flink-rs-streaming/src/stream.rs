@@ -2,8 +2,9 @@
 //! Typed stream handles and graph-building APIs.
 
 use std::any::{Any, type_name};
+use std::cmp::Reverse;
 use std::collections::hash_map::{Entry, RandomState};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -3735,6 +3736,62 @@ where
     Ok(())
 }
 
+struct DueEventTimeTimer<K> {
+    timestamp: i64,
+    key: K,
+    window: TimeWindow,
+    is_cleanup: bool,
+}
+
+struct DueEventTimeTimers<K> {
+    scheduled: HashSet<(K, TimeWindow, i64)>,
+    pending: Vec<DueEventTimeTimer<K>>,
+    queue: BinaryHeap<Reverse<(i64, usize, usize)>>,
+}
+
+impl<K> Default for DueEventTimeTimers<K> {
+    fn default() -> Self {
+        Self {
+            scheduled: HashSet::new(),
+            pending: Vec::new(),
+            queue: BinaryHeap::new(),
+        }
+    }
+}
+
+impl<K> DueEventTimeTimers<K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn enqueue(
+        &mut self,
+        key: &K,
+        window: TimeWindow,
+        timestamp: i64,
+        insertion_order: usize,
+        is_cleanup: bool,
+    ) {
+        if !self.scheduled.insert((key.clone(), window, timestamp)) {
+            return;
+        }
+        let index = self.pending.len();
+        self.pending.push(DueEventTimeTimer {
+            timestamp,
+            key: key.clone(),
+            window,
+            is_cleanup,
+        });
+        self.queue
+            .push(Reverse((timestamp, insertion_order, index)));
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        self.queue
+            .pop()
+            .map(|Reverse((_, _, pending_index))| pending_index)
+    }
+}
+
 fn fire_due_window_timers<K, T, ACC, OUT>(
     state: &mut HashMap<(K, TimeWindow), WindowAccumulator<ACC>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT>,
@@ -3747,42 +3804,57 @@ where
     ACC: Send + 'static,
     OUT: Send + Sync + 'static,
 {
-    let mut handled = HashSet::new();
-    loop {
-        let mut due = Vec::new();
-        for ((key, window), accumulator) in state.iter() {
-            let cleanup_time =
-                window_cleanup_time(*window, cleanup.allowed_lateness, cleanup.time_domain);
-            let mut timestamps = accumulator.trigger_state.event_time_timers.clone();
-            // Flink does not schedule cleanup at end-of-time, but an existing
-            // trigger timer there still runs the cleanup callback.
-            if cleanup.time_domain == WindowTimeDomain::EventTime && cleanup_time != i64::MAX {
-                timestamps.insert(cleanup_time);
-            }
-            for timestamp in timestamps {
-                if timestamp <= timer_context.current_watermark
-                    && !handled.contains(&(key.clone(), *window, timestamp))
-                {
-                    due.push((
-                        timestamp,
-                        accumulator.insertion_order,
-                        key.clone(),
-                        *window,
-                        cleanup.time_domain == WindowTimeDomain::EventTime
-                            && timestamp == cleanup_time,
-                    ));
-                }
+    let mut due_timers = DueEventTimeTimers::default();
+    for ((key, window), accumulator) in state.iter() {
+        let cleanup_time =
+            window_cleanup_time(*window, cleanup.allowed_lateness, cleanup.time_domain);
+        for timestamp in &accumulator.trigger_state.event_time_timers {
+            if *timestamp <= timer_context.current_watermark {
+                due_timers.enqueue(
+                    key,
+                    *window,
+                    *timestamp,
+                    accumulator.insertion_order,
+                    cleanup.time_domain == WindowTimeDomain::EventTime
+                        && *timestamp == cleanup_time,
+                );
             }
         }
-        due.sort_by_key(|(timestamp, order, _, _, _)| (*timestamp, *order));
-        let Some((timestamp, _, key, window, is_cleanup)) = due.into_iter().next() else {
-            break;
-        };
-        handled.insert((key.clone(), window, timestamp));
+        // Flink does not schedule cleanup at end-of-time, but an existing
+        // trigger timer there still runs the cleanup callback.
+        if cleanup.time_domain == WindowTimeDomain::EventTime
+            && cleanup_time != i64::MAX
+            && cleanup_time <= timer_context.current_watermark
+        {
+            due_timers.enqueue(
+                key,
+                *window,
+                cleanup_time,
+                accumulator.insertion_order,
+                true,
+            );
+        }
+    }
 
+    while let Some(pending_index) = due_timers.pop() {
+        let timer = &due_timers.pending[pending_index];
+        let timestamp = timer.timestamp;
+        let key = timer.key.clone();
+        let window = timer.window;
+        let is_cleanup = timer.is_cleanup;
         let Some(accumulator) = state.get_mut(&(key.clone(), window)) else {
             continue;
         };
+        let cleanup_time =
+            window_cleanup_time(window, cleanup.allowed_lateness, cleanup.time_domain);
+        let is_registered = accumulator
+            .trigger_state
+            .event_time_timers
+            .contains(&timestamp)
+            || (cleanup.time_domain == WindowTimeDomain::EventTime && timestamp == cleanup_time);
+        if !is_registered {
+            continue;
+        }
         accumulator
             .trigger_state
             .event_time_timers
@@ -3841,6 +3913,21 @@ where
             }
             accumulator.trigger_state.user_state.clear();
             state.remove(&(key, window));
+        } else if let Some(accumulator) = state.get(&(key.clone(), window)) {
+            let cleanup_time =
+                window_cleanup_time(window, cleanup.allowed_lateness, cleanup.time_domain);
+            for timestamp in &accumulator.trigger_state.event_time_timers {
+                if *timestamp <= timer_context.current_watermark {
+                    due_timers.enqueue(
+                        &key,
+                        window,
+                        *timestamp,
+                        accumulator.insertion_order,
+                        cleanup.time_domain == WindowTimeDomain::EventTime
+                            && *timestamp == cleanup_time,
+                    );
+                }
+            }
         }
     }
     Ok(())

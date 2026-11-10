@@ -247,6 +247,40 @@ impl WindowTrigger<(char, i32)> for TimerTrigger {
     }
 }
 
+struct CascadingEventTimeTrigger {
+    fired_timestamps: Arc<Mutex<Vec<i64>>>,
+}
+
+impl WindowTrigger<(char, i32)> for CascadingEventTimeTrigger {
+    fn on_element(
+        &self,
+        _value: &(char, i32),
+        _timestamp: Option<i64>,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        context.register_event_time_timer(5);
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_event_time(
+        &self,
+        timestamp: i64,
+        _window: flink_rs_core::TimeWindow,
+        context: &mut TriggerContext<'_>,
+    ) -> Result<TriggerResult, String> {
+        self.fired_timestamps.lock().unwrap().push(timestamp);
+        if timestamp == 5 {
+            context.register_event_time_timer(7);
+        }
+        if timestamp == 7 {
+            assert_eq!(context.current_watermark(), 9);
+            return Ok(TriggerResult::Fire);
+        }
+        Ok(TriggerResult::Continue)
+    }
+}
+
 struct ProcessingTimeTrigger {
     timer_delay: i64,
     cancel_on_second_element: bool,
@@ -6478,6 +6512,33 @@ fn timers_registered_behind_a_watermark_fire_on_the_next_watermark() {
         vec![StreamRecord::with_timestamp(('x', 5), 9)]
     );
     assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn event_time_timers_registered_during_a_callback_fire_at_the_same_watermark() {
+    let environment = ExecutionEnvironment::new();
+    let fired_timestamps = Arc::new(Mutex::new(Vec::new()));
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(CascadingEventTimeTrigger {
+            fired_timestamps: Arc::clone(&fired_timestamps),
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(fired_timestamps.lock().unwrap().as_slice(), &[5, 7, 9]);
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 2), 9)]
+    );
 }
 
 #[test]

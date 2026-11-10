@@ -146,5 +146,35 @@ watermark independently, so they do not finish polling inputs early. The
 executor does not provide parallel execution, arbitrary unbounded sources,
 durable keyed state, checkpointing, or distributed scheduling yet.
 
+## Nexmark local smoke suite
+
+The `flink-rs-nexmark` workspace package runs the 13 numbered Nexmark queries
+(Q0 through Q12) on a deterministic local auction stream. It uses the
+`Person`, `Auction`, and `Bid` event model and exercises pass-through, maps,
+filters, joins, keyed windows, sessions, processing-time windows, and a file
+sink.
+
+The generator emits one person per seller, one auction per cycle, and four
+bids per auction. Q12 advances a virtual processing-time clock with the source
+so its windows close reproducibly.
+
+Run one query or the complete suite:
+
+```sh
+cargo run -p flink-rs-nexmark --release -- --query 0 --events 100000
+cargo run -p flink-rs-nexmark --release -- --query all --events 100000
+```
+
+Each line reports input events, output records, elapsed milliseconds, input
+events per second, and an output checksum. Q10 writes its event log to
+`target/nexmark/q10-events.log`. Use `--window-ms`, `--slide-ms`,
+`--session-gap-ms`, `--processing-window-ms`, and `--output-dir` to adjust the
+workload.
+
+This is a local correctness and smoke workload. Its deterministic generator
+and single-process throughput numbers are not intended to match Beam's
+reference generator or compare with published Nexmark performance results.
+The unnumbered bounded-side-input join extension is not part of Q0 through Q12.
+
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

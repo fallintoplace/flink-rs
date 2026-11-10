@@ -1,5 +1,9 @@
 [workspace]
-members = ["crates/flink-rs-core", "crates/flink-rs-streaming"]
+members = [
+    "crates/flink-rs-core",
+    "crates/flink-rs-streaming",
+    "crates/flink-rs-nexmark",
+]
 resolver = "2"
 
 [workspace.package]
