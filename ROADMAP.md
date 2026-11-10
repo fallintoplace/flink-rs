@@ -83,4 +83,5 @@ behavior, not just a similarly named API.
 - [x] Local deterministic Nexmark smoke runner for numbered queries Q0-Q12
 - [x] Local Yahoo Streaming Benchmark pipeline workload (YSB)
 - [x] Local DEBS 2022 offline market-data workload for EMA and crossover queries
+- [x] Local Theodolite UC1-UC4 workload-shape runner; UC4 uses static direct ancestor fan-out
 - [ ] Compatibility, fault-injection, throughput, latency, and recovery benchmarks

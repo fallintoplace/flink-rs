@@ -271,6 +271,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flink-rs-theodolite"
+version = "0.1.0"
+dependencies = [
+ "flink-rs-streaming",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flink-rs-ysb"
 version = "0.1.0"
 dependencies = [
