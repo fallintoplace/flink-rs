@@ -176,6 +176,78 @@ and single-process throughput numbers are not intended to match Beam's
 reference generator or compare with published Nexmark performance results.
 The unnumbered bounded-side-input join extension is not part of Q0 through Q12.
 
+## Linear Road local workload
+
+The `flink-rs-linearroad` package reads the official 15-column Linear Road
+feed incrementally and writes the five headerless CSV output files used by the
+published validator. It supports the type 0 toll and accident alerts, type 2
+account balance, type 3 daily expenditure, and type 4 travel-time requests.
+
+Run the short official sample through the local DataStream executor:
+
+```sh
+cargo run -p flink-rs-linearroad --release -- \
+  --input datafile20seconds.dat --output-dir target/linearroad --runtime
+```
+
+To measure response times against the sample's simulation clock, pace the local
+DataStream executor:
+
+```sh
+cargo run -p flink-rs-linearroad --release -- \
+  --input datafile20seconds.dat --output-dir target/linearroad-paced \
+  --runtime --pace
+```
+
+The local DataStream executor handles the file incrementally. Run the full
+three-hour feed through it, or cap the replay for a smoke run:
+
+```sh
+cargo run -p flink-rs-linearroad --release -- \
+  --input datafile3hours.dat --output-dir target/linearroad-3hours --runtime
+cargo run -p flink-rs-linearroad --release -- \
+  --input datafile3hours.dat --output-dir target/linearroad-smoke \
+  --max-records 10000 --runtime
+```
+
+Add `--pace` to deliver rows on their simulation timestamps and record meaningful
+response times. This works with both the local DataStream executor and the
+direct replay runner. A three-hour feed then takes three hours to run. Replays
+without `--pace` are fast processing smokes and do not measure Linear Road
+response times.
+
+For the full one-expressway sample, the MITSIM archive includes scripts that
+generate the two historical CSV relations:
+
+```sh
+tar -xzf mitsim.tar.gz historical-stats.pl historical-tolls.pl
+perl historical-stats.pl 0
+max_vid=$(awk -F, '$1 == 0 && $3 > max { max = $3 } END { print max }' datafile3hours.dat)
+perl historical-tolls.pl 1 "$max_vid" .
+```
+
+Then run all input and query types through the paced DataStream executor:
+
+```sh
+cargo run -p flink-rs-linearroad --release -- \
+  --input datafile3hours.dat --output-dir target/linearroad-full \
+  --segment-history xway0.historical-stats \
+  --toll-history historical-tolls.out --runtime --pace
+```
+
+Choose `--start-dow <0..6>` to set the simulation's weekday when interpreting
+travel-time history; the default is 0 (Sunday). Use
+`--travel-time-encoding one-based` for feeds whose DOW and TOD fields use the
+paper's 1-based numbering. If history files are omitted, missing lookups return
+zero, so the resulting type 3 and type 4 values are not suitable for validator
+comparison.
+
+Accident candidates follow the bundled legacy validator's `speed=0` prefilter;
+the paper's Stop predicate uses four repeated positions without that filter.
+The paper clears an accident when a participant moves two miles. The bundled
+2004 validator instead keeps it active for a fixed 120 seconds, so alerts and
+tolls near accident clearing can differ between them.
+
 ## Yahoo Streaming Benchmark workload
 
 The `flink-rs-ysb` package runs the
