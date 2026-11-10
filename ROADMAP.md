@@ -82,4 +82,5 @@ behavior, not just a similarly named API.
 - [ ] Connectors, formats, deployment modes, REST APIs, and command-line tools
 - [x] Local deterministic Nexmark smoke runner for numbered queries Q0-Q12
 - [x] Local Yahoo Streaming Benchmark pipeline workload (YSB)
+- [x] Local Theodolite UC1-UC4 workload-shape runner; UC4 uses static direct ancestor fan-out
 - [ ] Compatibility, fault-injection, throughput, latency, and recovery benchmarks

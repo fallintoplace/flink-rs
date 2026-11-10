@@ -200,5 +200,38 @@ Local throughput is useful for checking the pipeline and this executor; it is
 not comparable with published Yahoo benchmark results, which depend on their
 own deployment and measurement setup.
 
+## Theodolite workload shapes
+
+The `flink-rs-theodolite` package runs local versions of the four
+[Theodolite workloads](https://www.theodolite.rocks/theodolite-benchmarks/),
+using a deterministic sensor/value sequence and epoch-based event timestamps:
+UC1 converts and writes each sensor record, UC2 computes sensor statistics in
+tumbling event-time windows, UC3 groups by sensor and hour before sliding
+window aggregation, and UC4 expands sensor readings to configured ancestor
+groups before window aggregation.
+
+```sh
+cargo run --release -p flink-rs-theodolite -- --uc 2 --events 100000 --load 10000
+cargo run --release -p flink-rs-theodolite -- --uc 3 --events 10000 --load 1000 --utc-offset-minutes 60 --trigger-interval-ms 1000
+cargo run --release -p flink-rs-theodolite -- --uc 4 --events 100000 --no-pace --sensors 10000 --hierarchy-levels 4
+```
+
+The runner reports input throughput, output count, a checksum, and average and
+histogram-based latency bounds. UC1 converts readings to a synthetic JSON
+summary and hashes the output; its schema and sink do not match the official
+converter and storage adapter. UC3 groups by a fixed UTC offset, without
+daylight-saving transitions, and emits early updates on a processing-time
+interval. Its finite local run also emits a final result at the window cleanup
+watermark. UC4 is a fan-out smoke shape: it sends raw readings directly to
+static ancestor groups and computes tumbling-window statistics. It does not
+implement UC4's latest-value state, add/remove tombstones, dynamic registry
+stream, or feedback topology, so its results are not UC4-compatible.
+
+These local runs check workload shapes in the synchronous single-process
+executor. They do not measure Theodolite's Kubernetes resource scaling, demand
+or capacity metrics, or qualify as official Theodolite results. Theodolite
+measures those outcomes across resource and input-load configurations using
+its deployment framework and SLOs.
+
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.
