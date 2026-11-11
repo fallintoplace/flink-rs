@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use flink_rs_streaming::{
     AggregateFunction, DataStream, EventTimeSessionWindows, EventTimeWindowAssigner,
-    ExecutionEnvironment, ExecutionError, GraphValidationError, KeyGroupPartitioning,
-    OperatorStage, OutputTag, PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows,
-    ProcessingTimeWindowAssigner, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
-    RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
-    SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
-    StreamRecord, TriggerContext, TriggerResult, TryAggregateFunction, TumblingEventTimeWindows,
-    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowAssigner,
-    WindowConfigurationError, WindowError, WindowTimeDomain, WindowTrigger,
+    ExecutionEnvironment, ExecutionError, GlobalWindows, GraphValidationError,
+    KeyGroupPartitioning, OperatorStage, OutputTag, PollingSource, PollingSourcePoll,
+    ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner, RichAggregateFunction,
+    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichReduceFunction,
+    RichSourceFunction, SinkFunction, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
+    SourceContext, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext,
+    TriggerResult, TryAggregateFunction, TumblingEventTimeWindows, TumblingProcessingTimeWindows,
+    Watermark, WatermarkStatus, WindowAssigner, WindowConfigurationError, WindowError,
+    WindowTimeDomain, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -8766,4 +8767,110 @@ fn session_windows_reject_triggers_without_merge_support() {
         windowed.trigger(EveryTwoElements),
         Err(WindowConfigurationError::CustomTriggerOnMergingAssigner)
     ));
+}
+
+#[test]
+fn global_windows_do_not_emit_without_a_custom_trigger() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(("a", 2), 1),
+            StreamRecord::with_timestamp(("b", 7), 2),
+            StreamRecord::with_timestamp(("a", 3), 3),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(GlobalWindows::new())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(result.values().unwrap().is_empty());
+}
+
+#[test]
+fn global_windows_emit_when_a_custom_trigger_fires() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 2), 1),
+            StreamRecord::with_timestamp(('b', 7), 2),
+            StreamRecord::with_timestamp(('a', 3), 3),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(GlobalWindows::new())
+        .trigger(EveryTwoElements)
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let values = result
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(StreamRecord::into_value)
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![('a', 5)]);
+}
+
+#[test]
+fn bounded_record_source_is_lazy_and_emits_its_final_watermark() {
+    let environment = ExecutionEnvironment::new();
+    let generated = Arc::new(AtomicUsize::new(0));
+    let source_generated = Arc::clone(&generated);
+    let result = environment
+        .from_record_source(move || {
+            let source_generated = Arc::clone(&source_generated);
+            (0..2).map(move |value| {
+                source_generated.fetch_add(1, Ordering::Relaxed);
+                StreamRecord::with_timestamp(('a', value), value as i64)
+            })
+        })
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    assert_eq!(generated.load(Ordering::Relaxed), 0);
+    environment.execute().unwrap();
+    assert_eq!(generated.load(Ordering::Relaxed), 2);
+
+    let values = result
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(StreamRecord::into_value)
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![('a', 1)]);
+}
+
+#[test]
+fn keyed_sink_receives_selected_key_and_original_value() {
+    let environment = ExecutionEnvironment::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_seen = std::sync::Arc::clone(&seen);
+    environment
+        .from_collection([
+            (1, "first".to_owned()),
+            (2, "second".to_owned()),
+            (1, "third".to_owned()),
+        ])
+        .key_by(|(key, _)| *key)
+        .sink(move |key, value| {
+            sink_seen.lock().unwrap().push((*key, value.1.clone()));
+            Ok::<_, std::convert::Infallible>(())
+        });
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (1, "first".to_owned()),
+            (2, "second".to_owned()),
+            (1, "third".to_owned()),
+        ]
+    );
 }

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
@@ -252,6 +253,7 @@ pub(crate) fn execute(graph: ExecutableGraph) -> Result<ExecutionReport, Executi
 fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
     graph.nodes.values().all(|node| match &node.operator {
         Operator::Source(_)
+        | Operator::IteratorSource(_)
         | Operator::PollingSource(_)
         | Operator::RichBoundedSource(_)
         | Operator::Map(_)
@@ -300,6 +302,16 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
 
         let output = match &node.operator {
             Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
+            Operator::IteratorSource(source) => {
+                let events =
+                    callback(
+                        node,
+                        OperatorStage::Process,
+                        None,
+                        || Ok(source().collect()),
+                    )?;
+                OperatorOutput::main(finish_bounded_source(events))
+            }
             Operator::RichBoundedSource(source) => {
                 OperatorOutput::main(run_rich_bounded_source(node, source)?)
             }
@@ -360,7 +372,30 @@ struct NodeCounters {
     late_records_dropped: usize,
 }
 
-type ExecutionCounters = HashMap<StreamNodeId, NodeCounters>;
+type ExecutionCounters =
+    HashMap<StreamNodeId, NodeCounters, BuildHasherDefault<ExecutionCounterHasher>>;
+
+#[derive(Default)]
+struct ExecutionCounterHasher(u64);
+
+impl Hasher for ExecutionCounterHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        self.0 = hash;
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = value as u64;
+    }
+}
 
 // Bound blocking so other sources and processing-time timers get regular turns.
 const MULTI_SOURCE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -371,6 +406,10 @@ enum IncrementalSource {
     Bounded {
         events: Vec<RuntimeEvent>,
         next_event: usize,
+    },
+    Iterator {
+        events: Box<dyn Iterator<Item = RuntimeEvent> + Send>,
+        emitted_final_watermark: bool,
     },
 }
 
@@ -386,6 +425,21 @@ impl IncrementalSource {
                 *next_event += 1;
                 Ok(RuntimeSourcePoll::Event(event.clone()))
             }
+            Self::Iterator {
+                events,
+                emitted_final_watermark,
+            } => {
+                if let Some(event) = events.next() {
+                    return Ok(RuntimeSourcePoll::Event(event));
+                }
+                if !*emitted_final_watermark {
+                    *emitted_final_watermark = true;
+                    return Ok(RuntimeSourcePoll::Event(RuntimeEvent::Watermark(
+                        Watermark::MAX,
+                    )));
+                }
+                Ok(RuntimeSourcePoll::Finished)
+            }
         }
     }
 
@@ -398,6 +452,7 @@ impl IncrementalSource {
             Self::Polling(source) => source.close(),
             Self::RichBounded(source) => source.close(),
             Self::Bounded { .. } => Ok(()),
+            Self::Iterator { .. } => Ok(()),
         }
     }
 
@@ -406,6 +461,7 @@ impl IncrementalSource {
             Self::Polling(source) => source.open(),
             Self::RichBounded(source) => source.open(),
             Self::Bounded { .. } => Ok(()),
+            Self::Iterator { .. } => Ok(()),
         }
     }
 }
@@ -429,7 +485,27 @@ type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
 
 /// Runs bounded and polling inputs through the event-at-a-time executor.
 fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
+    execute_incremental_graph_with_dispatch(graph, true)
+}
+
+fn execute_incremental_graph_with_dispatch(
+    graph: ExecutableGraph,
+    allow_linear_dispatch: bool,
+) -> Result<ExecutionReport, ExecutionError> {
     let order = incremental_graph_order(&graph)?;
+    let linear_dispatch =
+        allow_linear_dispatch && is_single_source_single_sink_chain(&order, &graph.nodes);
+    let ordered_nodes = order
+        .iter()
+        .map(|node_id| {
+            graph
+                .nodes
+                .get(node_id)
+                .expect("validated graph node exists")
+        })
+        .collect::<Vec<_>>();
+    let single_event_dispatch =
+        linear_dispatch && is_single_event_linear_chain(&order, &ordered_nodes);
     let sink_ids = order
         .iter()
         .filter_map(|node_id| {
@@ -448,6 +524,13 @@ fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, 
                     events: run_source(node, factory)?,
                     next_event: 0,
                 }),
+                Operator::IteratorSource(factory) => {
+                    let events = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+                    Some(IncrementalSource::Iterator {
+                        events,
+                        emitted_final_watermark: false,
+                    })
+                }
                 Operator::PollingSource(factory) => {
                     let factory = Arc::clone(factory);
                     let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
@@ -528,7 +611,7 @@ fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, 
 
     let execution = (|| {
         run_rich_bounded_sources(&mut sources, &graph.nodes)?;
-        let mut counters = ExecutionCounters::new();
+        let mut counters = ExecutionCounters::default();
         let mut next_source_index = 0;
 
         loop {
@@ -578,18 +661,44 @@ fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, 
 
             match result {
                 RuntimeSourcePoll::Event(event) => {
-                    let events =
-                        normalize_polling_source_event(event, &mut sources[source_index].status);
-                    if !events.is_empty() {
-                        process_incremental_output(
-                            OperatorOutput::main(events),
+                    if single_event_dispatch {
+                        process_linear_source_event(
+                            event,
+                            &mut sources[source_index].status,
                             source_order_index,
                             &order,
-                            &graph.nodes,
+                            &ordered_nodes,
                             &mut operators,
-                            &mut union_states,
                             &mut counters,
                         )?;
+                    } else {
+                        let events = normalize_polling_source_event(
+                            event,
+                            &mut sources[source_index].status,
+                        );
+                        if !events.is_empty() {
+                            let output = OperatorOutput::main(events);
+                            if linear_dispatch {
+                                process_linear_incremental_output(
+                                    output,
+                                    source_order_index,
+                                    &order,
+                                    &ordered_nodes,
+                                    &mut operators,
+                                    &mut counters,
+                                )?;
+                            } else {
+                                process_incremental_output(
+                                    output,
+                                    source_order_index,
+                                    &order,
+                                    &graph.nodes,
+                                    &mut operators,
+                                    &mut union_states,
+                                    &mut counters,
+                                )?;
+                            }
+                        }
                     }
                 }
                 RuntimeSourcePoll::Pending => {
@@ -741,7 +850,9 @@ fn run_rich_bounded_sources(
             IncrementalSource::RichBounded(rich_source) => {
                 callback(node, OperatorStage::Process, None, || rich_source.run())
             }
-            IncrementalSource::Polling(_) | IncrementalSource::Bounded { .. } => {
+            IncrementalSource::Polling(_)
+            | IncrementalSource::Bounded { .. }
+            | IncrementalSource::Iterator { .. } => {
                 unreachable!("checked rich bounded source variant")
             }
         };
@@ -916,7 +1027,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
                 source_count += 1;
                 node.parents.is_empty()
             }
-            Operator::Source(_) => {
+            Operator::Source(_) | Operator::IteratorSource(_) => {
                 source_count += 1;
                 node.parents.is_empty()
             }
@@ -1203,13 +1314,314 @@ fn process_incremental_output(
                 }
                 OperatorOutput::default()
             }
-            Operator::PollingSource(_) | Operator::RichBoundedSource(_) | Operator::Source(_) => {
+            Operator::PollingSource(_)
+            | Operator::RichBoundedSource(_)
+            | Operator::Source(_)
+            | Operator::IteratorSource(_) => {
                 return Err(unsupported_incremental_graph());
             }
         };
 
         add_incremental_output_metrics(*node_id, &output, counters)?;
         outputs.insert(*node_id, output);
+    }
+    Ok(())
+}
+
+fn is_single_source_single_sink_chain(
+    order: &[StreamNodeId],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> bool {
+    if order.len() < 2 || order.len() != nodes.len() {
+        return false;
+    }
+
+    let mut child_counts = HashMap::<StreamNodeId, usize>::with_capacity(order.len());
+    for node in nodes.values() {
+        for parent_id in &node.parents {
+            *child_counts.entry(*parent_id).or_default() += 1;
+        }
+    }
+
+    for (index, node_id) in order.iter().enumerate() {
+        let Some(node) = nodes.get(node_id) else {
+            return false;
+        };
+        if index == 0 {
+            if !node.parents.is_empty()
+                || !matches!(
+                    &node.operator,
+                    Operator::Source(_)
+                        | Operator::IteratorSource(_)
+                        | Operator::PollingSource(_)
+                        | Operator::RichBoundedSource(_)
+                )
+            {
+                return false;
+            }
+        } else if node.parents.as_slice() != [order[index - 1]] {
+            return false;
+        }
+
+        if index + 1 == order.len() {
+            if !matches!(&node.operator, Operator::Sink { .. })
+                || child_counts.contains_key(node_id)
+            {
+                return false;
+            }
+        } else if child_counts.get(node_id) != Some(&1)
+            || (index > 0
+                && matches!(
+                    &node.operator,
+                    Operator::Source(_)
+                        | Operator::IteratorSource(_)
+                        | Operator::PollingSource(_)
+                        | Operator::RichBoundedSource(_)
+                ))
+            || matches!(&node.operator, Operator::Sink { .. })
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_single_event_linear_chain(order: &[StreamNodeId], nodes: &[&OperatorNode]) -> bool {
+    order.iter().enumerate().all(|(index, _)| {
+        let operator = &nodes[index].operator;
+        match (index, operator) {
+            (0, Operator::Source(_) | Operator::IteratorSource(_) | Operator::PollingSource(_)) => {
+                true
+            }
+            (_, Operator::Map(_) | Operator::Filter(_))
+            | (_, Operator::Reduce(_))
+            | (_, Operator::WindowReduce(_))
+            | (_, Operator::RichMap(_) | Operator::RichFlatMap(_) | Operator::RichFilter(_)) => {
+                index != 0
+            }
+            (_, Operator::Sink { .. }) => index + 1 == order.len(),
+            _ => false,
+        }
+    })
+}
+
+fn process_linear_source_event(
+    event: RuntimeEvent,
+    status: &mut WatermarkStatus,
+    producer_index: usize,
+    order: &[StreamNodeId],
+    nodes: &[&OperatorNode],
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut ExecutionCounters,
+) -> Result<(), ExecutionError> {
+    match event {
+        RuntimeEvent::WatermarkStatus(next) if next == *status => Ok(()),
+        RuntimeEvent::WatermarkStatus(next) => {
+            *status = next;
+            process_linear_single_event(
+                RuntimeEvent::WatermarkStatus(next),
+                producer_index,
+                order,
+                nodes,
+                operators,
+                counters,
+            )
+        }
+        event @ (RuntimeEvent::Record(_) | RuntimeEvent::Watermark(_)) if status.is_idle() => {
+            *status = WatermarkStatus::Active;
+            process_linear_single_event(
+                RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
+                producer_index,
+                order,
+                nodes,
+                operators,
+                counters,
+            )?;
+            process_linear_single_event(event, producer_index, order, nodes, operators, counters)
+        }
+        event => {
+            process_linear_single_event(event, producer_index, order, nodes, operators, counters)
+        }
+    }
+}
+
+fn process_linear_single_event(
+    mut event: RuntimeEvent,
+    producer_index: usize,
+    order: &[StreamNodeId],
+    nodes: &[&OperatorNode],
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut ExecutionCounters,
+) -> Result<(), ExecutionError> {
+    add_incremental_single_event_output(order[producer_index], &event, counters)?;
+
+    for (index, node_id) in order.iter().enumerate().skip(producer_index + 1) {
+        let node = nodes[index];
+        let is_record = matches!(event, RuntimeEvent::Record(_));
+        let record_index = if is_record {
+            Some(add_incremental_records_in(counters, *node_id, 1)?)
+        } else {
+            None
+        };
+
+        match &node.operator {
+            Operator::Map(mapper) => {
+                event = match event {
+                    RuntimeEvent::Record(record) => {
+                        let value = callback(node, OperatorStage::Process, record_index, || {
+                            mapper(&record)
+                        })?;
+                        RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
+                    }
+                    event => event,
+                };
+                add_incremental_single_event_output(*node_id, &event, counters)?;
+            }
+            Operator::Filter(predicate) => {
+                if let RuntimeEvent::Record(record) = &event {
+                    let keep = callback(node, OperatorStage::Process, record_index, || {
+                        predicate(record)
+                    })?;
+                    if !keep {
+                        break;
+                    }
+                }
+                add_incremental_single_event_output(*node_id, &event, counters)?;
+            }
+            Operator::Reduce(_)
+            | Operator::WindowReduce(_)
+            | Operator::RichMap(_)
+            | Operator::RichFlatMap(_)
+            | Operator::RichFilter(_) => {
+                let operator = operators
+                    .get_mut(node_id)
+                    .expect("stateful graph node was initialized");
+                let next = run_incremental_call_with_record_index(node, record_index, || {
+                    operator.process_event(&event)
+                })?;
+                if next.output.main.is_empty() && next.output.side_outputs.is_empty() {
+                    add_incremental_output_metrics(*node_id, &next.output, counters)?;
+                    return Ok(());
+                }
+                return process_linear_incremental_output(
+                    next.output,
+                    index,
+                    order,
+                    nodes,
+                    operators,
+                    counters,
+                );
+            }
+            Operator::Sink { invoke, .. } => {
+                if let RuntimeEvent::Record(record) = &event {
+                    callback(node, OperatorStage::Process, record_index, || {
+                        invoke(record)
+                    })?;
+                }
+                return Ok(());
+            }
+            _ => return Err(unsupported_incremental_graph()),
+        }
+    }
+    Ok(())
+}
+
+fn add_incremental_single_event_output(
+    node_id: StreamNodeId,
+    event: &RuntimeEvent,
+    counters: &mut ExecutionCounters,
+) -> Result<(), ExecutionError> {
+    if matches!(event, RuntimeEvent::Record(_)) {
+        let metrics = counters.entry(node_id).or_default();
+        metrics.records_out = metrics
+            .records_out
+            .checked_add(1)
+            .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
+    }
+    Ok(())
+}
+
+/// Dispatches through a single-parent chain without building a node-output map
+/// or cloning the incoming event vector at every operator.
+fn process_linear_incremental_output(
+    output: OperatorOutput,
+    producer_index: usize,
+    order: &[StreamNodeId],
+    ordered_nodes: &[&OperatorNode],
+    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    counters: &mut ExecutionCounters,
+) -> Result<(), ExecutionError> {
+    let producer_id = order[producer_index];
+    add_incremental_output_metrics(producer_id, &output, counters)?;
+    let mut input = output;
+
+    for (index, node_id) in order.iter().enumerate().skip(producer_index + 1) {
+        let node = ordered_nodes[index];
+        let output = match &node.operator {
+            Operator::Map(mapper) => run_incremental_map(node, &input.main, mapper, counters)?,
+            Operator::FlatMap(mapper) => {
+                run_incremental_flat_map(node, &input.main, mapper, counters)?
+            }
+            Operator::Filter(predicate) => {
+                run_incremental_filter(node, &input.main, predicate, counters)?
+            }
+            Operator::Reduce(_)
+            | Operator::WindowReduce(_)
+            | Operator::RichMap(_)
+            | Operator::RichFlatMap(_)
+            | Operator::RichFilter(_) => {
+                let input_records = record_count(&input.main);
+                let mut record_index =
+                    add_incremental_records_in(counters, *node_id, input_records)?;
+                let operator = operators
+                    .get_mut(node_id)
+                    .expect("stateful graph node was initialized");
+                let mut output = OperatorOutput::default();
+                for event in &input.main {
+                    let is_record = matches!(event, RuntimeEvent::Record(_));
+                    let next = run_incremental_call_with_record_index(
+                        node,
+                        is_record.then_some(record_index),
+                        || operator.process_event(event),
+                    )?;
+                    append_operator_output(&mut output, next.output);
+                    if is_record {
+                        record_index += 1;
+                    }
+                }
+                output
+            }
+            Operator::SideOutput(tag_id) => {
+                let output = OperatorOutput::main(side_output_events(&input, tag_id));
+                add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                output
+            }
+            Operator::Sink { invoke, .. } => {
+                let mut record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                for event in &input.main {
+                    let RuntimeEvent::Record(record) = event else {
+                        continue;
+                    };
+                    callback(node, OperatorStage::Process, Some(record_index), || {
+                        invoke(record)
+                    })?;
+                    record_index += 1;
+                }
+                OperatorOutput::default()
+            }
+            Operator::Union
+            | Operator::Source(_)
+            | Operator::IteratorSource(_)
+            | Operator::PollingSource(_)
+            | Operator::RichBoundedSource(_) => {
+                return Err(unsupported_incremental_graph());
+            }
+        };
+
+        add_incremental_output_metrics(*node_id, &output, counters)?;
+        input = output;
     }
     Ok(())
 }
@@ -1741,12 +2153,97 @@ impl RecordAttributesCombiner {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordAttributesCombiner, normalize_polling_source_event, run_map, run_union};
+    use super::{
+        RecordAttributesCombiner, execute_incremental_graph_with_dispatch, incremental_graph_order,
+        is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
+    };
     use crate::graph::{
-        GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord, SharedValue,
+        ExecutableGraph, GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord,
+        SharedValue,
     };
     use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    type CollectedRecords = Arc<Mutex<Vec<(i32, Option<i64>)>>>;
+
+    fn linear_map_graph(collected: CollectedRecords) -> ExecutableGraph {
+        let mut builder = GraphBuilder::new();
+        let events = vec![
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(3), Some(10))),
+            RuntimeEvent::Watermark(Watermark::new(10)),
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(8), Some(20))),
+            RuntimeEvent::Watermark(Watermark::MAX),
+        ];
+        let source = builder.add_source::<i32>("source", Arc::new(move || Ok(events.clone())));
+        let mapped = builder.add_map::<i32, i32>(
+            source,
+            Arc::new(|record| {
+                let value = record.value.downcast_ref::<i32>().unwrap();
+                Ok(Arc::new(value + 1) as SharedValue)
+            }),
+        );
+        builder.add_sink::<i32>(
+            mapped,
+            Arc::new(|| Ok(())),
+            Arc::new(move |record| {
+                let value = *record.value.downcast_ref::<i32>().unwrap();
+                collected.lock().unwrap().push((value, record.timestamp));
+                Ok(())
+            }),
+            Arc::new(|| Ok(())),
+        );
+        builder.executable_graph().unwrap()
+    }
+
+    #[test]
+    fn linear_dispatch_matches_general_dispatch_for_records_and_control_events() {
+        let general_records = Arc::new(Mutex::new(Vec::new()));
+        let general_graph = linear_map_graph(Arc::clone(&general_records));
+        let order = incremental_graph_order(&general_graph).unwrap();
+        assert!(is_single_source_single_sink_chain(
+            &order,
+            &general_graph.nodes
+        ));
+        let general_report = execute_incremental_graph_with_dispatch(general_graph, false).unwrap();
+
+        let linear_records = Arc::new(Mutex::new(Vec::new()));
+        let linear_graph = linear_map_graph(Arc::clone(&linear_records));
+        let linear_report = execute_incremental_graph_with_dispatch(linear_graph, true).unwrap();
+
+        assert_eq!(linear_report, general_report);
+        assert_eq!(
+            *linear_records.lock().unwrap(),
+            *general_records.lock().unwrap()
+        );
+        assert_eq!(
+            *linear_records.lock().unwrap(),
+            vec![(4, Some(10)), (9, Some(20))]
+        );
+    }
+
+    #[test]
+    fn linear_dispatch_rejects_fanout_graphs() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
+        let mapped =
+            builder.add_map::<i32, i32>(source, Arc::new(|record| Ok(Arc::clone(&record.value))));
+        builder.add_sink::<i32>(
+            mapped,
+            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
+            Arc::new(|| Ok(())),
+        );
+        builder.add_sink::<i32>(
+            mapped,
+            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
+            Arc::new(|| Ok(())),
+        );
+        let graph = builder.executable_graph().unwrap();
+        let order = incremental_graph_order(&graph).unwrap();
+
+        assert!(!is_single_source_single_sink_chain(&order, &graph.nodes));
+    }
 
     #[test]
     fn polling_source_events_reactivate_an_idle_source_before_forwarding() {

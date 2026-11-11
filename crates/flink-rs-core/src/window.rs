@@ -152,6 +152,13 @@ pub fn window_start_with_offset(
         return Err(WindowError::InvalidSize { size: interval });
     }
 
+    if let Some(delta) = timestamp.checked_sub(offset) {
+        let remainder = delta.rem_euclid(interval);
+        if let Some(start) = timestamp.checked_sub(remainder) {
+            return Ok(start);
+        }
+    }
+
     let interval = i128::from(interval);
     let timestamp_wide = i128::from(timestamp);
     let delta = timestamp_wide - i128::from(offset);
@@ -387,8 +394,11 @@ fn assign_tumbling_window(
     base_offset: i64,
     stagger_offset: i64,
 ) -> Result<TimeWindow, WindowError> {
-    let offset =
-        (i128::from(base_offset) + i128::from(stagger_offset)).rem_euclid(i128::from(size)) as i64;
+    let offset = if stagger_offset == 0 {
+        base_offset.rem_euclid(size)
+    } else {
+        (i128::from(base_offset) + i128::from(stagger_offset)).rem_euclid(i128::from(size)) as i64
+    };
     let start = window_start_with_offset(timestamp, offset, size)?;
     let end = i64::try_from(i128::from(start) + i128::from(size))
         .map_err(|_| WindowError::ArithmeticOverflow)?;
