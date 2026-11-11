@@ -164,4 +164,3 @@ fn graph_with_a_mismatched_operator_implementation_is_rejected() {
         GraphValidationError::OperatorKindMismatch { node_id: filter }
     );
 }
-
