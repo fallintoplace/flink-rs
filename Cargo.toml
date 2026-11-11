@@ -8,6 +8,7 @@ members = [
     "crates/flink-rs-debs2014",
     "crates/flink-rs-flink-jmh",
     "crates/flink-rs-linearroad",
+    "crates/flink-rs-debs2022",
 ]
 resolver = "2"
 
