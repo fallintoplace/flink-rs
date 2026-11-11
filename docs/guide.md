@@ -1,0 +1,91 @@
+# DataStream API guide
+
+`flink-rs` provides a typed DataStream API for building local streaming
+pipelines. The API is split into core stream types and runtime operations.
+
+## Stream building blocks
+
+The `flink-rs-core` crate contains timestamped records, latency markers,
+backlog attributes, watermarks, watermark generators, and time-window types.
+
+The `flink-rs-streaming` crate builds pipelines from bounded collections,
+record sources, rich bounded sources, and polling sources. It includes:
+
+- `map`, `flat_map`, `filter`, and fallible `try_` variants.
+- `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
+- Window reductions and aggregations with separate input, accumulator, and
+  result types.
+- `union`, typed sinks, and validated execution plans.
+
+Rich transforms create fresh function state for each execution. Their `open`
+and `close` hooks wrap processing in bounded and polling pipelines. Rich
+bounded sources provide a `SourceContext` for records, timestamps, watermarks,
+and control events.
+
+## Timestamps and control events
+
+Use `StreamRecord` to attach timestamps to values. Transformations preserve
+record timestamps and forward latency markers, backlog attributes, watermarks,
+and active/idle status changes. Bounded sources emit a final `MAX` watermark
+when they finish.
+
+`from_subpartitioned_elements` accepts a subpartition index with each element.
+The runtime combines subpartition watermarks before forwarding them. Unions
+process inputs in round-robin order, merge watermark progress, and combine
+backlog attributes.
+
+## Keyed streams and windows
+
+Keyed streams support tumbling and sliding event-time windows, as well as
+processing-time windows. Event-time and processing-time sessions can use fixed
+or value-dependent gaps.
+
+Window triggers can hold named per-window state, register event-time and
+processing-time timers, and return fire or purge results. Merging session
+triggers can combine state and re-register timers in `on_merge`. Custom window
+assigners can define pairwise merge policies.
+
+Tumbling windows support aligned, random, and natural staggering. Allowed
+lateness keeps event-time state through its cleanup watermark. Accepted late
+records update the result, while a typed `OutputTag` collects records that are
+late for every assigned window.
+
+`KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
+local executor carries the selected owner into keyed and window state.
+
+## Event-time window example
+
+This pipeline sums two timestamped shop records into one tumbling window:
+
+```rust
+use std::time::Duration;
+
+use flink_rs_streaming::{
+    ExecutionEnvironment, OutputTag, StreamRecord, TumblingEventTimeWindows,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let late_tag = OutputTag::<(&str, i32)>::new("late-records");
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(("shop-1", 2), 1_000),
+            StreamRecord::with_timestamp(("shop-1", 3), 1_500),
+        ])
+        .key_by(|(shop, _)| *shop)
+        .window(TumblingEventTimeWindows::new(1_000, 0)?)
+        .allowed_lateness(Duration::from_secs(5))?
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+    let late = result.get_side_output(&late_tag).collect_records();
+
+    environment.execute()?;
+    assert_eq!(
+        result.values()?,
+        vec![StreamRecord::with_timestamp(("shop-1", 5), 1_999)]
+    );
+    assert!(late.values()?.is_empty());
+    Ok(())
+}
+```
