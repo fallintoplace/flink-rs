@@ -43,6 +43,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flink-rs-tpcx-iot"
+version = "0.1.0"
+dependencies = [
+ "flink-rs-streaming",
+ "serde_json",
+]
+
+[[package]]
 name = "flink-rs-ysb"
 version = "0.1.0"
 dependencies = [
