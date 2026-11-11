@@ -2392,6 +2392,16 @@ where
     pub const fn node_id(&self) -> StreamNodeId {
         self.stream.node_id
     }
+
+    /// Adds a terminal sink that receives both the selected key and its value.
+    pub fn sink<F, E>(&self, sink: F) -> DataStreamSink
+    where
+        F: Fn(&K, &T) -> Result<(), E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        self.stream
+            .sink(move |record| sink(&record.key, record.value.as_ref()))
+    }
 }
 
 impl<K, T> KeyedStream<K, T>
@@ -2803,6 +2813,34 @@ pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
         candidate
             .intersects(existing)
             .then(|| candidate.cover(existing))
+    }
+}
+
+/// Assigns every record to one window that closes when event time reaches its maximum.
+///
+/// The local executor uses the full representable `TimeWindow` bounds. As in
+/// Flink, bounded inputs close this window when they emit their final maximum
+/// watermark; an unbounded input must advance event time to close it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GlobalWindows;
+
+impl GlobalWindows {
+    /// Creates the global window assigner.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl<T> EventTimeWindowAssigner<T> for GlobalWindows
+where
+    T: Send + Sync + 'static,
+{
+    fn assign_windows(
+        &self,
+        _value: &T,
+        _timestamp: Option<i64>,
+    ) -> Result<Vec<TimeWindow>, WindowError> {
+        Ok(vec![TimeWindow::new(i64::MIN, i64::MAX)?])
     }
 }
 

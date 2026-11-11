@@ -200,5 +200,70 @@ Local throughput is useful for checking the pipeline and this executor; it is
 not comparable with published Yahoo benchmark results, which depend on their
 own deployment and measurement setup.
 
+## DSPBench fraud detection
+
+The `flink-rs-dspbench` package runs DSPBench's local Markov predictor. It
+groups by card, keeps the latest five states, scores adjacent transitions by
+their miss probabilities, and emits scores above the default `0.96` threshold.
+The embedded transition matrix is from the
+[DSPBench repository](https://github.com/GMAP/DSPBench). A deterministic source
+is used by default; pass the DSPBench `card,transaction,state` CSV to run its
+provided workload data.
+
+```sh
+cargo run --release -p flink-rs-dspbench
+cargo run --release -p flink-rs-dspbench -- \
+  --input /path/to/DSPBench/dspbench-flink/data/credit-card.dat
+```
+
+This ports the default DSPBench Markov configuration into the synchronous
+local executor. Its throughput is not comparable to a distributed DSPBench
+result.
+
+## DEBS 2014 Smart Homes
+
+The `flink-rs-debs2014` package runs the [Grand Challenge's two queries](https://debs.org/grand-challenges/2014/)
+over timestamp-ordered seven-column measurements. Load prediction keeps per-plug
+and per-house slice averages for 1, 5, 15, 60, and 120 minutes and uses prior
+days at the same time-of-day as the model. Outlier detection maintains exact
+sliding medians for one-hour and 24-hour windows and emits a house percentage
+only when that percentage changes.
+
+```sh
+cargo run --release -p flink-rs-debs2014
+cargo run --release -p flink-rs-debs2014 -- \
+  --input /path/to/smart-home.csv --max-records 100000 --query all
+```
+
+With no input path, the runner creates two deterministic days of measurements
+at 30-second intervals so both queries produce results. The local executor
+buffers bounded input and output in memory, so keep file runs bounded. The
+official challenge's test file contains 100 million events, and its full data
+file is available by request; this local runner does not report official DEBS
+throughput or latency results.
+
+## Apache Flink JMH workload ports
+
+The `flink-rs-flink-jmh` Criterion suite ports the four Flink
+[`WindowBenchmarks`](https://github.com/apache/flink-benchmarks/blob/master/src/main/java/org/apache/flink/benchmark/WindowBenchmarks.java)
+cases (global, tumbling, sliding, and session windows) and the tuple and array
+[`KeyByBenchmarks`](https://github.com/apache/flink-benchmarks/blob/master/src/main/java/org/apache/flink/benchmark/KeyByBenchmarks.java)
+cases. It uses the same event schedule, key counts, window lengths, and doubled
+window values. The Rust harness uses
+Criterion because JMH runs Java code; these figures are not direct Flink-vs-Rust
+JMH comparisons. The local executor also does not perform Flink's parallel
+network shuffle.
+
+```sh
+cargo bench -p flink-rs-flink-jmh --bench flink_jmh_port
+FLINK_RS_JMH_RECORDS=7000000 \
+FLINK_RS_JMH_TUPLE_KEYBY_RECORDS=15000000 \
+FLINK_RS_JMH_ARRAY_KEYBY_RECORDS=7000000 \
+  cargo bench -p flink-rs-flink-jmh --bench flink_jmh_port
+```
+
+The default is 100,000 records per case for a quick local run. The heavier
+command uses the invocation sizes from Apache Flink's source.
+
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

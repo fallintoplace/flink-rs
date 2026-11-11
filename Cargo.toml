@@ -4,6 +4,9 @@ members = [
     "crates/flink-rs-streaming",
     "crates/flink-rs-nexmark",
     "crates/flink-rs-ysb",
+    "crates/flink-rs-dspbench",
+    "crates/flink-rs-debs2014",
+    "crates/flink-rs-flink-jmh",
 ]
 resolver = "2"
 
