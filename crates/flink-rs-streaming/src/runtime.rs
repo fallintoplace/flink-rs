@@ -2019,6 +2019,46 @@ impl UnionEventMerger {
             record_attributes: RecordAttributesCombiner::new(input_count),
         }
     }
+    fn forward_event(
+        &mut self,
+        node: &OperatorNode,
+        channel: usize,
+        event: &RuntimeEvent,
+        output: &mut Vec<RuntimeEvent>,
+        valve_output: &mut CollectedWatermarks,
+    ) -> Result<(), ExecutionError> {
+        match event {
+            RuntimeEvent::Record(_) => output.push(event.clone()),
+            RuntimeEvent::LatencyMarker(marker) => {
+                output.push(RuntimeEvent::LatencyMarker(*marker));
+            }
+            RuntimeEvent::RecordAttributes(attributes) => {
+                if let Some(attributes) = self
+                    .record_attributes
+                    .input_record_attributes(channel, *attributes)
+                {
+                    output.push(RuntimeEvent::RecordAttributes(attributes));
+                }
+            }
+            RuntimeEvent::Watermark(watermark) => self
+                .valve
+                .input_watermark(channel, *watermark, valve_output)
+                .map_err(|error| ExecutionError::WatermarkValveFailed {
+                    node_id: node.descriptor.id,
+                    message: error.to_string(),
+                })?,
+            RuntimeEvent::WatermarkStatus(status) => self
+                .valve
+                .input_watermark_status(channel, *status, valve_output)
+                .map_err(|error| ExecutionError::WatermarkValveFailed {
+                    node_id: node.descriptor.id,
+                    message: error.to_string(),
+                })?,
+        }
+        output.append(&mut valve_output.0);
+        Ok(())
+    }
+
 }
 
 fn run_union(
@@ -2051,35 +2091,8 @@ fn run_union_inputs(
             };
             positions[input_index] += 1;
             advanced = true;
-            match event {
-                RuntimeEvent::Record(_) => output.push(event.clone()),
-                RuntimeEvent::LatencyMarker(marker) => {
-                    output.push(RuntimeEvent::LatencyMarker(*marker));
-                }
-                RuntimeEvent::RecordAttributes(attributes) => {
-                    if let Some(attributes) = merger
-                        .record_attributes
-                        .input_record_attributes(*channel, *attributes)
-                    {
-                        output.push(RuntimeEvent::RecordAttributes(attributes));
-                    }
-                }
-                RuntimeEvent::Watermark(watermark) => merger
-                    .valve
-                    .input_watermark(*channel, *watermark, &mut valve_output)
-                    .map_err(|error| ExecutionError::WatermarkValveFailed {
-                        node_id: node.descriptor.id,
-                        message: error.to_string(),
-                    })?,
-                RuntimeEvent::WatermarkStatus(status) => merger
-                    .valve
-                    .input_watermark_status(*channel, *status, &mut valve_output)
-                    .map_err(|error| ExecutionError::WatermarkValveFailed {
-                        node_id: node.descriptor.id,
-                        message: error.to_string(),
-                    })?,
-            }
-            output.append(&mut valve_output.0);
+            merger.forward_event(node, *channel, event, &mut output, &mut valve_output)?;
+
         }
         if !advanced {
             break;
