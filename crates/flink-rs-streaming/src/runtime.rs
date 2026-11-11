@@ -483,7 +483,9 @@ struct PollingTimerSnapshot {
 
 type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
 
-fn build_incremental_source(node: &OperatorNode) -> Result<Option<IncrementalSource>, ExecutionError> {
+fn build_incremental_source(
+    node: &OperatorNode,
+) -> Result<Option<IncrementalSource>, ExecutionError> {
     let source = match &node.operator {
         Operator::Source(factory) => Some(IncrementalSource::Bounded {
             events: run_source(node, factory)?,
