@@ -1368,7 +1368,6 @@ mod window_timer_tests {
             value: Some(Arc::new(1)),
             insertion_order,
             trigger_state,
-            processing_time_cleanup_timer: None,
         }
     }
 
@@ -1610,6 +1609,12 @@ mod window_timer_tests {
             (('a', first_window), accumulator(0, &[50, 60])),
             (('b', second_window), accumulator(1, &[50])),
         ]);
+        for ((_, window), accumulator) in &mut state {
+            accumulator
+                .trigger_state
+                .event_time_timers
+                .insert(window.max_timestamp());
+        }
         let mut timer_index = ProcessingTimeTimerIndex::default();
         timer_index.register(50);
         timer_index.register(50);
@@ -3942,6 +3947,11 @@ impl fmt::Display for TriggerStateError {
 impl std::error::Error for TriggerStateError {}
 
 /// Decides when a window should emit or purge its contents.
+///
+/// Within each time domain, user and cleanup timers share one registration
+/// per key, window, and timestamp. Timed windows register finite cleanup after
+/// each accepted `on_element` callback. Deleting that timer from a later
+/// callback cancels cleanup until another accepted record registers it again.
 pub trait WindowTrigger<T, W: Window = TimeWindow>: Send + Sync + 'static {
     /// Returns whether this trigger uses processing-time context or timers.
     ///
@@ -4231,7 +4241,6 @@ struct WindowAccumulator<A> {
     value: Option<A>,
     insertion_order: usize,
     trigger_state: WindowTriggerState,
-    processing_time_cleanup_timer: Option<i64>,
 }
 
 fn window_cleanup_time<W: Window>(
@@ -4256,6 +4265,29 @@ fn window_cleanup_time<W: Window>(
 struct WindowCleanupConfig {
     allowed_lateness: i64,
     time_domain: WindowTimeDomain,
+}
+
+fn register_window_cleanup_timer<W: Window>(
+    state: &mut WindowTriggerState,
+    window: &W,
+    cleanup: WindowCleanupConfig,
+    processing_time_timer_index: &mut ProcessingTimeTimerIndex,
+) {
+    let timestamp = window_cleanup_time(window, cleanup.allowed_lateness, cleanup.time_domain);
+    if timestamp == i64::MAX {
+        return;
+    }
+    match cleanup.time_domain {
+        WindowTimeDomain::EventTime => {
+            state.event_time_timers.insert(timestamp);
+        }
+        WindowTimeDomain::ProcessingTime => {
+            if state.processing_time_timers.insert(timestamp) {
+                processing_time_timer_index.register(timestamp);
+            }
+        }
+        WindowTimeDomain::Global => {}
+    }
 }
 
 struct WindowTimerContext<'a, T, ACC, OUT, W: Window = TimeWindow> {
@@ -4301,7 +4333,6 @@ struct DueEventTimeTimer<K, W> {
     timestamp: i64,
     key: K,
     window: W,
-    is_cleanup: bool,
 }
 
 struct DueEventTimeTimers<K, W> {
@@ -4324,14 +4355,7 @@ impl<K, W: Window> DueEventTimeTimers<K, W>
 where
     K: Clone + Eq + Hash,
 {
-    fn enqueue(
-        &mut self,
-        key: &K,
-        window: W,
-        timestamp: i64,
-        insertion_order: usize,
-        is_cleanup: bool,
-    ) {
+    fn enqueue(&mut self, key: &K, window: W, timestamp: i64, insertion_order: usize) {
         if !self
             .scheduled
             .insert((key.clone(), window.clone(), timestamp))
@@ -4343,7 +4367,6 @@ where
             timestamp,
             key: key.clone(),
             window,
-            is_cleanup,
         });
         self.queue
             .push(Reverse((timestamp, insertion_order, index)));
@@ -4387,33 +4410,10 @@ where
 {
     let mut due_timers = DueEventTimeTimers::default();
     for ((key, window), accumulator) in state.iter() {
-        let cleanup_time =
-            window_cleanup_time(window, cleanup.allowed_lateness, cleanup.time_domain);
         for timestamp in &accumulator.trigger_state.event_time_timers {
             if *timestamp <= timer_context.current_watermark {
-                due_timers.enqueue(
-                    key,
-                    window.clone(),
-                    *timestamp,
-                    accumulator.insertion_order,
-                    cleanup.time_domain == WindowTimeDomain::EventTime
-                        && *timestamp == cleanup_time,
-                );
+                due_timers.enqueue(key, window.clone(), *timestamp, accumulator.insertion_order);
             }
-        }
-        // Flink does not schedule cleanup at end-of-time, but an existing
-        // trigger timer there still runs the cleanup callback.
-        if cleanup.time_domain == WindowTimeDomain::EventTime
-            && cleanup_time != i64::MAX
-            && cleanup_time <= timer_context.current_watermark
-        {
-            due_timers.enqueue(
-                key,
-                window.clone(),
-                cleanup_time,
-                accumulator.insertion_order,
-                true,
-            );
         }
     }
 
@@ -4422,26 +4422,24 @@ where
         let timestamp = timer.timestamp;
         let key = timer.key.clone();
         let window = timer.window.clone();
-        let is_cleanup = timer.is_cleanup;
         let Some(accumulator) = state.get_mut(&(key.clone(), window.clone())) else {
             continue;
         };
-        let cleanup_time =
-            window_cleanup_time(&window, cleanup.allowed_lateness, cleanup.time_domain);
-        let is_registered = accumulator
+        if !accumulator
             .trigger_state
             .event_time_timers
-            .contains(&timestamp)
-            || (cleanup.time_domain == WindowTimeDomain::EventTime
-                && cleanup_time != i64::MAX
-                && timestamp == cleanup_time);
-        if !is_registered {
+            .remove(&timestamp)
+        {
+            // A canceled entry must not prevent a later callback from
+            // registering the same timestamp again during this sweep.
+            due_timers
+                .scheduled
+                .remove(&(key.clone(), window.clone(), timestamp));
             continue;
         }
-        accumulator
-            .trigger_state
-            .event_time_timers
-            .remove(&timestamp);
+        let is_cleanup = cleanup.time_domain == WindowTimeDomain::EventTime
+            && timestamp
+                == window_cleanup_time(&window, cleanup.allowed_lateness, cleanup.time_domain);
         let result = {
             let mut trigger_context = TriggerContext {
                 window: &window,
@@ -4484,24 +4482,19 @@ where
                     .map_err(|message| BatchError {
                         record_index: None,
                         message,
-                    })?
-            };
+                    })?;
+            }
             accumulator.trigger_state.event_time_timers.clear();
             for timestamp in &accumulator.trigger_state.processing_time_timers {
                 timer_context.processing_time_timer_index.delete(*timestamp);
             }
             accumulator.trigger_state.processing_time_timers.clear();
-            if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
-                timer_context.processing_time_timer_index.delete(timestamp);
-            }
             accumulator.trigger_state.user_state.clear();
             state.remove(&(key.clone(), window.clone()));
             if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
                 remove_window_from_index(windows_by_key, &key, &window);
             }
         } else if let Some(accumulator) = state.get(&(key.clone(), window.clone())) {
-            let cleanup_time =
-                window_cleanup_time(&window, cleanup.allowed_lateness, cleanup.time_domain);
             for timestamp in &accumulator.trigger_state.event_time_timers {
                 if *timestamp <= timer_context.current_watermark {
                     due_timers.enqueue(
@@ -4509,8 +4502,6 @@ where
                         window.clone(),
                         *timestamp,
                         accumulator.insertion_order,
-                        cleanup.time_domain == WindowTimeDomain::EventTime
-                            && *timestamp == cleanup_time,
                     );
                 }
             }
@@ -4571,19 +4562,6 @@ where
                     );
                 }
             }
-            if let Some(timestamp) = accumulator.processing_time_cleanup_timer {
-                if timestamp <= timer_context.current_processing_time {
-                    enqueue_due_processing_time_timer(
-                        &mut due,
-                        &mut due_seen,
-                        &handled,
-                        key,
-                        window.clone(),
-                        timestamp,
-                        accumulator.insertion_order,
-                    );
-                }
-            }
         }
         due.sort_by_key(|(timestamp, order, _, _)| (*timestamp, *order));
         if due.is_empty() {
@@ -4592,31 +4570,20 @@ where
 
         let mut due = due.into_iter().peekable();
         while let Some((timestamp, insertion_order, key, window)) = due.next() {
-            handled.insert((key.clone(), window.clone(), timestamp));
-
             let Some(accumulator) = state.get_mut(&(key.clone(), window.clone())) else {
                 continue;
             };
-            let trigger_is_registered = accumulator
+            if !accumulator
                 .trigger_state
                 .processing_time_timers
-                .remove(&timestamp);
-            let has_cleanup_timer = accumulator.processing_time_cleanup_timer == Some(timestamp);
-            if !trigger_is_registered && !has_cleanup_timer {
+                .remove(&timestamp)
+            {
                 continue;
             }
-            // End-of-time has no implicit GC timer. A registered user timer
-            // there still cleans up non-event-time windows when it fires.
-            let is_cleanup = has_cleanup_timer
-                || (timer_context.time_domain != WindowTimeDomain::EventTime
-                    && timestamp == window.max_timestamp());
-            if trigger_is_registered {
-                timer_context.processing_time_timer_index.delete(timestamp);
-            }
-            if has_cleanup_timer {
-                accumulator.processing_time_cleanup_timer = None;
-                timer_context.processing_time_timer_index.delete(timestamp);
-            }
+            handled.insert((key.clone(), window.clone(), timestamp));
+            timer_context.processing_time_timer_index.delete(timestamp);
+            let is_cleanup = timer_context.time_domain != WindowTimeDomain::EventTime
+                && timestamp == window.max_timestamp();
             let result = {
                 let mut trigger_context = TriggerContext {
                     window: &window,
@@ -4666,9 +4633,7 @@ where
                     timer_context.processing_time_timer_index.delete(*timestamp);
                 }
                 accumulator.trigger_state.processing_time_timers.clear();
-                if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
-                    timer_context.processing_time_timer_index.delete(timestamp);
-                }
+
                 accumulator.trigger_state.user_state.clear();
                 state.remove(&(key.clone(), window.clone()));
                 if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
@@ -5214,7 +5179,6 @@ where
                                                     value: None,
                                                     insertion_order: insertion_order_for_window,
                                                     trigger_state: WindowTriggerState::default(),
-                                                    processing_time_cleanup_timer: None,
                                                 })
                                             }
                                         };
@@ -5226,20 +5190,7 @@ where
                                                     message,
                                                 })?,
                                         );
-                                        if time_domain == WindowTimeDomain::ProcessingTime
-                                            && accumulator.processing_time_cleanup_timer.is_none()
-                                        {
-                                            let cleanup_time = window_cleanup_time(
-                                                &window,
-                                                allowed_lateness,
-                                                time_domain,
-                                            );
-                                            if cleanup_time != i64::MAX {
-                                                accumulator.processing_time_cleanup_timer =
-                                                    Some(cleanup_time);
-                                                processing_time_timer_index.register(cleanup_time);
-                                            }
-                                        }
+
                                         let result = {
                                             let mut context = TriggerContext {
                                                 window: &window,
@@ -5270,6 +5221,15 @@ where
                                             Some(record_index),
                                             &mut output,
                                         )?;
+                                        register_window_cleanup_timer(
+                                            &mut accumulator.trigger_state,
+                                            &window,
+                                            WindowCleanupConfig {
+                                                allowed_lateness,
+                                                time_domain,
+                                            },
+                                            &mut processing_time_timer_index,
+                                        );
                                         continue;
                                     }
 
@@ -5368,7 +5328,6 @@ where
                                     let mut trigger_state = WindowTriggerState::default();
                                     let mut merged_trigger_states = Vec::new();
                                     let mut window_insertion_order = None::<usize>;
-                                    let mut processing_time_cleanup_timer = None;
                                     for merged_window in merged_windows {
                                         let state_key = (keyed_key.clone(), merged_window.clone());
                                         let Some(mut accumulator) = state.remove(&state_key) else {
@@ -5395,11 +5354,6 @@ where
                                                 }),
                                         );
                                         if merging_assigner && !preserves_existing_window {
-                                            if let Some(timestamp) =
-                                                accumulator.processing_time_cleanup_timer
-                                            {
-                                                processing_time_timer_index.delete(timestamp);
-                                            }
                                             merged_trigger_states.push((
                                                 merged_window,
                                                 std::mem::take(&mut accumulator.trigger_state),
@@ -5407,8 +5361,6 @@ where
                                         } else {
                                             trigger_state =
                                                 std::mem::take(&mut accumulator.trigger_state);
-                                            processing_time_cleanup_timer =
-                                                accumulator.processing_time_cleanup_timer;
                                         }
                                         let Some(accumulator_value) = accumulator.value else {
                                             continue;
@@ -5462,7 +5414,6 @@ where
                                             value: Some(value),
                                             insertion_order,
                                             trigger_state,
-                                            processing_time_cleanup_timer,
                                         },
                                     );
                                     if merging_assigner {
@@ -5471,22 +5422,7 @@ where
                                             .or_default()
                                             .insert(merged_window.clone());
                                     }
-                                    if time_domain == WindowTimeDomain::ProcessingTime
-                                        && processing_time_cleanup_timer.is_none()
-                                    {
-                                        let cleanup_time = window_cleanup_time(
-                                            &merged_window,
-                                            allowed_lateness,
-                                            time_domain,
-                                        );
-                                        if cleanup_time != i64::MAX {
-                                            if let Some(accumulator) = state.get_mut(&key) {
-                                                accumulator.processing_time_cleanup_timer =
-                                                    Some(cleanup_time);
-                                            }
-                                            processing_time_timer_index.register(cleanup_time);
-                                        }
-                                    }
+
                                     let result = {
                                         let Some(accumulator) = state.get_mut(&key) else {
                                             continue;
@@ -5521,6 +5457,15 @@ where
                                             Some(record_index),
                                             &mut output,
                                         )?;
+                                        register_window_cleanup_timer(
+                                            &mut accumulator.trigger_state,
+                                            &merged_window,
+                                            WindowCleanupConfig {
+                                                allowed_lateness,
+                                                time_domain,
+                                            },
+                                            &mut processing_time_timer_index,
+                                        );
                                     }
                                 }
                                 if time_domain == WindowTimeDomain::EventTime && is_skipped_element
