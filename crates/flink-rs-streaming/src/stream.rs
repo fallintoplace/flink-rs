@@ -1186,13 +1186,15 @@ mod window_timer_tests {
     use super::{
         ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
         WindowAccumulator, WindowCleanupConfig, WindowReducer, WindowTimeDomain,
-        WindowTimerContext, WindowTrigger, WindowTriggerState, fire_due_window_timers,
-        merge_trigger_states,
+        WindowTimerContext, WindowTrigger, WindowTriggerState,
+        fire_due_processing_time_timers_with_index, fire_due_window_timers, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
     use flink_rs_core::TimeWindow;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct ReRegisterProcessingTimers;
 
@@ -1324,6 +1326,226 @@ mod window_timer_tests {
         ReduceWindowOperation {
             reducer: WindowReducer::Stateless(reducer),
         }
+    }
+
+    struct CountProcessingTimeFires(Arc<AtomicUsize>);
+
+    impl WindowTrigger<i32> for CountProcessingTimeFires {
+        fn on_element(
+            &self,
+            _value: &i32,
+            _timestamp: Option<i64>,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_event_time(
+            &self,
+            _timestamp: i64,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_processing_time(
+            &self,
+            _timestamp: i64,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(TriggerResult::Fire)
+        }
+    }
+
+    #[test]
+    fn fires_all_due_processing_timers_in_one_sweep() {
+        let fire_count = Arc::new(AtomicUsize::new(0));
+        let trigger = CountProcessingTimeFires(Arc::clone(&fire_count));
+        let operation = test_window_operation();
+        let mut timer_index = ProcessingTimeTimerIndex::default();
+        let mut state = HashMap::new();
+        for key in 0..256_usize {
+            let start = i64::try_from(key).unwrap() * 10;
+            let window = TimeWindow::new(start, start + 10).unwrap();
+            state.insert((key, window), accumulator(key, &[10, 20]));
+            timer_index.register(10);
+            timer_index.register(20);
+        }
+        let mut output = Vec::new();
+        let mut timer_context = WindowTimerContext {
+            trigger: &trigger,
+            operation: &operation,
+            current_watermark: i64::MIN,
+            current_processing_time: 20,
+            processing_time_timer_index: &mut timer_index,
+        };
+
+        assert!(
+            fire_due_processing_time_timers_with_index(
+                &mut state,
+                None,
+                &mut timer_context,
+                &mut output,
+            )
+            .is_ok(),
+            "all due timers should be processed"
+        );
+
+        assert_eq!(fire_count.load(Ordering::Relaxed), 512);
+        assert_eq!(output.len(), 512);
+        assert!(
+            timer_context
+                .processing_time_timer_index
+                .timers_by_timestamp
+                .is_empty()
+        );
+    }
+
+    struct RescheduleEarlierProcessingTimer(Arc<Mutex<Vec<i64>>>);
+
+    impl WindowTrigger<i32> for RescheduleEarlierProcessingTimer {
+        fn on_element(
+            &self,
+            _value: &i32,
+            _timestamp: Option<i64>,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_event_time(
+            &self,
+            _timestamp: i64,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_processing_time(
+            &self,
+            timestamp: i64,
+            _window: TimeWindow,
+            context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            self.0.lock().unwrap().push(timestamp);
+            if timestamp == 20 {
+                context.register_processing_time_timer(15);
+            }
+            Ok(TriggerResult::Continue)
+        }
+    }
+
+    #[test]
+    fn processes_newly_registered_past_due_timer_before_later_deadlines() {
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let trigger = RescheduleEarlierProcessingTimer(Arc::clone(&fired));
+        let operation = test_window_operation();
+        let mut timer_index = ProcessingTimeTimerIndex::default();
+        let window = TimeWindow::new(0, 100).unwrap();
+        let mut state = HashMap::from([((0, window), accumulator(0, &[10, 20, 30]))]);
+        timer_index.register(10);
+        timer_index.register(20);
+        timer_index.register(30);
+        let mut output = Vec::new();
+        let mut timer_context = WindowTimerContext {
+            trigger: &trigger,
+            operation: &operation,
+            current_watermark: i64::MIN,
+            current_processing_time: 30,
+            processing_time_timer_index: &mut timer_index,
+        };
+
+        assert!(
+            fire_due_processing_time_timers_with_index(
+                &mut state,
+                None,
+                &mut timer_context,
+                &mut output,
+            )
+            .is_ok(),
+            "all due timers should be processed"
+        );
+
+        assert_eq!(*fired.lock().unwrap(), vec![10, 20, 15, 30]);
+    }
+
+    struct RescheduleEqualProcessingTimer(Arc<Mutex<Vec<(i64, i64)>>>);
+
+    impl WindowTrigger<i32> for RescheduleEqualProcessingTimer {
+        fn on_element(
+            &self,
+            _value: &i32,
+            _timestamp: Option<i64>,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_event_time(
+            &self,
+            _timestamp: i64,
+            _window: TimeWindow,
+            _context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            Ok(TriggerResult::Continue)
+        }
+
+        fn on_processing_time(
+            &self,
+            timestamp: i64,
+            window: TimeWindow,
+            context: &mut TriggerContext<'_>,
+        ) -> Result<TriggerResult, String> {
+            self.0.lock().unwrap().push((window.start(), timestamp));
+            if timestamp == 10 {
+                context.register_processing_time_timer(20);
+            }
+            Ok(TriggerResult::Continue)
+        }
+    }
+
+    #[test]
+    fn processes_newly_registered_equal_deadline_by_window_order() {
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let trigger = RescheduleEqualProcessingTimer(Arc::clone(&fired));
+        let operation = test_window_operation();
+        let mut timer_index = ProcessingTimeTimerIndex::default();
+        let first_window = TimeWindow::new(0, 10).unwrap();
+        let second_window = TimeWindow::new(10, 20).unwrap();
+        let mut state = HashMap::from([
+            ((0, first_window), accumulator(0, &[10])),
+            ((1, second_window), accumulator(1, &[20])),
+        ]);
+        timer_index.register(10);
+        timer_index.register(20);
+        let mut output = Vec::new();
+        let mut timer_context = WindowTimerContext {
+            trigger: &trigger,
+            operation: &operation,
+            current_watermark: i64::MIN,
+            current_processing_time: 20,
+            processing_time_timer_index: &mut timer_index,
+        };
+
+        assert!(
+            fire_due_processing_time_timers_with_index(
+                &mut state,
+                None,
+                &mut timer_context,
+                &mut output,
+            )
+            .is_ok(),
+            "all due timers should be processed"
+        );
+
+        assert_eq!(*fired.lock().unwrap(), vec![(0, 10), (0, 20), (10, 20)]);
     }
 
     #[test]
@@ -3956,8 +4178,8 @@ where
                     .map_err(|message| BatchError {
                         record_index: None,
                         message,
-                    })?;
-            }
+                    })?
+            };
             accumulator.trigger_state.event_time_timers.clear();
             for timestamp in &accumulator.trigger_state.processing_time_timers {
                 timer_context.processing_time_timer_index.delete(*timestamp);
@@ -4028,73 +4250,63 @@ where
         }
 
         let mut due = Vec::new();
+        let mut due_seen = HashSet::new();
         for ((key, window), accumulator) in state.iter() {
-            let mut timestamps = accumulator.trigger_state.processing_time_timers.clone();
-            if let Some(timestamp) = accumulator.processing_time_cleanup_timer {
-                timestamps.insert(timestamp);
+            for timestamp in &accumulator.trigger_state.processing_time_timers {
+                if *timestamp <= timer_context.current_processing_time {
+                    enqueue_due_processing_time_timer(
+                        &mut due,
+                        &mut due_seen,
+                        &handled,
+                        key,
+                        *window,
+                        *timestamp,
+                        accumulator.insertion_order,
+                    );
+                }
             }
-            for timestamp in timestamps {
-                if timestamp <= timer_context.current_processing_time
-                    && !handled.contains(&(key.clone(), *window, timestamp))
-                {
-                    due.push((
+            if let Some(timestamp) = accumulator.processing_time_cleanup_timer {
+                if timestamp <= timer_context.current_processing_time {
+                    enqueue_due_processing_time_timer(
+                        &mut due,
+                        &mut due_seen,
+                        &handled,
+                        key,
+                        *window,
                         timestamp,
                         accumulator.insertion_order,
-                        key.clone(),
-                        *window,
-                        accumulator.processing_time_cleanup_timer == Some(timestamp),
-                    ));
+                    );
                 }
             }
         }
-        due.sort_by_key(|(timestamp, order, _, _, _)| (*timestamp, *order));
-        let Some((timestamp, _, key, window, is_cleanup)) = due.into_iter().next() else {
+        due.sort_by_key(|(timestamp, order, _, _)| (*timestamp, *order));
+        if due.is_empty() {
             break;
-        };
-        handled.insert((key.clone(), window, timestamp));
+        }
 
-        let Some(accumulator) = state.get_mut(&(key.clone(), window)) else {
-            continue;
-        };
-        if accumulator
-            .trigger_state
-            .processing_time_timers
-            .remove(&timestamp)
-        {
-            timer_context.processing_time_timer_index.delete(timestamp);
-        }
-        if is_cleanup {
-            accumulator.processing_time_cleanup_timer = None;
-            timer_context.processing_time_timer_index.delete(timestamp);
-        }
-        let result = {
-            let mut trigger_context = TriggerContext {
-                window,
-                current_watermark: timer_context.current_watermark,
-                current_processing_time: timer_context.current_processing_time,
-                state: &mut accumulator.trigger_state,
-                merge_states: None,
-                processing_time_timer_index: timer_context.processing_time_timer_index,
+        let mut due = due.into_iter().peekable();
+        while let Some((timestamp, insertion_order, key, window)) = due.next() {
+            handled.insert((key.clone(), window, timestamp));
+
+            let Some(accumulator) = state.get_mut(&(key.clone(), window)) else {
+                continue;
             };
-            timer_context
-                .trigger
-                .on_processing_time(timestamp, window, &mut trigger_context)
-                .map_err(|message| BatchError {
-                    record_index: None,
-                    message,
-                })?
-        };
-        apply_trigger_result(
-            accumulator,
-            result,
-            window,
-            timer_context.operation,
-            None,
-            output,
-        )?;
-
-        if is_cleanup {
-            {
+            let trigger_is_registered = accumulator
+                .trigger_state
+                .processing_time_timers
+                .remove(&timestamp);
+            let is_cleanup = accumulator.processing_time_cleanup_timer == Some(timestamp);
+            if !trigger_is_registered && !is_cleanup {
+                continue;
+            }
+            if trigger_is_registered {
+                timer_context.processing_time_timer_index.delete(timestamp);
+            }
+            if is_cleanup {
+                accumulator.processing_time_cleanup_timer = None;
+                timer_context.processing_time_timer_index.delete(timestamp);
+            }
+            let result = {
                 let mut trigger_context = TriggerContext {
                     window,
                     current_watermark: timer_context.current_watermark,
@@ -4105,28 +4317,99 @@ where
                 };
                 timer_context
                     .trigger
-                    .clear(window, &mut trigger_context)
+                    .on_processing_time(timestamp, window, &mut trigger_context)
                     .map_err(|message| BatchError {
                         record_index: None,
                         message,
-                    })?;
+                    })?
+            };
+            apply_trigger_result(
+                accumulator,
+                result,
+                window,
+                timer_context.operation,
+                None,
+                output,
+            )?;
+
+            if is_cleanup {
+                {
+                    let mut trigger_context = TriggerContext {
+                        window,
+                        current_watermark: timer_context.current_watermark,
+                        current_processing_time: timer_context.current_processing_time,
+                        state: &mut accumulator.trigger_state,
+                        merge_states: None,
+                        processing_time_timer_index: timer_context.processing_time_timer_index,
+                    };
+                    timer_context
+                        .trigger
+                        .clear(window, &mut trigger_context)
+                        .map_err(|message| BatchError {
+                            record_index: None,
+                            message,
+                        })?;
+                }
+                accumulator.trigger_state.event_time_timers.clear();
+                for timestamp in &accumulator.trigger_state.processing_time_timers {
+                    timer_context.processing_time_timer_index.delete(*timestamp);
+                }
+                accumulator.trigger_state.processing_time_timers.clear();
+                if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
+                    timer_context.processing_time_timer_index.delete(timestamp);
+                }
+                accumulator.trigger_state.user_state.clear();
+                state.remove(&(key.clone(), window));
+                if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
+                    remove_window_from_index(windows_by_key, &key, window);
+                }
             }
-            accumulator.trigger_state.event_time_timers.clear();
-            for timestamp in &accumulator.trigger_state.processing_time_timers {
-                timer_context.processing_time_timer_index.delete(*timestamp);
-            }
-            accumulator.trigger_state.processing_time_timers.clear();
-            if let Some(timestamp) = accumulator.processing_time_cleanup_timer.take() {
-                timer_context.processing_time_timer_index.delete(timestamp);
-            }
-            accumulator.trigger_state.user_state.clear();
-            state.remove(&(key.clone(), window));
-            if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
-                remove_window_from_index(windows_by_key, &key, window);
+
+            let next_timer = timer_context.processing_time_timer_index.next_timestamp();
+            let next_pending = due
+                .peek()
+                .map(|(timestamp, order, _, _)| (*timestamp, *order));
+            let newly_registered_precedes_pending = match (next_timer, next_pending) {
+                (Some(next), Some((pending, _))) if next < pending => true,
+                (Some(next), Some((pending, pending_order))) if next == pending => state
+                    .get(&(key.clone(), window))
+                    .is_some_and(|accumulator| {
+                        insertion_order < pending_order
+                            && accumulator
+                                .trigger_state
+                                .processing_time_timers
+                                .contains(&next)
+                    }),
+                (Some(next), None) => next <= timer_context.current_processing_time,
+                _ => false,
+            };
+            if newly_registered_precedes_pending {
+                break;
             }
         }
     }
     Ok(())
+}
+
+fn enqueue_due_processing_time_timer<K>(
+    due: &mut Vec<(i64, usize, K, TimeWindow)>,
+    due_seen: &mut HashSet<(K, TimeWindow, i64)>,
+    handled: &HashSet<(K, TimeWindow, i64)>,
+    key: &K,
+    window: TimeWindow,
+    timestamp: i64,
+    insertion_order: usize,
+) where
+    K: Clone + Eq + Hash,
+{
+    let timer_key = (key.clone(), window, timestamp);
+    if handled.contains(&timer_key) {
+        return;
+    }
+    if !due_seen.insert(timer_key) {
+        return;
+    }
+    due.push((timestamp, insertion_order, key.clone(), window));
 }
 
 fn merge_trigger_states<T: 'static>(

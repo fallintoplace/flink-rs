@@ -2,7 +2,7 @@
 //! Streaming implementation of DEBS 2014 load prediction and outlier queries.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -380,7 +380,7 @@ impl RichFlatMapFunction<Measurement, DebsResult> for DebsOperator {
             output.extend(query.process(measurement)?);
         }
         for query in &mut self.outlier_queries {
-            output.extend(query.process(measurement));
+            query.process(measurement, &mut output);
         }
         Ok(output)
     }
@@ -540,6 +540,230 @@ impl Ord for OrderedLoad {
 }
 
 #[derive(Default)]
+struct OrderStatisticMultiset {
+    root: Option<Box<OrderStatisticNode>>,
+}
+
+struct OrderStatisticNode {
+    value: OrderedLoad,
+    count: u64,
+    subtree_count: u64,
+    priority: u64,
+    left: Option<Box<Self>>,
+    right: Option<Box<Self>>,
+}
+
+impl OrderStatisticMultiset {
+    fn len(&self) -> u64 {
+        subtree_count(&self.root)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    fn insert(&mut self, value: OrderedLoad) {
+        self.root = Some(insert_order_statistic(self.root.take(), value));
+    }
+
+    fn remove(&mut self, value: OrderedLoad) -> bool {
+        let (root, removed) = remove_order_statistic(self.root.take(), value);
+        self.root = root;
+        removed
+    }
+
+    fn select(&self, rank: u64) -> Option<OrderedLoad> {
+        select_order_statistic(&self.root, rank)
+    }
+
+    fn median(&self) -> Option<f64> {
+        let count = self.len();
+        if count == 0 {
+            return None;
+        }
+        let upper = self.select(count / 2)?.0;
+        Some(if count % 2 == 0 {
+            (self.select(count / 2 - 1)?.0 + upper) / 2.0
+        } else {
+            upper
+        })
+    }
+
+    fn count_greater_than(&self, value: OrderedLoad) -> u64 {
+        count_greater_than(&self.root, value)
+    }
+}
+
+impl OrderStatisticNode {
+    fn new(value: OrderedLoad) -> Self {
+        Self {
+            value,
+            count: 1,
+            subtree_count: 1,
+            priority: order_statistic_priority(value),
+            left: None,
+            right: None,
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.subtree_count = self
+            .count
+            .saturating_add(subtree_count(&self.left))
+            .saturating_add(subtree_count(&self.right));
+    }
+}
+
+fn subtree_count(node: &Option<Box<OrderStatisticNode>>) -> u64 {
+    node.as_ref().map_or(0, |node| node.subtree_count)
+}
+
+fn insert_order_statistic(
+    node: Option<Box<OrderStatisticNode>>,
+    value: OrderedLoad,
+) -> Box<OrderStatisticNode> {
+    let Some(mut node) = node else {
+        return Box::new(OrderStatisticNode::new(value));
+    };
+
+    match value.cmp(&node.value) {
+        Ordering::Equal => node.count = node.count.saturating_add(1),
+        Ordering::Less => {
+            node.left = Some(insert_order_statistic(node.left.take(), value));
+            if has_higher_priority(node.left.as_ref().unwrap(), &node) {
+                node = rotate_order_statistic_right(node);
+            }
+        }
+        Ordering::Greater => {
+            node.right = Some(insert_order_statistic(node.right.take(), value));
+            if has_higher_priority(node.right.as_ref().unwrap(), &node) {
+                node = rotate_order_statistic_left(node);
+            }
+        }
+    }
+    node.refresh();
+    node
+}
+
+fn remove_order_statistic(
+    node: Option<Box<OrderStatisticNode>>,
+    value: OrderedLoad,
+) -> (Option<Box<OrderStatisticNode>>, bool) {
+    let Some(mut node) = node else {
+        return (None, false);
+    };
+
+    match value.cmp(&node.value) {
+        Ordering::Less => {
+            let (left, removed) = remove_order_statistic(node.left.take(), value);
+            node.left = left;
+            if removed {
+                node.refresh();
+            }
+            (Some(node), removed)
+        }
+        Ordering::Greater => {
+            let (right, removed) = remove_order_statistic(node.right.take(), value);
+            node.right = right;
+            if removed {
+                node.refresh();
+            }
+            (Some(node), removed)
+        }
+        Ordering::Equal if node.count > 1 => {
+            node.count -= 1;
+            node.refresh();
+            (Some(node), true)
+        }
+        Ordering::Equal => (
+            merge_order_statistic(node.left.take(), node.right.take()),
+            true,
+        ),
+    }
+}
+
+fn merge_order_statistic(
+    left: Option<Box<OrderStatisticNode>>,
+    right: Option<Box<OrderStatisticNode>>,
+) -> Option<Box<OrderStatisticNode>> {
+    match (left, right) {
+        (None, right) => right,
+        (left, None) => left,
+        (Some(mut left), Some(mut right)) => {
+            if has_higher_priority(&left, &right) {
+                left.right = merge_order_statistic(left.right.take(), Some(right));
+                left.refresh();
+                Some(left)
+            } else {
+                right.left = merge_order_statistic(Some(left), right.left.take());
+                right.refresh();
+                Some(right)
+            }
+        }
+    }
+}
+
+fn select_order_statistic(
+    node: &Option<Box<OrderStatisticNode>>,
+    rank: u64,
+) -> Option<OrderedLoad> {
+    let node = node.as_ref()?;
+    let left_count = subtree_count(&node.left);
+    if rank < left_count {
+        select_order_statistic(&node.left, rank)
+    } else if rank < left_count.saturating_add(node.count) {
+        Some(node.value)
+    } else {
+        select_order_statistic(
+            &node.right,
+            rank.saturating_sub(left_count).saturating_sub(node.count),
+        )
+    }
+}
+
+fn count_greater_than(node: &Option<Box<OrderStatisticNode>>, value: OrderedLoad) -> u64 {
+    let Some(node) = node else {
+        return 0;
+    };
+    if node.value.0 > value.0 {
+        subtree_count(&node.right)
+            .saturating_add(node.count)
+            .saturating_add(count_greater_than(&node.left, value))
+    } else {
+        count_greater_than(&node.right, value)
+    }
+}
+
+fn has_higher_priority(left: &OrderStatisticNode, right: &OrderStatisticNode) -> bool {
+    left.priority > right.priority || (left.priority == right.priority && left.value < right.value)
+}
+
+fn rotate_order_statistic_right(mut root: Box<OrderStatisticNode>) -> Box<OrderStatisticNode> {
+    let mut child = root.left.take().expect("rotation requires a left child");
+    root.left = child.right.take();
+    root.refresh();
+    child.right = Some(root);
+    child.refresh();
+    child
+}
+
+fn rotate_order_statistic_left(mut root: Box<OrderStatisticNode>) -> Box<OrderStatisticNode> {
+    let mut child = root.right.take().expect("rotation requires a right child");
+    root.right = child.left.take();
+    root.refresh();
+    child.left = Some(root);
+    child.refresh();
+    child
+}
+
+fn order_statistic_priority(value: OrderedLoad) -> u64 {
+    let mut bits = value.0.to_bits().wrapping_add(0x9e37_79b9_7f4a_7c15);
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    bits ^ (bits >> 31)
+}
+
+#[derive(Default)]
 struct SlidingMedian {
     values: VecDeque<(i64, OrderedLoad)>,
     lower: BTreeMap<OrderedLoad, u64>,
@@ -650,6 +874,9 @@ fn remove_count(counts: &mut BTreeMap<OrderedLoad, u64>, value: OrderedLoad) -> 
 struct OutlierQuery {
     window_seconds: i64,
     plugs: BTreeMap<PlugKey, SlidingMedian>,
+    next_expirations: BTreeSet<(i64, PlugKey)>,
+    global_medians: OrderStatisticMultiset,
+    house_medians: BTreeMap<u32, OrderStatisticMultiset>,
     previous_house_ratios: BTreeMap<u32, (u64, u64)>,
 }
 
@@ -658,60 +885,128 @@ impl OutlierQuery {
         Self {
             window_seconds,
             plugs: BTreeMap::new(),
+            next_expirations: BTreeSet::new(),
+            global_medians: OrderStatisticMultiset::default(),
+            house_medians: BTreeMap::new(),
             previous_house_ratios: BTreeMap::new(),
         }
     }
 
-    fn process(&mut self, measurement: &Measurement) -> Vec<DebsResult> {
-        for values in self.plugs.values_mut() {
-            values.expire(measurement.timestamp, self.window_seconds);
+    fn process(&mut self, measurement: &Measurement, output: &mut Vec<DebsResult>) {
+        self.expire(measurement.timestamp);
+
+        let plug = measurement.plug.clone();
+        let previous_oldest = self
+            .plugs
+            .get(&plug)
+            .and_then(|values| values.values.front().map(|(timestamp, _)| *timestamp));
+        if let Some(oldest) = previous_oldest {
+            self.next_expirations.remove(&(oldest, plug.clone()));
         }
-        self.plugs
-            .entry(measurement.plug.clone())
-            .or_default()
-            .push(
+        let previous_median = self.plugs.get(&plug).and_then(SlidingMedian::median);
+        let (next_median, next_oldest) = {
+            let values = self.plugs.entry(plug.clone()).or_default();
+            values.push(
                 measurement.timestamp,
                 measurement.value,
                 self.window_seconds,
             );
-
-        let medians = self
-            .plugs
-            .iter()
-            .filter_map(|(plug, values)| values.median().map(|value| (plug, value)))
-            .collect::<Vec<_>>();
-        let Some(global_median) = median(medians.iter().map(|(_, value)| *value).collect()) else {
-            return Vec::new();
+            (
+                values.median(),
+                values.values.front().map(|(timestamp, _)| *timestamp),
+            )
         };
-        let mut house_counts = BTreeMap::<u32, (u64, u64)>::new();
-        for (plug, value) in medians {
-            let counts = house_counts.entry(plug.house_id).or_default();
-            counts.1 += 1;
-            if value > global_median {
-                counts.0 += 1;
+        self.update_plug_median(&plug, previous_median, next_median);
+        if let Some(oldest) = next_oldest {
+            self.next_expirations.insert((oldest, plug));
+        }
+
+        let Some(global_median) = self.global_medians.median() else {
+            return;
+        };
+
+        for (house_id, medians) in &self.house_medians {
+            let above = medians.count_greater_than(OrderedLoad(global_median));
+            let total = medians.len();
+            let ratio = normalize_ratio(above, total);
+            if self.previous_house_ratios.get(house_id) == Some(&ratio) {
+                continue;
+            }
+            self.previous_house_ratios.insert(*house_id, ratio);
+            output.push(DebsResult::OutlierPercentage {
+                window_seconds: self.window_seconds,
+                timestamp_start: measurement.timestamp - self.window_seconds + 1,
+                timestamp_stop: measurement.timestamp,
+                house_id: *house_id,
+                percentage: 100.0 * above as f64 / total as f64,
+            });
+        }
+    }
+
+    fn expire(&mut self, timestamp: i64) {
+        let cutoff = timestamp - self.window_seconds;
+        let expired = self
+            .next_expirations
+            .iter()
+            .take_while(|(oldest, _)| *oldest <= cutoff)
+            .cloned()
+            .collect::<Vec<_>>();
+
+        for (oldest, plug) in expired {
+            self.next_expirations.remove(&(oldest, plug.clone()));
+            let Some((previous_median, next_median, next_oldest)) =
+                self.plugs.get_mut(&plug).map(|values| {
+                    let previous_median = values.median();
+                    values.expire(timestamp, self.window_seconds);
+                    (
+                        previous_median,
+                        values.median(),
+                        values.values.front().map(|(timestamp, _)| *timestamp),
+                    )
+                })
+            else {
+                continue;
+            };
+            self.update_plug_median(&plug, previous_median, next_median);
+            if let Some(oldest) = next_oldest {
+                self.next_expirations.insert((oldest, plug));
+            } else {
+                self.plugs.remove(&plug);
+            }
+        }
+    }
+
+    fn update_plug_median(&mut self, plug: &PlugKey, previous: Option<f64>, next: Option<f64>) {
+        let previous = previous.map(OrderedLoad);
+        let next = next.map(OrderedLoad);
+        if previous == next {
+            return;
+        }
+
+        if let Some(previous) = previous {
+            let was_present = self.global_medians.remove(previous);
+            debug_assert!(was_present, "plug median was missing from the global set");
+            let remove_house =
+                if let Some(house_medians) = self.house_medians.get_mut(&plug.house_id) {
+                    let was_present = house_medians.remove(previous);
+                    debug_assert!(was_present, "plug median was missing from its house set");
+                    next.is_none() && house_medians.is_empty()
+                } else {
+                    false
+                };
+            if remove_house {
+                self.house_medians.remove(&plug.house_id);
+                self.previous_house_ratios.remove(&plug.house_id);
             }
         }
 
-        self.previous_house_ratios
-            .retain(|house_id, _| house_counts.contains_key(house_id));
-
-        house_counts
-            .into_iter()
-            .filter_map(|(house_id, (above, total))| {
-                let ratio = normalize_ratio(above, total);
-                if self.previous_house_ratios.get(&house_id) == Some(&ratio) {
-                    return None;
-                }
-                self.previous_house_ratios.insert(house_id, ratio);
-                Some(DebsResult::OutlierPercentage {
-                    window_seconds: self.window_seconds,
-                    timestamp_start: measurement.timestamp - self.window_seconds + 1,
-                    timestamp_stop: measurement.timestamp,
-                    house_id,
-                    percentage: 100.0 * above as f64 / total as f64,
-                })
-            })
-            .collect()
+        if let Some(next) = next {
+            self.global_medians.insert(next);
+            self.house_medians
+                .entry(plug.house_id)
+                .or_default()
+                .insert(next);
+        }
     }
 }
 
@@ -719,12 +1014,14 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
-    Some(if values.len() % 2 == 0 {
-        (values[middle - 1] + values[middle]) / 2.0
+    let is_even = values.len() % 2 == 0;
+    let (lower_values, upper_median, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+    Some(if is_even {
+        let lower_median = lower_values.iter().copied().max_by(f64::total_cmp)?;
+        (lower_median + *upper_median) / 2.0
     } else {
-        values[middle]
+        *upper_median
     })
 }
 
@@ -799,9 +1096,9 @@ fn invalid_input(message: String) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        DATASET_START_SECONDS, DebsConfig, DebsOperator, DebsResult, Measurement, OutlierQuery,
-        PlugKey, PredictionQuery, SECONDS_PER_DAY, SlidingMedian, median, normalize_ratio,
-        parse_measurement,
+        DATASET_START_SECONDS, DebsConfig, DebsOperator, DebsResult, Measurement,
+        OrderStatisticMultiset, OrderedLoad, OutlierQuery, PlugKey, PredictionQuery,
+        SECONDS_PER_DAY, SlidingMedian, median, normalize_ratio, parse_measurement,
     };
     use flink_rs_streaming::RichFlatMapFunction;
 
@@ -817,6 +1114,12 @@ mod tests {
                 plug_id,
             },
         }
+    }
+
+    fn outlier_results(query: &mut OutlierQuery, measurement: &Measurement) -> Vec<DebsResult> {
+        let mut output = Vec::new();
+        query.process(measurement, &mut output);
+        output
     }
 
     #[test]
@@ -879,13 +1182,134 @@ mod tests {
     }
 
     #[test]
+    fn order_statistic_multiset_matches_sorted_reference_with_duplicates_and_signed_zero() {
+        let choices = [-3.0, -0.0, 0.0, 1.0, 1.0, 2.0, 9.0];
+        let mut values = OrderStatisticMultiset::default();
+        let mut reference = Vec::<f64>::new();
+        let mut state = 0x0bad_5eed_u64;
+
+        for step in 0..1_024_u64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let value = choices[(state as usize) % choices.len()];
+            values.insert(OrderedLoad(value));
+            reference.push(value);
+
+            if step % 3 == 0 {
+                let remove_index = (state.rotate_left(13) as usize) % reference.len();
+                let removed = reference.remove(remove_index);
+                assert!(values.remove(OrderedLoad(removed)));
+            }
+
+            let mut sorted = reference.clone();
+            sorted.sort_by(f64::total_cmp);
+            let expected_median = if sorted.is_empty() {
+                None
+            } else {
+                let middle = sorted.len() / 2;
+                Some(if sorted.len() % 2 == 0 {
+                    (sorted[middle - 1] + sorted[middle]) / 2.0
+                } else {
+                    sorted[middle]
+                })
+            };
+            assert_eq!(values.len() as usize, sorted.len());
+            assert_eq!(values.median(), expected_median);
+
+            for threshold in [-3.0, -0.0, 0.0, 1.0, 2.0, 9.0] {
+                let expected = reference.iter().filter(|value| **value > threshold).count() as u64;
+                assert_eq!(values.count_greater_than(OrderedLoad(threshold)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn outlier_query_matches_brute_force_across_expirations_and_ties() {
+        use std::collections::BTreeMap;
+
+        let mut query = OutlierQuery::new(3);
+        let mut reference = BTreeMap::<PlugKey, Vec<(i64, f64)>>::new();
+        let mut previous_ratios = BTreeMap::<u32, (u64, u64)>::new();
+        let inputs = [
+            measurement(10, 0, 0, 1.0),
+            measurement(10, 1, 0, 3.0),
+            measurement(10, 0, 1, 2.0),
+            measurement(11, 1, 1, 0.0),
+            measurement(12, 0, 0, 5.0),
+            measurement(13, 1, 0, 1.0),
+            measurement(14, 0, 1, 9.0),
+            measurement(14, 0, 0, 0.0),
+            measurement(15, 1, 1, 7.0),
+            measurement(17, 1, 0, 8.0),
+            measurement(18, 0, 0, 0.0),
+        ];
+
+        for input in inputs {
+            let cutoff = input.timestamp - 3;
+            for values in reference.values_mut() {
+                values.retain(|(timestamp, _)| *timestamp > cutoff);
+            }
+            reference.retain(|_, values| !values.is_empty());
+            reference
+                .entry(input.plug.clone())
+                .or_default()
+                .push((input.timestamp, input.value));
+
+            let plug_medians = reference
+                .iter()
+                .map(|(plug, readings)| {
+                    let readings = readings.iter().map(|(_, value)| *value).collect();
+                    (plug.clone(), median(readings).unwrap())
+                })
+                .collect::<Vec<_>>();
+            let global_median =
+                median(plug_medians.iter().map(|(_, value)| *value).collect()).unwrap();
+            let mut house_counts = BTreeMap::<u32, (u64, u64)>::new();
+            for (plug, value) in plug_medians {
+                let counts = house_counts.entry(plug.house_id).or_default();
+                counts.1 += 1;
+                if value > global_median {
+                    counts.0 += 1;
+                }
+            }
+            previous_ratios.retain(|house_id, _| house_counts.contains_key(house_id));
+            let expected = house_counts
+                .into_iter()
+                .filter_map(|(house_id, (above, total))| {
+                    let ratio = normalize_ratio(above, total);
+                    if previous_ratios.get(&house_id) == Some(&ratio) {
+                        return None;
+                    }
+                    previous_ratios.insert(house_id, ratio);
+                    Some(DebsResult::OutlierPercentage {
+                        window_seconds: 3,
+                        timestamp_start: input.timestamp - 2,
+                        timestamp_stop: input.timestamp,
+                        house_id,
+                        percentage: 100.0 * above as f64 / total as f64,
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(outlier_results(&mut query, &input), expected);
+        }
+    }
+
+    #[test]
     fn query_emits_only_when_house_percentage_changes() {
         let mut query = OutlierQuery::new(3_600);
-        let first = query.process(&measurement(DATASET_START_SECONDS, 0, 0, 1.0));
+        let first = outlier_results(&mut query, &measurement(DATASET_START_SECONDS, 0, 0, 1.0));
         assert_eq!(first.len(), 1);
-        let second = query.process(&measurement(DATASET_START_SECONDS + 1, 0, 0, 1.0));
+        let second = outlier_results(
+            &mut query,
+            &measurement(DATASET_START_SECONDS + 1, 0, 0, 1.0),
+        );
         assert!(second.is_empty());
-        let changed = query.process(&measurement(DATASET_START_SECONDS + 2, 1, 0, 3.0));
+        let changed = outlier_results(
+            &mut query,
+            &measurement(DATASET_START_SECONDS + 2, 1, 0, 3.0),
+        );
         assert_eq!(changed.len(), 1);
         assert!(matches!(
             changed[0],
@@ -895,13 +1319,24 @@ mod tests {
             }
         ));
         assert!(
-            query
-                .process(&measurement(DATASET_START_SECONDS + 3, 1, 0, 3.0))
-                .is_empty()
+            outlier_results(
+                &mut query,
+                &measurement(DATASET_START_SECONDS + 3, 1, 0, 3.0),
+            )
+            .is_empty()
         );
-        query.process(&measurement(DATASET_START_SECONDS + 4, 1, 0, 1.0));
-        query.process(&measurement(DATASET_START_SECONDS + 5, 1, 0, 1.0));
-        let changed_again = query.process(&measurement(DATASET_START_SECONDS + 6, 1, 0, 1.0));
+        outlier_results(
+            &mut query,
+            &measurement(DATASET_START_SECONDS + 4, 1, 0, 1.0),
+        );
+        outlier_results(
+            &mut query,
+            &measurement(DATASET_START_SECONDS + 5, 1, 0, 1.0),
+        );
+        let changed_again = outlier_results(
+            &mut query,
+            &measurement(DATASET_START_SECONDS + 6, 1, 0, 1.0),
+        );
         assert!(matches!(
             changed_again[0],
             DebsResult::OutlierPercentage {

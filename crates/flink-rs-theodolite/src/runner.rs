@@ -505,8 +505,11 @@ impl WindowTrigger<DimensionValue> for ContinuousProcessingTimeTrigger {
             return Ok(TriggerResult::Continue);
         }
 
+        // Skip missed ticks when execution falls behind instead of replaying
+        // every interval and building an unbounded timer backlog.
         let next_timestamp = window.max_timestamp().min(
-            timestamp
+            context
+                .current_processing_time()
                 .checked_add(self.interval_ms)
                 .ok_or_else(|| "UC3 trigger timestamp exceeds i64".to_owned())?,
         );
@@ -766,7 +769,7 @@ mod tests {
         let current_time = Arc::new(AtomicI64::new(0));
         let clock = Arc::clone(&current_time);
         let environment = ExecutionEnvironment::with_processing_time_provider(move || {
-            clock.fetch_add(1, Ordering::SeqCst)
+            clock.fetch_add(1_000, Ordering::SeqCst)
         });
         let input = environment.from_elements((0..8).map(|timestamp_ms| {
             StreamElement::Record(StreamRecord::with_timestamp(
@@ -802,7 +805,12 @@ mod tests {
 
         environment.execute().unwrap();
 
-        assert!(updates.load(Ordering::SeqCst) > 1);
+        let update_count = updates.load(Ordering::SeqCst);
+        assert!(update_count > 1);
+        assert!(
+            update_count < 16,
+            "missed ticks were replayed: {update_count}"
+        );
     }
 
     #[test]
