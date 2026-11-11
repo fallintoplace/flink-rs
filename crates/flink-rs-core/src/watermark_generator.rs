@@ -254,43 +254,8 @@ where
     }
 }
 
-#[derive(Clone, Debug)]
-struct IdlenessTimer {
-    idle_timeout: Duration,
-    activity_count: u64,
-    last_activity_count: u64,
-    inactivity_start: Option<Instant>,
-}
-
-impl IdlenessTimer {
-    fn new(idle_timeout: Duration) -> Self {
-        Self {
-            idle_timeout,
-            activity_count: 0,
-            last_activity_count: 0,
-            inactivity_start: None,
-        }
-    }
-
-    fn activity(&mut self) {
-        self.activity_count = self.activity_count.wrapping_add(1);
-    }
-
-    fn check_if_idle_at(&mut self, now: Instant) -> bool {
-        if self.activity_count != self.last_activity_count {
-            self.last_activity_count = self.activity_count;
-            self.inactivity_start = None;
-            return false;
-        }
-
-        let Some(inactivity_start) = self.inactivity_start else {
-            self.inactivity_start = Some(now);
-            return false;
-        };
-
-        now.saturating_duration_since(inactivity_start) > self.idle_timeout
-    }
-}
+mod idleness_timer;
+use idleness_timer::IdlenessTimer;
 
 #[cfg(test)]
 mod idleness_tests {
