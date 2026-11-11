@@ -791,7 +791,13 @@ impl GraphBuilder {
         output_type_name: &'static str,
         key_selector: MapFn,
     ) -> StreamNodeId {
-        self.add_key_routing::<I, O>(parent, "KeyBy".to_owned(), StreamNodeKind::KeyBy, output_type_name, key_selector)
+        self.add_key_routing::<I, O>(
+            parent,
+            "KeyBy".to_owned(),
+            StreamNodeKind::KeyBy,
+            output_type_name,
+            key_selector,
+        )
     }
 
     pub(crate) fn add_key_group_partition<I: 'static, O: 'static>(
@@ -802,7 +808,13 @@ impl GraphBuilder {
         max_parallelism: usize,
         assign_subtask: MapFn,
     ) -> StreamNodeId {
-        self.add_key_routing::<I, O>(parent, format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"), StreamNodeKind::KeyGroupPartition, output_type_name, assign_subtask)
+        self.add_key_routing::<I, O>(
+            parent,
+            format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
+            StreamNodeKind::KeyGroupPartition,
+            output_type_name,
+            assign_subtask,
+        )
     }
 
     pub(crate) fn add_reduce<I: 'static, O: 'static>(
