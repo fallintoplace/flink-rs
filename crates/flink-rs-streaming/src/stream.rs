@@ -2061,31 +2061,7 @@ where
     where
         T: Clone,
     {
-        let values = Arc::new(Mutex::new(Vec::new()));
-        let open_values = Arc::clone(&values);
-        let open: SinkOpenFn = Arc::new(move || {
-            open_values
-                .lock()
-                .map_err(|_| "collection result lock is poisoned".to_owned())?
-                .clear();
-            Ok(())
-        });
-
-        let sink_values = Arc::clone(&values);
-        let invoke: SinkFn = Arc::new(move |record| {
-            let value = typed_value::<T>(record)?.clone();
-            sink_values
-                .lock()
-                .map_err(|_| "collection result lock is poisoned".to_owned())?
-                .push(value);
-            Ok(())
-        });
-        let close: SinkCloseFn = Arc::new(|| Ok(()));
-        let node_id =
-            self.environment
-                .lock_graph()
-                .add_sink::<T>(self.node_id, open, invoke, close);
-        CollectionHandle { values, node_id }
+        self.collect_with(|record| Ok(typed_value::<T>(record)?.clone()))
     }
 
     /// Adds a collecting sink that retains each value and optional timestamp.
@@ -2094,6 +2070,19 @@ where
     where
         T: Clone,
     {
+        self.collect_with(|record| {
+            let value = typed_value::<T>(record)?.clone();
+            Ok(match record.timestamp {
+                Some(timestamp) => StreamRecord::with_timestamp(value, timestamp),
+                None => StreamRecord::new(value),
+            })
+        })
+    }
+
+    fn collect_with<U: Send + 'static>(
+        &self,
+        project: impl Fn(&RuntimeRecord) -> Result<U, String> + Send + Sync + 'static,
+    ) -> CollectionHandle<U> {
         let values = Arc::new(Mutex::new(Vec::new()));
         let open_values = Arc::clone(&values);
         let open: SinkOpenFn = Arc::new(move || {
@@ -2106,22 +2095,18 @@ where
 
         let sink_values = Arc::clone(&values);
         let invoke: SinkFn = Arc::new(move |record| {
-            let value = typed_value::<T>(record)?.clone();
-            let output = match record.timestamp {
-                Some(timestamp) => StreamRecord::with_timestamp(value, timestamp),
-                None => StreamRecord::new(value),
-            };
+            let value = project(record)?;
             sink_values
                 .lock()
                 .map_err(|_| "collection result lock is poisoned".to_owned())?
-                .push(output);
+                .push(value);
             Ok(())
         });
         let close: SinkCloseFn = Arc::new(|| Ok(()));
-        let node_id =
-            self.environment
-                .lock_graph()
-                .add_sink::<T>(self.node_id, open, invoke, close);
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_sink::<T>(self.node_id, open, invoke, close);
         CollectionHandle { values, node_id }
     }
 
