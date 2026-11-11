@@ -3428,7 +3428,7 @@ enum AssignedWindowIter<'a, W> {
     Many(std::vec::Drain<'a, W>),
 }
 
-impl<'a, W> Iterator for AssignedWindowIter<'a, W> {
+impl<W> Iterator for AssignedWindowIter<'_, W> {
     type Item = W;
 
     fn next(&mut self) -> Option<Self::Item> {

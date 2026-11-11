@@ -1299,7 +1299,11 @@ fn process_linear_single_event(
         let node = nodes[index];
         let is_record = matches!(event, RuntimeEvent::Record(_));
         let record_index = if is_record {
-            Some(add_incremental_records_in(counters, *node_id, 1)?)
+            Some(if matches!(&node.operator, Operator::Map(_)) {
+                add_incremental_mapped_record(counters, *node_id)?
+            } else {
+                add_incremental_records_in(counters, *node_id, 1)?
+            })
         } else {
             None
         };
@@ -1315,7 +1319,6 @@ fn process_linear_single_event(
                     }
                     event => event,
                 };
-                add_incremental_single_event_output(*node_id, &event, counters)?;
             }
             Operator::Filter(predicate) => {
                 if let RuntimeEvent::Record(record) = &event {
@@ -1379,6 +1382,25 @@ fn add_incremental_single_event_output(
             .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
     }
     Ok(())
+}
+
+fn add_incremental_mapped_record(
+    counters: &mut ExecutionCounters,
+    node_id: StreamNodeId,
+) -> Result<usize, ExecutionError> {
+    // Maps are one-to-one, and a failed map returns no execution report.
+    let metrics = counters.entry(node_id).or_default();
+    let record_index = metrics.records_in;
+    let records_in = record_index
+        .checked_add(1)
+        .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
+    let records_out = metrics
+        .records_out
+        .checked_add(1)
+        .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
+    metrics.records_in = records_in;
+    metrics.records_out = records_out;
+    Ok(record_index)
 }
 
 /// Dispatches through a single-parent chain without building a node-output map
@@ -1470,10 +1492,14 @@ fn add_incremental_output_metrics(
     output: &OperatorOutput,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
+    let records_out = record_count(&output.main);
+    if records_out == 0 && output.late_records_dropped == 0 {
+        return Ok(());
+    }
     let metrics = counters.entry(node_id).or_default();
     metrics.records_out = metrics
         .records_out
-        .checked_add(record_count(&output.main))
+        .checked_add(records_out)
         .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
     metrics.late_records_dropped = metrics
         .late_records_dropped
