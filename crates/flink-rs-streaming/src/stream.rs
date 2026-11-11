@@ -1235,9 +1235,9 @@ mod source_element_tests {
 #[cfg(test)]
 mod window_timer_tests {
     use super::{
-        ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
-        WindowAccumulator, WindowCleanupConfig, WindowReducer, WindowTimeDomain,
-        WindowTimerContext, WindowTrigger, WindowTriggerState,
+        DueEventTimeTimers, ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn,
+        TriggerContext, TriggerResult, WindowAccumulator, WindowCleanupConfig, WindowReducer,
+        WindowTimeDomain, WindowTimerContext, WindowTrigger, WindowTriggerState,
         fire_due_processing_time_timers_with_index, fire_due_window_timers, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
@@ -1246,6 +1246,25 @@ mod window_timer_tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn completed_event_time_timers_release_owned_keys_and_allow_rearming() {
+        #[derive(Clone, Eq, Hash, PartialEq)]
+        struct HashOnlyKey(Arc<usize>);
+
+        let key = HashOnlyKey(Arc::new(7));
+        let window = TimeWindow::new(0, 100).unwrap();
+        let mut timers = DueEventTimeTimers::default();
+        for _ in 0..1024 {
+            timers.enqueue(&key, window, 5, 0);
+            timers.enqueue(&key, window, 5, 0);
+            let timer = timers.pop().expect("rearmed timer must be pending");
+            assert_eq!(timer.timestamp, 5);
+            drop(timer);
+            assert_eq!(Arc::strong_count(&key.0), 1);
+            assert!(timers.pop().is_none());
+        }
+    }
 
     struct ReRegisterProcessingTimers;
 
@@ -3802,6 +3821,10 @@ impl<W: Window> TriggerContext<'_, W> {
     }
 
     /// Registers a callback when a watermark at or beyond `timestamp` is processed.
+    ///
+    /// Pending registrations at the same timestamp are deduplicated. A timer
+    /// is removed before its callback, so registering it again from a callback
+    /// can fire it again during the same watermark advance.
     pub fn register_event_time_timer(&mut self, timestamp: i64) {
         self.state.event_time_timers.insert(timestamp);
     }
@@ -3812,7 +3835,11 @@ impl<W: Window> TriggerContext<'_, W> {
     }
 
     /// Registers a callback when processing time reaches or passes `timestamp`
-    /// at a bounded-input checkpoint.
+    /// at an input checkpoint or during a polling-source wait.
+    ///
+    /// Pending registrations at the same timestamp are deduplicated. A timer
+    /// is removed before its callback, so registering it again from a callback
+    /// can fire it again during the same processing-time advance.
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
         if self.state.processing_time_timers.insert(timestamp) {
             self.processing_time_timer_index.register(timestamp);
@@ -4331,22 +4358,53 @@ where
 
 struct DueEventTimeTimer<K, W> {
     timestamp: i64,
+    insertion_order: usize,
+    registration_order: usize,
     key: K,
     window: W,
 }
 
+impl<K, W> PartialEq for DueEventTimeTimer<K, W> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl<K, W> Eq for DueEventTimeTimer<K, W> {}
+
+impl<K, W> PartialOrd for DueEventTimeTimer<K, W> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K, W> Ord for DueEventTimeTimer<K, W> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.timestamp,
+            self.insertion_order,
+            self.registration_order,
+        )
+            .cmp(&(
+                other.timestamp,
+                other.insertion_order,
+                other.registration_order,
+            ))
+    }
+}
+
 struct DueEventTimeTimers<K, W> {
     scheduled: HashSet<(K, W, i64)>,
-    pending: Vec<DueEventTimeTimer<K, W>>,
-    queue: BinaryHeap<Reverse<(i64, usize, usize)>>,
+    queue: BinaryHeap<Reverse<DueEventTimeTimer<K, W>>>,
+    next_registration_order: usize,
 }
 
 impl<K, W> Default for DueEventTimeTimers<K, W> {
     fn default() -> Self {
         Self {
             scheduled: HashSet::new(),
-            pending: Vec::new(),
             queue: BinaryHeap::new(),
+            next_registration_order: 0,
         }
     }
 }
@@ -4362,20 +4420,23 @@ where
         {
             return;
         }
-        let index = self.pending.len();
-        self.pending.push(DueEventTimeTimer {
+        self.queue.push(Reverse(DueEventTimeTimer {
             timestamp,
+            insertion_order,
+            registration_order: self.next_registration_order,
             key: key.clone(),
             window,
-        });
-        self.queue
-            .push(Reverse((timestamp, insertion_order, index)));
+        }));
+        self.next_registration_order += 1;
     }
 
-    fn pop(&mut self) -> Option<usize> {
-        self.queue
-            .pop()
-            .map(|Reverse((_, _, pending_index))| pending_index)
+    fn pop(&mut self) -> Option<DueEventTimeTimer<K, W>> {
+        let Reverse(timer) = self.queue.pop()?;
+        // Only pending registrations are deduplicated. Fired or canceled
+        // entries must not retain the identity or the timer's owned values.
+        self.scheduled
+            .remove(&(timer.key.clone(), timer.window.clone(), timer.timestamp));
+        Some(timer)
     }
 }
 
@@ -4417,11 +4478,10 @@ where
         }
     }
 
-    while let Some(pending_index) = due_timers.pop() {
-        let timer = &due_timers.pending[pending_index];
+    while let Some(timer) = due_timers.pop() {
         let timestamp = timer.timestamp;
-        let key = timer.key.clone();
-        let window = timer.window.clone();
+        let key = timer.key;
+        let window = timer.window;
         let Some(accumulator) = state.get_mut(&(key.clone(), window.clone())) else {
             continue;
         };
@@ -4430,11 +4490,6 @@ where
             .event_time_timers
             .remove(&timestamp)
         {
-            // A canceled entry must not prevent a later callback from
-            // registering the same timestamp again during this sweep.
-            due_timers
-                .scheduled
-                .remove(&(key.clone(), window.clone(), timestamp));
             continue;
         }
         let is_cleanup = cleanup.time_domain == WindowTimeDomain::EventTime
@@ -4536,7 +4591,6 @@ where
     ACC: Send + 'static,
     OUT: Send + Sync + 'static,
 {
-    let mut handled = HashSet::new();
     loop {
         if timer_context
             .processing_time_timer_index
@@ -4547,19 +4601,15 @@ where
         }
 
         let mut due = Vec::new();
-        let mut due_seen = HashSet::new();
         for ((key, window), accumulator) in state.iter() {
             for timestamp in &accumulator.trigger_state.processing_time_timers {
                 if *timestamp <= timer_context.current_processing_time {
-                    enqueue_due_processing_time_timer(
-                        &mut due,
-                        &mut due_seen,
-                        &handled,
-                        key,
-                        window.clone(),
+                    due.push((
                         *timestamp,
                         accumulator.insertion_order,
-                    );
+                        key.clone(),
+                        window.clone(),
+                    ));
                 }
             }
         }
@@ -4580,7 +4630,6 @@ where
             {
                 continue;
             }
-            handled.insert((key.clone(), window.clone(), timestamp));
             timer_context.processing_time_timer_index.delete(timestamp);
             let is_cleanup = timer_context.time_domain != WindowTimeDomain::EventTime
                 && timestamp == window.max_timestamp();
@@ -4665,27 +4714,6 @@ where
         }
     }
     Ok(())
-}
-
-fn enqueue_due_processing_time_timer<K, W: Window>(
-    due: &mut Vec<(i64, usize, K, W)>,
-    due_seen: &mut HashSet<(K, W, i64)>,
-    handled: &HashSet<(K, W, i64)>,
-    key: &K,
-    window: W,
-    timestamp: i64,
-    insertion_order: usize,
-) where
-    K: Clone + Eq + Hash,
-{
-    let timer_key = (key.clone(), window.clone(), timestamp);
-    if handled.contains(&timer_key) {
-        return;
-    }
-    if !due_seen.insert(timer_key) {
-        return;
-    }
-    due.push((timestamp, insertion_order, key.clone(), window));
 }
 
 fn merge_trigger_states<T: 'static, W: Window>(
