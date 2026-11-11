@@ -167,7 +167,6 @@ impl GraphBuilder {
     }
 }
 
-
 impl OperatorNode {
     fn input_types_len(&self) -> usize {
         self.descriptor.input_types.len()
