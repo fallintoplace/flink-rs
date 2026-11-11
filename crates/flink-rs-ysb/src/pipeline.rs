@@ -271,12 +271,10 @@ impl WindowTrigger<EnrichedAdView> for YsbEarlyUpdateTrigger {
         window: flink_rs_streaming::TimeWindow,
         _context: &mut TriggerContext<'_>,
     ) -> Result<TriggerResult, String> {
-        Ok(if timestamp == window.max_timestamp() {
-            TriggerResult::Fire
-        } else if timestamp > window.max_timestamp() {
-            TriggerResult::FireAndPurge
-        } else {
-            TriggerResult::Continue
+        Ok(match timestamp.cmp(&window.max_timestamp()) {
+            std::cmp::Ordering::Equal => TriggerResult::Fire,
+            std::cmp::Ordering::Greater => TriggerResult::FireAndPurge,
+            std::cmp::Ordering::Less => TriggerResult::Continue,
         })
     }
 
