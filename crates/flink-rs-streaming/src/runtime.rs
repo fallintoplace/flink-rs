@@ -628,13 +628,7 @@ fn execute_incremental_graph_with_dispatch(
             };
             let (source_index, result, waited) = if sources.len() == 1 {
                 let source = &mut sources[0];
-                let node = graph
-                    .nodes
-                    .get(&source.node_id)
-                    .expect("validated incremental source node");
-                let result = callback(node, OperatorStage::Process, None, || {
-                    source.source.poll_next(max_wait)
-                })?;
+                let result = poll_incremental_source(source, &graph.nodes, max_wait)?;
                 (0, result, max_wait)
             } else {
                 poll_multi_source(&mut sources, &graph.nodes, max_wait, &mut next_source_index)?
@@ -1064,6 +1058,19 @@ fn unsupported_incremental_graph() -> ExecutionError {
     }
 }
 
+fn poll_incremental_source(
+    source: &mut IncrementalSourceState,
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+    max_wait: Option<Duration>,
+) -> Result<RuntimeSourcePoll, ExecutionError> {
+    let node = nodes
+        .get(&source.node_id)
+        .expect("validated incremental source node");
+    callback(node, OperatorStage::Process, None, || {
+        source.source.poll_next(max_wait)
+    })
+}
+
 fn poll_multi_source(
     sources: &mut [IncrementalSourceState],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
@@ -1076,12 +1083,7 @@ fn poll_multi_source(
             continue;
         }
         let source = &mut sources[source_index];
-        let node = nodes
-            .get(&source.node_id)
-            .expect("validated incremental source node");
-        let result = callback(node, OperatorStage::Process, None, || {
-            source.source.poll_next(Some(Duration::ZERO))
-        })?;
+        let result = poll_incremental_source(source, nodes, Some(Duration::ZERO))?;
         if matches!(result, RuntimeSourcePoll::Pending) {
             continue;
         }
@@ -1097,12 +1099,7 @@ fn poll_multi_source(
         .unwrap_or(MULTI_SOURCE_POLL_INTERVAL)
         .min(MULTI_SOURCE_POLL_INTERVAL);
     let source = &mut sources[source_index];
-    let node = nodes
-        .get(&source.node_id)
-        .expect("validated incremental source node");
-    let result = callback(node, OperatorStage::Process, None, || {
-        source.source.poll_next(Some(wait))
-    })?;
+    let result = poll_incremental_source(source, nodes, Some(wait))?;
     *next_source_index = (source_index + 1) % sources.len();
     Ok((source_index, result, Some(wait)))
 }
