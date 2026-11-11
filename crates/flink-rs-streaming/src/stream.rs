@@ -1235,13 +1235,15 @@ mod source_element_tests {
 #[cfg(test)]
 mod window_timer_tests {
     use super::{
-        DueEventTimeTimers, ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn,
-        TriggerContext, TriggerResult, WindowAccumulator, WindowCleanupConfig, WindowReducer,
-        WindowTimeDomain, WindowTimerContext, WindowTrigger, WindowTriggerState,
-        fire_due_processing_time_timers_with_index, fire_due_window_timers, merge_trigger_states,
+        DefaultEventTimeTrigger, DefaultProcessingTimeTrigger, DueEventTimeTimers,
+        ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
+        WindowAccumulator, WindowCleanupConfig, WindowMergeContext, WindowNamespaces,
+        WindowReducer, WindowTimeDomain, WindowTimerContext, WindowTrigger, WindowTriggerState,
+        fire_due_processing_time_timers_with_index, fire_due_window_timers,
+        fire_due_window_timers_with_index, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
-    use flink_rs_core::TimeWindow;
+    use flink_rs_core::{TimeWindow, Window};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -1263,6 +1265,87 @@ mod window_timer_tests {
             drop(timer);
             assert_eq!(Arc::strong_count(&key.0), 1);
             assert!(timers.pop().is_none());
+        }
+    }
+
+    #[test]
+    fn cleanup_releases_owned_keys_and_windows_when_the_namespace_is_empty() {
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        struct OwnedWindow(Arc<u8>);
+
+        impl Window for OwnedWindow {
+            fn max_timestamp(&self) -> i64 {
+                9
+            }
+        }
+
+        let key = Arc::new(7_u8);
+        let payload = Arc::new(11_u8);
+        let window = OwnedWindow(Arc::clone(&payload));
+        let operation = test_window_operation();
+        for domain in [
+            WindowTimeDomain::EventTime,
+            WindowTimeDomain::ProcessingTime,
+        ] {
+            for is_merging in [false, true] {
+                let mut entry = accumulator(0, &[]);
+                let mut timer_index = ProcessingTimeTimerIndex::default();
+                let trigger: &dyn WindowTrigger<i32, OwnedWindow> =
+                    if domain == WindowTimeDomain::EventTime {
+                        entry.trigger_state.event_time_timers.insert(9);
+                        &DefaultEventTimeTrigger
+                    } else {
+                        entry.trigger_state.processing_time_timers.insert(9);
+                        timer_index.register(9);
+                        &DefaultProcessingTimeTrigger
+                    };
+                let mut state = WindowNamespaces::from(HashMap::from([(
+                    (Arc::clone(&key), window.clone()),
+                    entry,
+                )]));
+                let mut windows_by_key = HashMap::new();
+                if is_merging {
+                    windows_by_key.insert(
+                        Arc::clone(&key),
+                        std::collections::HashSet::from([window.clone()]),
+                    );
+                }
+                let mut context = WindowTimerContext {
+                    is_merging,
+                    time_domain: domain,
+                    trigger,
+                    operation: &operation,
+                    current_watermark: 9,
+                    current_processing_time: 9,
+                    processing_time_timer_index: &mut timer_index,
+                };
+                let mut output = Vec::new();
+                if domain == WindowTimeDomain::EventTime {
+                    fire_due_window_timers_with_index(
+                        &mut state,
+                        Some(&mut windows_by_key),
+                        &mut context,
+                        WindowCleanupConfig {
+                            allowed_lateness: 0,
+                            time_domain: domain,
+                        },
+                        &mut output,
+                    )
+                } else {
+                    fire_due_processing_time_timers_with_index(
+                        &mut state,
+                        Some(&mut windows_by_key),
+                        &mut context,
+                        &mut output,
+                    )
+                }
+                .unwrap_or_else(|error| panic!("cleanup failed: {}", error.message));
+                assert!(state.is_empty());
+                assert!(windows_by_key.is_empty());
+                assert!(timer_index.timers_by_timestamp.is_empty());
+                assert_eq!(Arc::strong_count(&key), 1);
+                assert_eq!(Arc::strong_count(&payload), 2);
+            }
         }
     }
 
@@ -1309,13 +1392,13 @@ mod window_timer_tests {
     }
 
     #[test]
-    fn merging_processing_timers_keeps_merged_deadlines_and_removes_stale_sources() {
+    fn merging_processing_timers_preserves_source_timers_left_by_clear() {
         let first_window = TimeWindow::new(0, 10).unwrap();
         let second_window = TimeWindow::new(20, 30).unwrap();
         let merged_window = TimeWindow::new(0, 30).unwrap();
         let mut source_states = vec![
-            (first_window, WindowTriggerState::default()),
-            (second_window, WindowTriggerState::default()),
+            (first_window, WindowTriggerState::default(), 0),
+            (second_window, WindowTriggerState::default(), 1),
         ];
         source_states[0].1.processing_time_timers.extend([10, 20]);
         source_states[1].1.processing_time_timers.insert(10);
@@ -1328,11 +1411,19 @@ mod window_timer_tests {
         let merged_state = merge_trigger_states(
             &ReRegisterProcessingTimers,
             &merged_window,
+            WindowTriggerState::default(),
             &mut source_states,
-            i64::MIN,
-            0,
-            &mut timer_index,
-            2,
+            &mut WindowMergeContext {
+                current_watermark: i64::MIN,
+                current_processing_time: 0,
+                processing_time_timer_index: &mut timer_index,
+                record_index: 2,
+                clear_target: false,
+                cleanup: WindowCleanupConfig {
+                    allowed_lateness: 0,
+                    time_domain: WindowTimeDomain::ProcessingTime,
+                },
+            },
         )
         .unwrap_or_else(|error| panic!("merge failed: {}", error.message));
 
@@ -1342,8 +1433,13 @@ mod window_timer_tests {
         );
         assert_eq!(
             timer_index.timers_by_timestamp,
-            BTreeMap::from([(10, 1), (30, 1)])
+            BTreeMap::from([(10, 1), (20, 1), (30, 1)])
         );
+        assert_eq!(
+            source_states[0].1.processing_time_timers,
+            BTreeSet::from([20])
+        );
+        assert!(source_states[1].1.is_empty());
     }
 
     struct CleanupDeletesSharedTimer;
@@ -1436,16 +1532,19 @@ mod window_timer_tests {
         let trigger = CountProcessingTimeFires(Arc::clone(&fire_count));
         let operation = test_window_operation();
         let mut timer_index = ProcessingTimeTimerIndex::default();
-        let mut state = HashMap::new();
+        let mut state = WindowNamespaces::default();
         for key in 0..256_usize {
             let start = i64::try_from(key).unwrap() * 10;
             let window = TimeWindow::new(start, start + 10).unwrap();
-            state.insert((key, window), accumulator(key, &[10, 20]));
+            state
+                .active
+                .insert((key, window), accumulator(key, &[10, 20]));
             timer_index.register(10);
             timer_index.register(20);
         }
         let mut output = Vec::new();
         let mut timer_context = WindowTimerContext {
+            is_merging: false,
             time_domain: WindowTimeDomain::EventTime,
             trigger: &trigger,
             operation: &operation,
@@ -1518,12 +1617,16 @@ mod window_timer_tests {
         let operation = test_window_operation();
         let mut timer_index = ProcessingTimeTimerIndex::default();
         let window = TimeWindow::new(0, 100).unwrap();
-        let mut state = HashMap::from([((0, window), accumulator(0, &[10, 20, 30]))]);
+        let mut state = WindowNamespaces::from(HashMap::from([(
+            (0, window),
+            accumulator(0, &[10, 20, 30]),
+        )]));
         timer_index.register(10);
         timer_index.register(20);
         timer_index.register(30);
         let mut output = Vec::new();
         let mut timer_context = WindowTimerContext {
+            is_merging: false,
             time_domain: WindowTimeDomain::EventTime,
             trigger: &trigger,
             operation: &operation,
@@ -1590,14 +1693,15 @@ mod window_timer_tests {
         let mut timer_index = ProcessingTimeTimerIndex::default();
         let first_window = TimeWindow::new(0, 10).unwrap();
         let second_window = TimeWindow::new(10, 20).unwrap();
-        let mut state = HashMap::from([
+        let mut state = WindowNamespaces::from(HashMap::from([
             ((0, first_window), accumulator(0, &[10])),
             ((1, second_window), accumulator(1, &[20])),
-        ]);
+        ]));
         timer_index.register(10);
         timer_index.register(20);
         let mut output = Vec::new();
         let mut timer_context = WindowTimerContext {
+            is_merging: false,
             time_domain: WindowTimeDomain::EventTime,
             trigger: &trigger,
             operation: &operation,
@@ -1624,11 +1728,11 @@ mod window_timer_tests {
     fn event_time_cleanup_preserves_other_windows_shared_timer_count() {
         let first_window = TimeWindow::new(0, 10).unwrap();
         let second_window = TimeWindow::new(10, 20).unwrap();
-        let mut state = HashMap::from([
+        let mut state = WindowNamespaces::from(HashMap::from([
             (('a', first_window), accumulator(0, &[50, 60])),
             (('b', second_window), accumulator(1, &[50])),
-        ]);
-        for ((_, window), accumulator) in &mut state {
+        ]));
+        for ((_, window), accumulator) in &mut state.active {
             accumulator
                 .trigger_state
                 .event_time_timers
@@ -1643,6 +1747,7 @@ mod window_timer_tests {
 
         {
             let mut timer_context = WindowTimerContext {
+                is_merging: false,
                 time_domain: WindowTimeDomain::EventTime,
                 trigger: &CleanupDeletesSharedTimer,
                 operation: &operation,
@@ -1664,11 +1769,17 @@ mod window_timer_tests {
             );
         }
 
-        assert_eq!(state.len(), 1);
-        assert_eq!(timer_index.timers_by_timestamp, BTreeMap::from([(50, 1)]));
+        assert_eq!(state.len(), 2);
+        assert!(state.retired.contains_key(&('a', first_window)));
+        assert!(state.retired[&('a', first_window)].value.is_none());
+        assert_eq!(
+            timer_index.timers_by_timestamp,
+            BTreeMap::from([(50, 1), (60, 1)])
+        );
 
         {
             let mut timer_context = WindowTimerContext {
+                is_merging: false,
                 time_domain: WindowTimeDomain::EventTime,
                 trigger: &CleanupDeletesSharedTimer,
                 operation: &operation,
@@ -1690,6 +1801,27 @@ mod window_timer_tests {
             );
         }
 
+        assert_eq!(state.len(), 1);
+        assert_eq!(timer_index.timers_by_timestamp, BTreeMap::from([(60, 1)]));
+
+        let mut timer_context = WindowTimerContext {
+            is_merging: false,
+            time_domain: WindowTimeDomain::EventTime,
+            trigger: &CleanupDeletesSharedTimer,
+            operation: &operation,
+            current_watermark: 19,
+            current_processing_time: 60,
+            processing_time_timer_index: &mut timer_index,
+        };
+        assert!(
+            fire_due_processing_time_timers_with_index(
+                &mut state,
+                None,
+                &mut timer_context,
+                &mut output,
+            )
+            .is_ok()
+        );
         assert!(state.is_empty());
         assert!(timer_index.timers_by_timestamp.is_empty());
     }
@@ -3762,6 +3894,14 @@ struct WindowTriggerState {
     user_state: HashMap<String, Box<dyn Any + Send + Sync>>,
 }
 
+impl WindowTriggerState {
+    fn is_empty(&self) -> bool {
+        self.event_time_timers.is_empty()
+            && self.processing_time_timers.is_empty()
+            && self.user_state.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct ProcessingTimeTimerIndex {
     timers_by_timestamp: BTreeMap<i64, usize>,
@@ -3795,7 +3935,7 @@ pub struct TriggerContext<'a, W: Window = TimeWindow> {
     current_watermark: i64,
     current_processing_time: i64,
     state: &'a mut WindowTriggerState,
-    merge_states: Option<&'a mut [(W, WindowTriggerState)]>,
+    merge_states: Option<&'a mut [(W, WindowTriggerState, usize)]>,
     processing_time_timer_index: &'a mut ProcessingTimeTimerIndex,
 }
 
@@ -3891,9 +4031,9 @@ impl<W: Window> TriggerContext<'_, W> {
     ///
     /// Call this from [`WindowTrigger::on_merge`]. Values are folded in window
     /// order after any value already stored for the resulting window. If no
-    /// target value exists, the first source value seeds the result. State that
-    /// has not been read with this method is discarded when old windows are
-    /// cleared.
+    /// target value exists, the first source value seeds the result. Merged
+    /// values are removed from their source namespaces. Other named state
+    /// stays in its source namespace unless [`WindowTrigger::clear`] removes it.
     pub fn merge_state<T, F>(&mut self, name: &str, mut merge: F) -> Result<(), TriggerStateError>
     where
         T: Any + Default + Send + Sync + 'static,
@@ -3916,7 +4056,7 @@ impl<W: Window> TriggerContext<'_, W> {
             })
             .transpose()?;
 
-        for (_, merge_state) in merge_states {
+        for (_, merge_state, _) in merge_states {
             let Some(next) = merge_state.user_state.remove(name) else {
                 continue;
             };
@@ -4032,7 +4172,13 @@ pub trait WindowTrigger<T, W: Window = TimeWindow>: Send + Sync + 'static {
         Ok(TriggerResult::Continue)
     }
 
-    /// Clears trigger state when the window is removed.
+    /// Called after cleanup removes the window contents, or when a source
+    /// window is retired by merging.
+    ///
+    /// Remove named state and cancel timers here when they are no longer
+    /// needed. State and timers left by this callback keep their original
+    /// namespace. Timers for retired merging windows are consumed without
+    /// calling the trigger until that window identity becomes active again.
     fn clear(&self, _window: W, _context: &mut TriggerContext<'_, W>) -> Result<(), String> {
         Ok(())
     }
@@ -4270,6 +4416,79 @@ struct WindowAccumulator<A> {
     trigger_state: WindowTriggerState,
 }
 
+impl<A> WindowAccumulator<A> {
+    fn is_empty(&self) -> bool {
+        self.value.is_none() && self.trigger_state.is_empty()
+    }
+}
+
+struct WindowNamespaces<K, W, A> {
+    active: HashMap<(K, W), WindowAccumulator<A>>,
+    // Cleanup can leave trigger state or timers behind. Keep these namespaces
+    // outside the active panes without adding metadata to every hot entry.
+    retired: HashMap<(K, W), WindowAccumulator<A>>,
+}
+
+impl<K, W, A> Default for WindowNamespaces<K, W, A> {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            retired: HashMap::new(),
+        }
+    }
+}
+
+impl<K, W, A> From<HashMap<(K, W), WindowAccumulator<A>>> for WindowNamespaces<K, W, A> {
+    fn from(active: HashMap<(K, W), WindowAccumulator<A>>) -> Self {
+        Self {
+            active,
+            retired: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, W: Window, A> WindowNamespaces<K, W, A> {
+    fn iter(&self) -> impl Iterator<Item = (&(K, W), &WindowAccumulator<A>)> {
+        self.active.iter().chain(self.retired.iter())
+    }
+
+    fn get(&self, key: &(K, W)) -> Option<&WindowAccumulator<A>> {
+        self.active.get(key).or_else(|| self.retired.get(key))
+    }
+
+    fn get_mut(&mut self, key: &(K, W)) -> Option<(&mut WindowAccumulator<A>, bool)> {
+        if let Some(accumulator) = self.active.get_mut(key) {
+            Some((accumulator, true))
+        } else {
+            self.retired
+                .get_mut(key)
+                .map(|accumulator| (accumulator, false))
+        }
+    }
+
+    fn finish_timer(&mut self, key: (K, W), was_active: bool, is_cleanup: bool, is_empty: bool) {
+        if was_active && is_cleanup {
+            if let Some(accumulator) = self.active.remove(&key) {
+                if !is_empty {
+                    self.retired.insert(key, accumulator);
+                }
+            }
+        } else if !was_active && is_empty {
+            self.retired.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.retired.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.active.len() + self.retired.len()
+    }
+}
+
 fn window_cleanup_time<W: Window>(
     window: &W,
     allowed_lateness: i64,
@@ -4292,6 +4511,15 @@ fn window_cleanup_time<W: Window>(
 struct WindowCleanupConfig {
     allowed_lateness: i64,
     time_domain: WindowTimeDomain,
+}
+
+struct WindowMergeContext<'a> {
+    current_watermark: i64,
+    current_processing_time: i64,
+    processing_time_timer_index: &'a mut ProcessingTimeTimerIndex,
+    record_index: usize,
+    clear_target: bool,
+    cleanup: WindowCleanupConfig,
 }
 
 fn register_window_cleanup_timer<W: Window>(
@@ -4317,8 +4545,32 @@ fn register_window_cleanup_timer<W: Window>(
     }
 }
 
+fn delete_window_cleanup_timer<W: Window>(
+    state: &mut WindowTriggerState,
+    window: &W,
+    cleanup: WindowCleanupConfig,
+    processing_time_timer_index: &mut ProcessingTimeTimerIndex,
+) {
+    let timestamp = window_cleanup_time(window, cleanup.allowed_lateness, cleanup.time_domain);
+    if timestamp == i64::MAX {
+        return;
+    }
+    match cleanup.time_domain {
+        WindowTimeDomain::EventTime => {
+            state.event_time_timers.remove(&timestamp);
+        }
+        WindowTimeDomain::ProcessingTime => {
+            if state.processing_time_timers.remove(&timestamp) {
+                processing_time_timer_index.delete(timestamp);
+            }
+        }
+        WindowTimeDomain::Global => {}
+    }
+}
+
 struct WindowTimerContext<'a, T, ACC, OUT, W: Window = TimeWindow> {
     time_domain: WindowTimeDomain,
+    is_merging: bool,
     trigger: &'a dyn WindowTrigger<T, W>,
     operation: &'a dyn WindowOperation<T, ACC, OUT>,
     current_watermark: i64,
@@ -4442,7 +4694,7 @@ where
 
 #[cfg(test)]
 fn fire_due_window_timers<K, T, ACC, OUT, W: Window>(
-    state: &mut HashMap<(K, W), WindowAccumulator<ACC>>,
+    state: &mut WindowNamespaces<K, W, ACC>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
     cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
@@ -4457,7 +4709,7 @@ where
 }
 
 fn fire_due_window_timers_with_index<K, T, ACC, OUT, W: Window>(
-    state: &mut HashMap<(K, W), WindowAccumulator<ACC>>,
+    state: &mut WindowNamespaces<K, W, ACC>,
     mut windows_by_key: Option<&mut HashMap<K, HashSet<W>>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
     cleanup: WindowCleanupConfig,
@@ -4482,7 +4734,7 @@ where
         let timestamp = timer.timestamp;
         let key = timer.key;
         let window = timer.window;
-        let Some(accumulator) = state.get_mut(&(key.clone(), window.clone())) else {
+        let Some((accumulator, is_active)) = state.get_mut(&(key.clone(), window.clone())) else {
             continue;
         };
         if !accumulator
@@ -4490,6 +4742,11 @@ where
             .event_time_timers
             .remove(&timestamp)
         {
+            continue;
+        }
+        if timer_context.is_merging && !is_active {
+            let is_empty = accumulator.is_empty();
+            state.finish_timer((key, window), false, false, is_empty);
             continue;
         }
         let is_cleanup = cleanup.time_domain == WindowTimeDomain::EventTime
@@ -4522,6 +4779,7 @@ where
         )?;
 
         if is_cleanup {
+            accumulator.value = None;
             {
                 let mut trigger_context = TriggerContext {
                     window: &window,
@@ -4539,28 +4797,22 @@ where
                         message,
                     })?;
             }
-            accumulator.trigger_state.event_time_timers.clear();
-            for timestamp in &accumulator.trigger_state.processing_time_timers {
-                timer_context.processing_time_timer_index.delete(*timestamp);
-            }
-            accumulator.trigger_state.processing_time_timers.clear();
-            accumulator.trigger_state.user_state.clear();
-            state.remove(&(key.clone(), window.clone()));
             if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
                 remove_window_from_index(windows_by_key, &key, &window);
             }
-        } else if let Some(accumulator) = state.get(&(key.clone(), window.clone())) {
-            for timestamp in &accumulator.trigger_state.event_time_timers {
-                if *timestamp <= timer_context.current_watermark {
-                    due_timers.enqueue(
-                        &key,
-                        window.clone(),
-                        *timestamp,
-                        accumulator.insertion_order,
-                    );
-                }
+        }
+        for timestamp in &accumulator.trigger_state.event_time_timers {
+            if *timestamp <= timer_context.current_watermark {
+                due_timers.enqueue(
+                    &key,
+                    window.clone(),
+                    *timestamp,
+                    accumulator.insertion_order,
+                );
             }
         }
+        let is_empty = accumulator.is_empty();
+        state.finish_timer((key, window), is_active, is_cleanup, is_empty);
     }
     Ok(())
 }
@@ -4580,7 +4832,7 @@ fn remove_window_from_index<K: Eq + Hash, W: Window>(
 }
 
 fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT, W: Window>(
-    state: &mut HashMap<(K, W), WindowAccumulator<ACC>>,
+    state: &mut WindowNamespaces<K, W, ACC>,
     mut windows_by_key: Option<&mut HashMap<K, HashSet<W>>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
     output: &mut Vec<RuntimeEvent>,
@@ -4620,7 +4872,8 @@ where
 
         let mut due = due.into_iter().peekable();
         while let Some((timestamp, insertion_order, key, window)) = due.next() {
-            let Some(accumulator) = state.get_mut(&(key.clone(), window.clone())) else {
+            let Some((accumulator, is_active)) = state.get_mut(&(key.clone(), window.clone()))
+            else {
                 continue;
             };
             if !accumulator
@@ -4631,6 +4884,11 @@ where
                 continue;
             }
             timer_context.processing_time_timer_index.delete(timestamp);
+            if timer_context.is_merging && !is_active {
+                let is_empty = accumulator.is_empty();
+                state.finish_timer((key, window), false, false, is_empty);
+                continue;
+            }
             let is_cleanup = timer_context.time_domain != WindowTimeDomain::EventTime
                 && timestamp == window.max_timestamp();
             let result = {
@@ -4660,6 +4918,7 @@ where
             )?;
 
             if is_cleanup {
+                accumulator.value = None;
                 {
                     let mut trigger_context = TriggerContext {
                         window: &window,
@@ -4677,17 +4936,18 @@ where
                             message,
                         })?;
                 }
-                accumulator.trigger_state.event_time_timers.clear();
-                for timestamp in &accumulator.trigger_state.processing_time_timers {
-                    timer_context.processing_time_timer_index.delete(*timestamp);
-                }
-                accumulator.trigger_state.processing_time_timers.clear();
-
-                accumulator.trigger_state.user_state.clear();
-                state.remove(&(key.clone(), window.clone()));
                 if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
                     remove_window_from_index(windows_by_key, &key, &window);
                 }
+            }
+            let is_empty = accumulator.is_empty();
+            if (is_active && is_cleanup) || (!is_active && is_empty) {
+                state.finish_timer(
+                    (key.clone(), window.clone()),
+                    is_active,
+                    is_cleanup,
+                    is_empty,
+                );
             }
 
             let next_timer = timer_context.processing_time_timer_index.next_timestamp();
@@ -4719,55 +4979,71 @@ where
 fn merge_trigger_states<T: 'static, W: Window>(
     trigger: &dyn WindowTrigger<T, W>,
     merged_window: &W,
-    source_states: &mut [(W, WindowTriggerState)],
-    current_watermark: i64,
-    current_processing_time: i64,
-    processing_time_timer_index: &mut ProcessingTimeTimerIndex,
-    record_index: usize,
+    mut merged_state: WindowTriggerState,
+    source_states: &mut [(W, WindowTriggerState, usize)],
+    context: &mut WindowMergeContext<'_>,
 ) -> Result<WindowTriggerState, BatchError> {
-    let mut merged_state = WindowTriggerState::default();
-
     if !source_states.is_empty() {
         let result = {
             let mut context = TriggerContext {
                 window: merged_window,
-                current_watermark,
-                current_processing_time,
+                current_watermark: context.current_watermark,
+                current_processing_time: context.current_processing_time,
                 state: &mut merged_state,
                 merge_states: Some(&mut *source_states),
-                processing_time_timer_index,
+                processing_time_timer_index: context.processing_time_timer_index,
             };
             trigger.on_merge(merged_window.clone(), &mut context)
         };
         result.map_err(|message| BatchError {
-            record_index: Some(record_index),
+            record_index: Some(context.record_index),
             message,
         })?;
     }
 
-    for (source_window, source_state) in source_states {
-        let source_window = &*source_window;
-        let result = {
-            let mut context = TriggerContext {
-                window: source_window,
-                current_watermark,
-                current_processing_time,
-                state: source_state,
-                merge_states: None,
-                processing_time_timer_index,
-            };
-            trigger.clear(source_window.clone(), &mut context)
-        };
-        result.map_err(|message| BatchError {
-            record_index: Some(record_index),
-            message,
-        })?;
-        for timestamp in &source_state.processing_time_timers {
-            processing_time_timer_index.delete(*timestamp);
+    let mut clear_target = context.clear_target;
+    for (source_window, source_state, _) in source_states {
+        if clear_target && merged_window < source_window {
+            clear_merged_trigger_namespace(trigger, merged_window, &mut merged_state, context)?;
+            clear_target = false;
         }
+        clear_merged_trigger_namespace(trigger, source_window, source_state, context)?;
+    }
+    if clear_target {
+        clear_merged_trigger_namespace(trigger, merged_window, &mut merged_state, context)?;
     }
 
     Ok(merged_state)
+}
+
+fn clear_merged_trigger_namespace<T: 'static, W: Window>(
+    trigger: &dyn WindowTrigger<T, W>,
+    window: &W,
+    state: &mut WindowTriggerState,
+    context: &mut WindowMergeContext<'_>,
+) -> Result<(), BatchError> {
+    let result = {
+        let mut trigger_context = TriggerContext {
+            window,
+            current_watermark: context.current_watermark,
+            current_processing_time: context.current_processing_time,
+            state,
+            merge_states: None,
+            processing_time_timer_index: context.processing_time_timer_index,
+        };
+        trigger.clear(window.clone(), &mut trigger_context)
+    };
+    result.map_err(|message| BatchError {
+        record_index: Some(context.record_index),
+        message,
+    })?;
+    delete_window_cleanup_timer(
+        state,
+        window,
+        context.cleanup,
+        context.processing_time_timer_index,
+    );
+    Ok(())
 }
 
 impl<K, T> WindowedStream<K, T, TumblingEventTimeWindows> {
@@ -5081,8 +5357,7 @@ where
             let close_operation = Arc::clone(&operation);
             let late_output_tag = late_output_tag.clone();
             let merging_assigner = assigner.is_merging();
-            let mut state =
-                HashMap::<((usize, Option<usize>, K), W), WindowAccumulator<ACC>>::new();
+            let mut state = WindowNamespaces::<(usize, Option<usize>, K), W, ACC>::default();
             let mut windows_by_key = HashMap::<(usize, Option<usize>, K), HashSet<W>>::new();
             let mut output = Vec::new();
             let mut late_output = Vec::new();
@@ -5101,6 +5376,7 @@ where
                             current_processing_time =
                                 current_processing_time.max(processing_time());
                             let mut timer_context = WindowTimerContext {
+                                is_merging: merging_assigner,
                                 time_domain,
                                 trigger: trigger.as_ref(),
                                 operation: process_operation.as_ref(),
@@ -5189,25 +5465,36 @@ where
                                         is_skipped_element = false;
 
                                         let key = (keyed_key.clone(), window.clone());
-                                        let accumulator = match state.entry(key) {
+                                        let accumulator = match state.active.entry(key) {
                                             std::collections::hash_map::Entry::Occupied(entry) => {
                                                 entry.into_mut()
                                             }
                                             std::collections::hash_map::Entry::Vacant(entry) => {
-                                                let insertion_order_for_window = insertion_order;
-                                                insertion_order = insertion_order
-                                                    .checked_add(1)
-                                                    .ok_or_else(|| BatchError {
-                                                        record_index: Some(record_index),
-                                                        message:
-                                                            "window insertion order overflowed"
-                                                                .to_owned(),
-                                                    })?;
-                                                entry.insert(WindowAccumulator {
-                                                    value: None,
-                                                    insertion_order: insertion_order_for_window,
-                                                    trigger_state: WindowTriggerState::default(),
-                                                })
+                                                let retired = if state.retired.is_empty() {
+                                                    None
+                                                } else {
+                                                    state.retired.remove(entry.key())
+                                                };
+                                                if let Some(accumulator) = retired {
+                                                    entry.insert(accumulator)
+                                                } else {
+                                                    let insertion_order_for_window =
+                                                        insertion_order;
+                                                    insertion_order = insertion_order
+                                                        .checked_add(1)
+                                                        .ok_or_else(|| BatchError {
+                                                            record_index: Some(record_index),
+                                                            message:
+                                                                "window insertion order overflowed"
+                                                                    .to_owned(),
+                                                        })?;
+                                                    entry.insert(WindowAccumulator {
+                                                        value: None,
+                                                        insertion_order: insertion_order_for_window,
+                                                        trigger_state: WindowTriggerState::default(
+                                                        ),
+                                                    })
+                                                }
                                             }
                                         };
                                         accumulator.value = Some(
@@ -5301,6 +5588,7 @@ where
                                         }
                                         merged_windows.sort();
                                     } else if state
+                                        .active
                                         .contains_key(&(keyed_key.clone(), window.clone()))
                                     {
                                         merged_windows.push(window.clone());
@@ -5353,17 +5641,47 @@ where
                                     is_skipped_element = false;
 
                                     let mut value = None::<ACC>;
-                                    let mut trigger_state = WindowTriggerState::default();
+                                    // A target namespace can already exist even after its pane
+                                    // was retired. Keep its trigger state separate from the
+                                    // source namespaces that on_merge consumes and clears.
+                                    let target_key = (keyed_key.clone(), merged_window.clone());
+                                    let active_target = merged_windows.contains(&merged_window);
+                                    let retired_target = if state.retired.is_empty() {
+                                        None
+                                    } else {
+                                        state.retired.remove(&target_key)
+                                    };
+                                    let (mut trigger_state, mut window_insertion_order) =
+                                        match retired_target {
+                                            Some(accumulator) => (
+                                                accumulator.trigger_state,
+                                                Some(accumulator.insertion_order),
+                                            ),
+                                            // The merge index already identifies active source
+                                            // namespaces. A new target needs no map lookup.
+                                            None if active_target => match state
+                                                .active
+                                                .get_mut(&target_key)
+                                            {
+                                                Some(accumulator) => (
+                                                    std::mem::take(&mut accumulator.trigger_state),
+                                                    Some(accumulator.insertion_order),
+                                                ),
+                                                None => (WindowTriggerState::default(), None),
+                                            },
+                                            None => (WindowTriggerState::default(), None),
+                                        };
+                                    let clear_target = !preserves_existing_window && active_target;
                                     let mut merged_trigger_states = Vec::new();
-                                    let mut window_insertion_order = None::<usize>;
-                                    for merged_window in merged_windows {
-                                        let state_key = (keyed_key.clone(), merged_window.clone());
-                                        let Some(mut accumulator) = state.remove(&state_key) else {
+                                    for source_window in merged_windows {
+                                        let state_key = (keyed_key.clone(), source_window.clone());
+                                        let Some(mut accumulator) = state.active.remove(&state_key)
+                                        else {
                                             if merging_assigner {
                                                 remove_window_from_index(
                                                     &mut windows_by_key,
                                                     &keyed_key,
-                                                    &merged_window,
+                                                    &source_window,
                                                 );
                                             }
                                             continue;
@@ -5372,7 +5690,7 @@ where
                                             remove_window_from_index(
                                                 &mut windows_by_key,
                                                 &keyed_key,
-                                                &merged_window,
+                                                &source_window,
                                             );
                                         }
                                         window_insertion_order = Some(
@@ -5381,12 +5699,13 @@ where
                                                     order.min(accumulator.insertion_order)
                                                 }),
                                         );
-                                        if merging_assigner && !preserves_existing_window {
+                                        if merging_assigner && source_window != merged_window {
                                             merged_trigger_states.push((
-                                                merged_window,
+                                                source_window,
                                                 std::mem::take(&mut accumulator.trigger_state),
+                                                accumulator.insertion_order,
                                             ));
-                                        } else {
+                                        } else if !merging_assigner {
                                             trigger_state =
                                                 std::mem::take(&mut accumulator.trigger_state);
                                         }
@@ -5407,12 +5726,36 @@ where
                                         trigger_state = merge_trigger_states(
                                             trigger.as_ref(),
                                             &merged_window,
+                                            trigger_state,
                                             &mut merged_trigger_states,
-                                            current_watermark,
-                                            current_processing_time,
-                                            &mut processing_time_timer_index,
-                                            record_index,
+                                            &mut WindowMergeContext {
+                                                current_watermark,
+                                                current_processing_time,
+                                                processing_time_timer_index:
+                                                    &mut processing_time_timer_index,
+                                                record_index,
+                                                clear_target,
+                                                cleanup: WindowCleanupConfig {
+                                                    allowed_lateness,
+                                                    time_domain,
+                                                },
+                                            },
                                         )?;
+                                    }
+                                    for (source_window, trigger_state, insertion_order) in
+                                        merged_trigger_states
+                                    {
+                                        let retired = WindowAccumulator {
+                                            value: None,
+                                            insertion_order,
+                                            trigger_state,
+                                        };
+                                        if !retired.is_empty() {
+                                            state.retired.insert(
+                                                (keyed_key.clone(), source_window),
+                                                retired,
+                                            );
+                                        }
                                     }
 
                                     let value = process_operation
@@ -5436,7 +5779,7 @@ where
                                         }
                                     };
                                     let key = (keyed_key.clone(), merged_window.clone());
-                                    state.insert(
+                                    state.active.insert(
                                         key.clone(),
                                         WindowAccumulator {
                                             value: Some(value),
@@ -5452,7 +5795,7 @@ where
                                     }
 
                                     let result = {
-                                        let Some(accumulator) = state.get_mut(&key) else {
+                                        let Some(accumulator) = state.active.get_mut(&key) else {
                                             continue;
                                         };
                                         let mut context = TriggerContext {
@@ -5476,7 +5819,7 @@ where
                                                 message,
                                             })?
                                     };
-                                    if let Some(accumulator) = state.get_mut(&key) {
+                                    if let Some(accumulator) = state.active.get_mut(&key) {
                                         apply_trigger_result(
                                             accumulator,
                                             result,
@@ -5527,6 +5870,7 @@ where
                                     }
                                     {
                                         let mut timer_context = WindowTimerContext {
+                                            is_merging: merging_assigner,
                                             time_domain,
                                             trigger: trigger.as_ref(),
                                             operation: process_operation.as_ref(),
@@ -5565,6 +5909,7 @@ where
                             current_processing_time =
                                 current_processing_time.max(processing_time());
                             let mut timer_context = WindowTimerContext {
+                                is_merging: merging_assigner,
                                 time_domain,
                                 trigger: trigger.as_ref(),
                                 operation: process_operation.as_ref(),
@@ -5586,6 +5931,7 @@ where
                                 current_processing_time.max(processing_time());
                             {
                                 let mut timer_context = WindowTimerContext {
+                                    is_merging: merging_assigner,
                                     time_domain,
                                     trigger: trigger.as_ref(),
                                     operation: process_operation.as_ref(),

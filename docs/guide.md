@@ -45,6 +45,12 @@ processing-time timers, and return fire or purge results. Merging session
 triggers can combine state and re-register timers in `on_merge`. Custom window
 assigners can define pairwise merge policies.
 
+Window cleanup removes the contents before calling the trigger's `clear` hook.
+Custom triggers remove their own named state and cancel their own timers there.
+Undeleted state stays in its original namespace. Later timers can still invoke
+nonmerging triggers with empty contents; timers for retired session windows are
+consumed without invoking the trigger.
+
 Tumbling windows support aligned, random, and natural staggering. Allowed
 lateness keeps event-time state through its cleanup watermark. Accepted late
 records update the result, while a typed `OutputTag` collects records that are
