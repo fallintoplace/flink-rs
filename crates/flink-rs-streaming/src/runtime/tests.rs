@@ -175,10 +175,8 @@ fn polling_source_events_reactivate_an_idle_source_before_forwarding() {
     ));
 
     let mut status = WatermarkStatus::Idle;
-    let watermark = normalize_polling_source_event(
-        RuntimeEvent::Watermark(Watermark::new(20)),
-        &mut status,
-    );
+    let watermark =
+        normalize_polling_source_event(RuntimeEvent::Watermark(Watermark::new(20)), &mut status);
 
     assert_eq!(status, WatermarkStatus::Active);
     assert!(matches!(
@@ -284,12 +282,8 @@ fn map_preserves_latency_and_record_attribute_events() {
     assert_eq!(*record.value.downcast_ref::<i32>().unwrap(), 5);
     assert_eq!(record.timestamp, Some(17));
     assert!(matches!(&output[1], RuntimeEvent::LatencyMarker(value) if *value == marker));
-    assert!(
-        matches!(&output[2], RuntimeEvent::RecordAttributes(value) if *value == attributes)
-    );
-    assert!(
-        matches!(&output[3], RuntimeEvent::Watermark(value) if *value == Watermark::new(18))
-    );
+    assert!(matches!(&output[2], RuntimeEvent::RecordAttributes(value) if *value == attributes));
+    assert!(matches!(&output[3], RuntimeEvent::Watermark(value) if *value == Watermark::new(18)));
     assert!(
         matches!(&output[4], RuntimeEvent::WatermarkStatus(value) if *value == WatermarkStatus::Idle)
     );
