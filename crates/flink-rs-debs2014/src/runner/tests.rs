@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::{
     DATASET_START_SECONDS, DebsConfig, DebsOperator, DebsResult, Measurement,
-    OrderStatisticMultiset, OrderedLoad, OutlierQuery, PlugKey, PredictionQuery,
-    SECONDS_PER_DAY, SlidingMedian, median, normalize_ratio, parse_measurement,
+    OrderStatisticMultiset, OrderedLoad, OutlierQuery, PlugKey, PredictionQuery, SECONDS_PER_DAY,
+    SlidingMedian, median, normalize_ratio, parse_measurement,
 };
 use flink_rs_streaming::RichFlatMapFunction;
 
@@ -63,8 +63,7 @@ fn sliding_median_matches_sorted_reference_with_duplicates_and_expiry() {
                 .wrapping_add(1);
             let value = choices[(state as usize) % choices.len()];
             window.push(timestamp, value, window_seconds);
-            reference
-                .retain(|(event_timestamp, _)| *event_timestamp > timestamp - window_seconds);
+            reference.retain(|(event_timestamp, _)| *event_timestamp > timestamp - window_seconds);
             reference.push((timestamp, value));
 
             let mut expected = reference
@@ -167,8 +166,7 @@ fn outlier_query_matches_brute_force_across_expirations_and_ties() {
                 (plug.clone(), median(readings).unwrap())
             })
             .collect::<Vec<_>>();
-        let global_median =
-            median(plug_medians.iter().map(|(_, value)| *value).collect()).unwrap();
+        let global_median = median(plug_medians.iter().map(|(_, value)| *value).collect()).unwrap();
         let mut house_counts = BTreeMap::<u32, (u64, u64)>::new();
         for (plug, value) in plug_medians {
             let counts = house_counts.entry(plug.house_id).or_default();
