@@ -1070,7 +1070,10 @@ impl GraphBuilder {
     }
 }
 
-fn validate_node_descriptor(node_id: StreamNodeId, node: &OperatorNode) -> Result<(), GraphValidationError> {
+fn validate_node_descriptor(
+    node_id: StreamNodeId,
+    node: &OperatorNode,
+) -> Result<(), GraphValidationError> {
     if node.descriptor.id != node_id {
         return Err(GraphValidationError::NodeIdMismatch {
             expected: node_id,
