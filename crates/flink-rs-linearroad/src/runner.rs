@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Incremental file runner for the Linear Road workload.
 
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flink_rs_streaming::{
     ExecutionEnvironment, PollingSource, PollingSourcePoll, RichFlatMapFunction, StreamElement,
     StreamRecord,
 };
 
+use crate::processor::{LEGACY_VALIDATOR_STOP_DURATION, LegacyAccidentWindows};
 use crate::{
     HistoryLoadError, InputReadError, InputReader, InputRecord, LinearRoadProcessor, OutputKind,
     OutputRecord, ProcessError, SegmentHistoryStore, TollHistoryStore,
@@ -35,6 +37,8 @@ pub struct LinearRoadRunConfig {
     pub start_day_of_week: i64,
     /// How to interpret travel-time DOW/TOD values that fit both encodings.
     pub zero_based_travel_time: bool,
+    /// Match the bundled 2004 validator's fixed 120-second accident lifetime.
+    pub legacy_validator_compat: bool,
     /// Stop after this many input records, for a bounded smoke run.
     pub max_records: Option<u64>,
     /// Deliver input rows on their simulation timestamps.
@@ -52,6 +56,7 @@ impl Default for LinearRoadRunConfig {
             toll_history_path: None,
             start_day_of_week: 0,
             zero_based_travel_time: true,
+            legacy_validator_compat: false,
             max_records: None,
             pace_input: false,
             use_local_runtime: false,
@@ -143,7 +148,18 @@ pub fn run_file(config: &LinearRoadRunConfig) -> Result<LinearRoadRunReport, Lin
         return run_file_through_local_runtime(config);
     }
     let input = File::open(&config.input_path)?;
-    run_reader(BufReader::new(input), config)
+    if config.legacy_validator_compat {
+        let run_started = Instant::now();
+        let windows = load_legacy_accident_windows(
+            BufReader::new(File::open(&config.input_path)?),
+            config.max_records,
+        )?;
+        let mut report = run_reader_with_windows(BufReader::new(input), config, windows)?;
+        report.elapsed = run_started.elapsed();
+        Ok(report)
+    } else {
+        run_reader(BufReader::new(input), config)
+    }
 }
 
 /// Runs one input file through flink-rs's local DataStream executor.
@@ -153,6 +169,15 @@ pub fn run_file(config: &LinearRoadRunConfig) -> Result<LinearRoadRunReport, Lin
 pub fn run_file_through_local_runtime(
     config: &LinearRoadRunConfig,
 ) -> Result<LinearRoadRunReport, LinearRoadRunError> {
+    let job_started = Instant::now();
+    let legacy_accident_windows = if config.legacy_validator_compat {
+        load_legacy_accident_windows(
+            BufReader::new(File::open(&config.input_path)?),
+            config.max_records,
+        )?
+    } else {
+        LegacyAccidentWindows::default()
+    };
     let (segment_history, toll_history) = load_history(config)?;
     // Validate the shared processor configuration before capturing it in a factory.
     let _ = LinearRoadProcessor::with_history(
@@ -170,6 +195,7 @@ pub fn run_file_through_local_runtime(
     let pace_input = config.pace_input;
     let start_day_of_week = config.start_day_of_week;
     let zero_based_travel_time = config.zero_based_travel_time;
+    let legacy_validator_compat = config.legacy_validator_compat;
     let started = Arc::new(Instant::now());
     let source_started = Arc::clone(&started);
     let environment = ExecutionEnvironment::new();
@@ -182,15 +208,21 @@ pub fn run_file_through_local_runtime(
         records: 0,
     });
     let records_seen = Arc::clone(&input_records);
-    let output = input.flat_map_rich::<OutputRecord, _, _>(move || LinearRoadTransform {
-        processor: LinearRoadProcessor::with_history(
+    let output = input.flat_map_rich::<OutputRecord, _, _>(move || {
+        let mut processor = LinearRoadProcessor::with_history(
             segment_history.clone(),
             toll_history.clone(),
             start_day_of_week,
         )
-        .expect("start day was validated above"),
-        zero_based_travel_time,
-        records_seen: Arc::clone(&records_seen),
+        .expect("start day was validated above");
+        if legacy_validator_compat {
+            processor.set_legacy_validator_accident_windows(legacy_accident_windows.clone());
+        }
+        LinearRoadTransform {
+            processor,
+            zero_based_travel_time,
+            records_seen: Arc::clone(&records_seen),
+        }
     });
     let sink_writers = Arc::clone(&writers);
     let sink_counts = Arc::clone(&counts);
@@ -225,20 +257,53 @@ pub fn run_file_through_local_runtime(
         account_balances: counts.account_balances,
         daily_expenditures: counts.daily_expenditures,
         travel_time_estimates: counts.travel_time_estimates,
-        elapsed: started.elapsed(),
+        elapsed: if config.legacy_validator_compat {
+            job_started.elapsed()
+        } else {
+            started.elapsed()
+        },
         output_dir: config.output_dir.clone(),
     })
 }
 
 /// Replays a buffered input source and writes validator-compatible CSV rows.
 pub fn run_reader<R: BufRead>(
+    mut reader: R,
+    config: &LinearRoadRunConfig,
+) -> Result<LinearRoadRunReport, LinearRoadRunError> {
+    let run_started = Instant::now();
+    if config.legacy_validator_compat {
+        fs::create_dir_all(&config.output_dir)?;
+        let (temporary_input, mut file) = TemporaryInputFile::create(&config.output_dir)?;
+        io::copy(&mut reader, &mut file)?;
+        drop(file);
+        let windows = load_legacy_accident_windows(
+            BufReader::new(File::open(&temporary_input.path)?),
+            config.max_records,
+        )?;
+        let mut report = run_reader_with_windows(
+            BufReader::new(File::open(&temporary_input.path)?),
+            config,
+            windows,
+        )?;
+        report.elapsed = run_started.elapsed();
+        return Ok(report);
+    }
+    run_reader_with_windows(reader, config, LegacyAccidentWindows::default())
+}
+
+fn run_reader_with_windows<R: BufRead>(
     reader: R,
     config: &LinearRoadRunConfig,
+    legacy_accident_windows: LegacyAccidentWindows,
 ) -> Result<LinearRoadRunReport, LinearRoadRunError> {
     let (segment_history, toll_history) = load_history(config)?;
     let mut processor =
         LinearRoadProcessor::with_history(segment_history, toll_history, config.start_day_of_week)?;
     processor.set_zero_based_travel_time(config.zero_based_travel_time);
+    if config.legacy_validator_compat {
+        processor.set_legacy_validator_accident_windows(legacy_accident_windows);
+    }
 
     fs::create_dir_all(&config.output_dir)?;
     let mut outputs = OutputWriters::create(&config.output_dir)?;
@@ -313,6 +378,164 @@ fn load_history(
         None => TollHistoryStore::default(),
     };
     Ok((segment_history, toll_history))
+}
+
+const LEGACY_VALIDATOR_STOP_PAIR_INTERVAL: i64 = 30;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct LegacyStopPosition {
+    lane: i64,
+    direction: i64,
+    segment: i64,
+    position_feet: i64,
+}
+
+struct LegacyStopPositionAggregate {
+    first_pair_time: i64,
+    last_pair_time: i64,
+}
+
+fn load_legacy_accident_windows<R: BufRead>(
+    reader: R,
+    max_records: Option<u64>,
+) -> Result<LegacyAccidentWindows, LinearRoadRunError> {
+    let mut recent_stop_reports: HashMap<(LegacyStopPosition, i64), VecDeque<i64>> = HashMap::new();
+    let mut report_expirations = VecDeque::new();
+    let mut completed_stop_pairs: HashMap<LegacyStopPosition, VecDeque<(i64, i64)>> =
+        HashMap::new();
+    let mut position_groups: HashMap<(i64, i64, i64), LegacyStopPositionAggregate> = HashMap::new();
+    let mut previous_time = None;
+    let mut records_read = 0_u64;
+
+    for input in InputReader::new(reader) {
+        if max_records.is_some_and(|limit| records_read >= limit) {
+            break;
+        }
+        let record = input.map_err(format_input_error)?;
+        records_read += 1;
+        let time = input_time(&record);
+        if let Some(previous) = previous_time {
+            if time < previous {
+                return Err(LinearRoadRunError::Processing(
+                    ProcessError::TimeWentBackwards {
+                        previous,
+                        current: time,
+                    },
+                ));
+            }
+        }
+        previous_time = Some(time);
+
+        while report_expirations.front().is_some_and(|(report_time, _)| {
+            time.saturating_sub(*report_time) > LEGACY_VALIDATOR_STOP_DURATION
+        }) {
+            let (report_time, key) = report_expirations.pop_front().expect("front was present");
+            if let Some(times) = recent_stop_reports.get_mut(&key) {
+                if times.front() == Some(&report_time) {
+                    times.pop_front();
+                }
+                if times.is_empty() {
+                    recent_stop_reports.remove(&key);
+                }
+            }
+        }
+
+        let InputRecord::Position(report) = record else {
+            continue;
+        };
+        if report.speed_mph != 0 || !(0..=99).contains(&report.segment) {
+            continue;
+        }
+
+        let stop_position = LegacyStopPosition {
+            lane: report.lane,
+            direction: report.direction,
+            segment: report.segment,
+            position_feet: report.position_feet,
+        };
+        let vehicle_key = (stop_position, report.vehicle_id);
+        let episode_start = report.time.checked_sub(LEGACY_VALIDATOR_STOP_DURATION);
+        let has_matching_report = episode_start.is_some_and(|start| {
+            recent_stop_reports
+                .get(&vehicle_key)
+                .is_some_and(|times| times.contains(&start))
+        });
+
+        let times = recent_stop_reports.entry(vehicle_key).or_default();
+        if times.back() != Some(&report.time) {
+            times.push_back(report.time);
+            report_expirations.push_back((report.time, vehicle_key));
+        }
+
+        if !has_matching_report {
+            continue;
+        }
+        let start = episode_start.expect("a matched report has an episode start");
+        let episodes = completed_stop_pairs.entry(stop_position).or_default();
+        while episodes.front().is_some_and(|(other_start, _)| {
+            start.saturating_sub(*other_start) > LEGACY_VALIDATOR_STOP_PAIR_INTERVAL
+        }) {
+            episodes.pop_front();
+        }
+        for (other_start, other_vehicle) in episodes.iter().copied() {
+            if other_vehicle == report.vehicle_id
+                || (other_start - start).abs() > LEGACY_VALIDATOR_STOP_PAIR_INTERVAL
+            {
+                continue;
+            }
+            let pair_time = start.max(other_start);
+            let aggregate = position_groups
+                .entry((report.direction, report.segment, report.position_feet))
+                .or_insert(LegacyStopPositionAggregate {
+                    first_pair_time: pair_time,
+                    last_pair_time: pair_time,
+                });
+            aggregate.first_pair_time = aggregate.first_pair_time.min(pair_time);
+            aggregate.last_pair_time = aggregate.last_pair_time.max(pair_time);
+        }
+        if !episodes.contains(&(start, report.vehicle_id)) {
+            episodes.push_back((start, report.vehicle_id));
+        }
+    }
+
+    let mut windows = LegacyAccidentWindows::default();
+    for ((direction, segment, _position_feet), aggregate) in position_groups {
+        windows.add_position_group(
+            direction,
+            segment,
+            aggregate.first_pair_time,
+            aggregate.last_pair_time,
+        );
+    }
+    Ok(windows)
+}
+
+struct TemporaryInputFile {
+    path: PathBuf,
+}
+
+impl TemporaryInputFile {
+    fn create(directory: &std::path::Path) -> io::Result<(Self, File)> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = directory.join(format!(
+            ".linearroad-input-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((Self { path }, file))
+    }
+}
+
+impl Drop for TemporaryInputFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 struct OutputWriters {
@@ -459,7 +682,7 @@ mod tests {
     use std::io::Cursor;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{LinearRoadRunConfig, run_file, run_reader};
+    use super::{LinearRoadRunConfig, load_legacy_accident_windows, run_file, run_reader};
 
     #[test]
     fn replays_incrementally_and_writes_all_validator_output_files() {
@@ -516,6 +739,105 @@ mod tests {
         assert_eq!(&columns[0..2], &["4", "92"]);
         assert!((columns[2].parse::<f64>().unwrap() - 3_600.0 / 70.0).abs() < 0.0001);
         assert_eq!(columns[3], "10");
+        fs::remove_dir_all(output_dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_validator_mode_uses_the_precomputed_stop_window_for_reader_input() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output_dir = std::env::temp_dir().join(format!("linearroad-legacy-{unique}"));
+        let config = LinearRoadRunConfig {
+            output_dir: output_dir.clone(),
+            legacy_validator_compat: true,
+            ..LinearRoadRunConfig::default()
+        };
+        let input = concat!(
+            "0,0,1,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,0,2,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,120,1,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,120,2,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,120,3,45,0,1,0,2,10560,-1,-1,-1,-1,-1,-1\n",
+        );
+
+        let report = run_reader(Cursor::new(input), &config).unwrap();
+
+        assert_eq!(report.input_records, 5);
+        assert_eq!(report.accident_alerts, 1);
+        assert_eq!(
+            fs::read_to_string(output_dir.join("accident-alerts.csv")).unwrap(),
+            "1,120,0,3,5\n"
+        );
+        assert!(fs::read_dir(&output_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".linearroad-input-")
+        }));
+        fs::remove_dir_all(output_dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_accident_prepass_merges_position_groups_and_requires_valid_stop_pairs() {
+        let input = concat!(
+            "0,0,1,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,0,2,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,120,1,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,120,2,0,0,1,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,900,3,0,0,2,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,900,4,0,0,2,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,1020,3,0,0,2,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,1020,4,0,0,2,0,5,26400,-1,-1,-1,-1,-1,-1\n",
+            "0,1500,5,0,0,1,0,6,31680,-1,-1,-1,-1,-1,-1\n",
+            "0,1531,6,0,0,1,0,6,31680,-1,-1,-1,-1,-1,-1\n",
+            "0,1620,5,0,0,1,0,6,31680,-1,-1,-1,-1,-1,-1\n",
+            "0,1651,6,0,0,1,0,6,31680,-1,-1,-1,-1,-1,-1\n",
+            "0,1800,7,0,0,1,0,7,36960,-1,-1,-1,-1,-1,-1\n",
+            "0,1920,7,0,0,1,0,7,36960,-1,-1,-1,-1,-1,-1\n",
+        );
+        let windows = load_legacy_accident_windows(Cursor::new(input), None).unwrap();
+
+        assert!(windows.is_active(0, 5, 2));
+        assert!(windows.is_active(0, 5, 10));
+        assert!(windows.is_active(0, 5, 18));
+        assert!(!windows.is_active(0, 5, 19));
+        assert!(!windows.is_active(0, 6, 40));
+        assert!(!windows.is_active(0, 7, 40));
+    }
+
+    #[test]
+    fn legacy_validator_prepass_keeps_pacing_relative_to_the_stream_start() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output_dir = std::env::temp_dir().join(format!("linearroad-legacy-paced-{unique}"));
+        fs::create_dir_all(&output_dir).unwrap();
+        let input_path = output_dir.join("input.csv");
+        fs::write(
+            &input_path,
+            concat!(
+                "0,0,1,55,0,1,0,2,10560,-1,-1,-1,-1,-1,-1\n",
+                "0,1,1,55,0,1,0,2,11000,-1,-1,-1,-1,-1,-1\n",
+            ),
+        )
+        .unwrap();
+        let config = LinearRoadRunConfig {
+            input_path,
+            output_dir: output_dir.clone(),
+            use_local_runtime: true,
+            pace_input: true,
+            legacy_validator_compat: true,
+            ..LinearRoadRunConfig::default()
+        };
+
+        let report = run_file(&config).unwrap();
+
+        assert_eq!(report.input_records, 2);
+        assert!(report.elapsed >= std::time::Duration::from_millis(950));
         fs::remove_dir_all(output_dir).unwrap();
     }
 

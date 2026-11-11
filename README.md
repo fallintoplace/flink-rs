@@ -232,7 +232,8 @@ Then run all input and query types through the paced DataStream executor:
 cargo run -p flink-rs-linearroad --release -- \
   --input datafile3hours.dat --output-dir target/linearroad-full \
   --segment-history xway0.historical-stats \
-  --toll-history historical-tolls.out --runtime --pace
+  --toll-history historical-tolls.out --runtime --pace \
+  --legacy-validator-compat
 ```
 
 Choose `--start-dow <0..6>` to set the simulation's weekday when interpreting
@@ -244,9 +245,10 @@ comparison.
 
 Accident candidates follow the bundled legacy validator's `speed=0` prefilter;
 the paper's Stop predicate uses four repeated positions without that filter.
-The paper clears an accident when a participant moves two miles. The bundled
-2004 validator instead keeps it active for a fixed 120 seconds, so alerts and
-tolls near accident clearing can differ between them.
+By default, an accident clears when a participant moves two miles. Use
+`--legacy-validator-compat` to match the bundled 2004 checker's offline stop
+grouping and 120-second checks. It can merge repeated stops at one position
+into a longer accident window.
 
 ## Yahoo Streaming Benchmark workload
 
