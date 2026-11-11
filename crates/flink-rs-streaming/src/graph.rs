@@ -696,7 +696,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         flat_map: FlatMapFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<I, O>(parent, "FlatMap", StreamNodeKind::FlatMap, Operator::FlatMap(flat_map))
+        self.add_typed_unary::<I, O>(
+            parent,
+            "FlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::FlatMap(flat_map),
+        )
     }
 
     pub(crate) fn add_filter<T: 'static>(
@@ -704,7 +709,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         filter: FilterFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<T, T>(parent, "Filter", StreamNodeKind::Filter, Operator::Filter(filter))
+        self.add_typed_unary::<T, T>(
+            parent,
+            "Filter",
+            StreamNodeKind::Filter,
+            Operator::Filter(filter),
+        )
     }
 
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
@@ -712,7 +722,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<I, O>(parent, "RichMap", StreamNodeKind::Map, Operator::RichMap(map))
+        self.add_typed_unary::<I, O>(
+            parent,
+            "RichMap",
+            StreamNodeKind::Map,
+            Operator::RichMap(map),
+        )
     }
 
     pub(crate) fn add_rich_flat_map<I: 'static, O: 'static>(
@@ -720,7 +735,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         flat_map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<I, O>(parent, "RichFlatMap", StreamNodeKind::FlatMap, Operator::RichFlatMap(flat_map))
+        self.add_typed_unary::<I, O>(
+            parent,
+            "RichFlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::RichFlatMap(flat_map),
+        )
     }
 
     pub(crate) fn add_rich_filter<T: 'static>(
@@ -728,7 +748,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         filter: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<T, T>(parent, "RichFilter", StreamNodeKind::Filter, Operator::RichFilter(filter))
+        self.add_typed_unary::<T, T>(
+            parent,
+            "RichFilter",
+            StreamNodeKind::Filter,
+            Operator::RichFilter(filter),
+        )
     }
 
     pub(crate) fn add_key_by<I: 'static, O: 'static>(
