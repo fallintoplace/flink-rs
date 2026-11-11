@@ -4576,27 +4576,28 @@ impl<A> WindowAccumulator<A> {
 }
 
 struct WindowNamespaces<K, W, A> {
-    active: HashMap<(K, W), WindowAccumulator<A>>,
+    active: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
     // Cleanup can leave trigger state or timers behind. Keep these namespaces
     // outside the active panes without adding metadata to every hot entry.
-    retired: HashMap<(K, W), WindowAccumulator<A>>,
+    retired: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
 }
 
 impl<K, W, A> Default for WindowNamespaces<K, W, A> {
     fn default() -> Self {
         Self {
-            active: HashMap::new(),
-            retired: HashMap::new(),
+            active: HashMap::with_hasher(ahash::RandomState::new()),
+            retired: HashMap::with_hasher(ahash::RandomState::new()),
         }
     }
 }
 
-impl<K, W, A> From<HashMap<(K, W), WindowAccumulator<A>>> for WindowNamespaces<K, W, A> {
+impl<K: Eq + Hash, W: Window, A> From<HashMap<(K, W), WindowAccumulator<A>>>
+    for WindowNamespaces<K, W, A>
+{
     fn from(active: HashMap<(K, W), WindowAccumulator<A>>) -> Self {
-        Self {
-            active,
-            retired: HashMap::new(),
-        }
+        let mut state = Self::default();
+        state.active.extend(active);
+        state
     }
 }
 
