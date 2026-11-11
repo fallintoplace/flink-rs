@@ -4,12 +4,13 @@
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use flink_rs_flink_jmh::{FlinkJmhWorkload, run_workload};
+use flink_rs_flink_jmh::{FlinkJmhWorkload, run_benchmark_workload, run_workload};
 
 fn workloads(c: &mut Criterion) {
     let window_records = record_count("FLINK_RS_JMH_RECORDS", 100_000);
     let tuple_key_by_records = record_count("FLINK_RS_JMH_TUPLE_KEYBY_RECORDS", window_records);
     let array_key_by_records = record_count("FLINK_RS_JMH_ARRAY_KEYBY_RECORDS", window_records);
+    let filter = std::env::var("FLINK_RS_JMH_FILTER").unwrap_or_default();
     let mut group = c.benchmark_group("apache_flink_jmh_port");
     group.sample_size(10);
     group.warm_up_time(Duration::from_millis(100));
@@ -47,9 +48,13 @@ fn workloads(c: &mut Criterion) {
             array_key_by_records,
         ),
     ] {
+        if !filter.is_empty() && !name.contains(&filter) {
+            continue;
+        }
         group.throughput(Throughput::Elements(records as u64));
         group.bench_with_input(BenchmarkId::new(name, records), &records, |b, count| {
-            b.iter(|| black_box(run_workload(workload, black_box(*count)).unwrap()));
+            black_box(run_workload(workload, *count).unwrap());
+            b.iter(|| black_box(run_benchmark_workload(workload, black_box(*count)).unwrap()));
         });
     }
     group.finish();

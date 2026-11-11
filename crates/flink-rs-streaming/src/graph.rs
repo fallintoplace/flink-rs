@@ -51,6 +51,8 @@ impl OperatorOutput {
 }
 
 pub(crate) type SourceFn = Arc<dyn Fn() -> Result<Vec<RuntimeEvent>, String> + Send + Sync>;
+pub(crate) type IteratorSourceFn =
+    Arc<dyn Fn() -> Box<dyn Iterator<Item = RuntimeEvent> + Send> + Send + Sync>;
 pub(crate) type PollingSourceFn = Arc<dyn Fn() -> Box<dyn RuntimePollingSource> + Send + Sync>;
 pub(crate) type RichSourceFn = Arc<dyn Fn() -> Box<dyn RuntimeRichBoundedSource> + Send + Sync>;
 
@@ -195,6 +197,7 @@ pub(crate) type SinkCloseFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) enum Operator {
     Source(SourceFn),
+    IteratorSource(IteratorSourceFn),
     PollingSource(PollingSourceFn),
     RichBoundedSource(RichSourceFn),
     Map(MapFn),
@@ -606,6 +609,23 @@ impl GraphBuilder {
             input_types: Vec::new(),
             output_type: Some(type_name::<T>()),
             operator: Operator::Source(source),
+        })
+    }
+
+    pub(crate) fn add_iterator_source<T: 'static>(
+        &mut self,
+        name: impl Into<String>,
+        source: IteratorSourceFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: name.into(),
+            kind: StreamNodeKind::Source,
+            parents: Vec::new(),
+            input_type_ids: Vec::new(),
+            output_type_id: Some(TypeId::of::<T>()),
+            input_types: Vec::new(),
+            output_type: Some(type_name::<T>()),
+            operator: Operator::IteratorSource(source),
         })
     }
 
@@ -1083,6 +1103,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
     matches!(
         (kind, operator),
         (StreamNodeKind::Source, Operator::Source(_))
+            | (StreamNodeKind::Source, Operator::IteratorSource(_))
             | (StreamNodeKind::Source, Operator::PollingSource(_))
             | (StreamNodeKind::Source, Operator::RichBoundedSource(_))
             | (StreamNodeKind::Map, Operator::Map(_))

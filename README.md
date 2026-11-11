@@ -422,10 +422,11 @@ The `flink-rs-flink-jmh` Criterion suite ports the four Flink
 cases (global, tumbling, sliding, and session windows) and the tuple and array
 [`KeyByBenchmarks`](https://github.com/apache/flink-benchmarks/blob/master/src/main/java/org/apache/flink/benchmark/KeyByBenchmarks.java)
 cases. It uses the same event schedule, key counts, window lengths, and doubled
-window values. The Rust harness uses
-Criterion because JMH runs Java code; these figures are not direct Flink-vs-Rust
-JMH comparisons. The local executor also does not perform Flink's parallel
-network shuffle.
+window values. The Rust harness uses lazy record generation and a no-op sink
+for timed runs; it checks result summaries outside the timed section. Criterion
+is used because JMH runs Java code, so these are not direct Flink-vs-Rust JMH
+comparisons. The local executor also does not perform Flink's parallel network
+shuffle.
 
 ```sh
 cargo bench -p flink-rs-flink-jmh --bench flink_jmh_port
@@ -436,7 +437,15 @@ FLINK_RS_JMH_ARRAY_KEYBY_RECORDS=7000000 \
 ```
 
 The default is 100,000 records per case for a quick local run. The heavier
-command uses the invocation sizes from Apache Flink's source.
+command uses the invocation sizes from Apache Flink's source. Set
+`FLINK_RS_JMH_FILTER` to a workload name (for example, `tumblingWindow`) to
+run one case.
+
+One 2026-11-11 Criterion run on an Apple Silicon Mac, with 100,000 records per
+case, measured 3.76 M records/s for global windows, 3.70 M for tumbling
+windows, 0.86 M for sliding windows, 1.18 M for session windows, 11.23 M for
+tuple key-by, and 8.88 M for array key-by. These figures describe this local
+executor and machine only.
 
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.

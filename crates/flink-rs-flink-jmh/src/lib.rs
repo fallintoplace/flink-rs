@@ -51,25 +51,45 @@ pub fn run_workload(
     record_count: usize,
 ) -> Result<BenchmarkSummary, String> {
     match workload {
-        FlinkJmhWorkload::TupleKeyBy => run_tuple_key_by(record_count),
-        FlinkJmhWorkload::ArrayKeyBy => run_array_key_by(record_count),
-        _ => run_window(workload, record_count),
+        FlinkJmhWorkload::TupleKeyBy => run_tuple_key_by(record_count, true),
+        FlinkJmhWorkload::ArrayKeyBy => run_array_key_by(record_count, true),
+        _ => run_window(workload, record_count, true),
     }
 }
 
-fn run_window(workload: FlinkJmhWorkload, record_count: usize) -> Result<BenchmarkSummary, String> {
+/// Runs the workload with the sink work used by Apache's JMH cases.
+///
+/// Correctness summaries are checked separately with [`run_workload`] so
+/// checksum work stays outside the timed path.
+pub fn run_benchmark_workload(
+    workload: FlinkJmhWorkload,
+    record_count: usize,
+) -> Result<(), String> {
+    match workload {
+        FlinkJmhWorkload::TupleKeyBy => run_tuple_key_by(record_count, false).map(|_| ()),
+        FlinkJmhWorkload::ArrayKeyBy => run_array_key_by(record_count, false).map(|_| ()),
+        _ => run_window(workload, record_count, false).map(|_| ()),
+    }
+}
+
+fn run_window(
+    workload: FlinkJmhWorkload,
+    record_count: usize,
+    verify_output: bool,
+) -> Result<BenchmarkSummary, String> {
     let environment = ExecutionEnvironment::new();
-    let records = (0..record_count).map(|counter| {
-        StreamRecord::with_timestamp(
-            BenchmarkRecord {
-                key: (counter % 1_000) as i64,
-                value: counter as i64,
-            },
-            counter as i64,
-        )
-    });
     let input = environment
-        .from_records(records)
+        .from_record_source(move || {
+            (0..record_count).map(|counter| {
+                StreamRecord::with_timestamp(
+                    BenchmarkRecord {
+                        key: (counter % 1_000) as i64,
+                        value: counter as i64,
+                    },
+                    counter as i64,
+                )
+            })
+        })
         .map(|record| BenchmarkRecord {
             key: record.key,
             value: record.value.wrapping_mul(2),
@@ -102,24 +122,37 @@ fn run_window(workload: FlinkJmhWorkload, record_count: usize) -> Result<Benchma
             unreachable!("key-by workloads use their own record layouts")
         }
     };
-    finish_records(&environment, output, |record| {
-        (record.key as u64, record.value as u64)
-    })
+    if verify_output {
+        finish_records(&environment, output, |record| {
+            (record.key as u64, record.value as u64)
+        })
+    } else {
+        environment.execute().map_err(|error| error.to_string())?;
+        Ok(BenchmarkSummary {
+            output_records: 0,
+            checksum: 0,
+        })
+    }
 }
 
-fn run_tuple_key_by(record_count: usize) -> Result<BenchmarkSummary, String> {
+fn run_tuple_key_by(record_count: usize, verify_output: bool) -> Result<BenchmarkSummary, String> {
     let environment = ExecutionEnvironment::new();
     let output_records = Arc::new(AtomicUsize::new(0));
     let checksum = Arc::new(AtomicU64::new(0));
     let sink_records = Arc::clone(&output_records);
     let sink_checksum = Arc::clone(&checksum);
-    environment
-        .from_collection((0..record_count).map(|counter| BenchmarkRecord {
-            key: (counter % 10) as i64,
-            value: 1,
-        }))
-        .key_by(|record| record.key)
-        .sink(move |key, record| {
+    let keyed = environment
+        .from_record_source(move || {
+            (0..record_count).map(|counter| {
+                StreamRecord::new(BenchmarkRecord {
+                    key: (counter % 10) as i64,
+                    value: 1,
+                })
+            })
+        })
+        .key_by(|record| record.key);
+    if verify_output {
+        keyed.sink(move |key, record| {
             sink_records.fetch_add(1, Ordering::Relaxed);
             sink_checksum.fetch_add(
                 checksum_key_value(*key as u64, record.value as u64),
@@ -127,19 +160,30 @@ fn run_tuple_key_by(record_count: usize) -> Result<BenchmarkSummary, String> {
             );
             Ok::<_, std::convert::Infallible>(())
         });
-    finish_key_by(&environment, record_count, output_records, checksum)
+        finish_key_by(&environment, record_count, output_records, checksum)
+    } else {
+        keyed.sink(|_, _| Ok::<_, std::convert::Infallible>(()));
+        environment.execute().map_err(|error| error.to_string())?;
+        Ok(BenchmarkSummary {
+            output_records: 0,
+            checksum: 0,
+        })
+    }
 }
 
-fn run_array_key_by(record_count: usize) -> Result<BenchmarkSummary, String> {
+fn run_array_key_by(record_count: usize, verify_output: bool) -> Result<BenchmarkSummary, String> {
     let environment = ExecutionEnvironment::new();
     let output_records = Arc::new(AtomicUsize::new(0));
     let checksum = Arc::new(AtomicU64::new(0));
     let sink_records = Arc::clone(&output_records);
     let sink_checksum = Arc::clone(&checksum);
-    environment
-        .from_collection((0..record_count).map(|counter| vec![(counter % 10) as i64, 1]))
-        .key_by(|record| record[0])
-        .sink(move |key, record| {
+    let keyed = environment
+        .from_record_source(move || {
+            (0..record_count).map(|counter| StreamRecord::new(vec![(counter % 10) as i64, 1]))
+        })
+        .key_by(|record| record[0]);
+    if verify_output {
+        keyed.sink(move |key, record| {
             let value = record
                 .get(1)
                 .ok_or_else(|| "array key-by record has no value column".to_owned())?;
@@ -150,7 +194,15 @@ fn run_array_key_by(record_count: usize) -> Result<BenchmarkSummary, String> {
             );
             Ok::<_, String>(())
         });
-    finish_key_by(&environment, record_count, output_records, checksum)
+        finish_key_by(&environment, record_count, output_records, checksum)
+    } else {
+        keyed.sink(|_, _| Ok::<_, std::convert::Infallible>(()));
+        environment.execute().map_err(|error| error.to_string())?;
+        Ok(BenchmarkSummary {
+            output_records: 0,
+            checksum: 0,
+        })
+    }
 }
 
 fn finish_key_by(
@@ -226,7 +278,11 @@ mod tests {
             let first = run_workload(workload, 100).unwrap();
             let second = run_workload(workload, 100).unwrap();
             assert_eq!(first, second, "{workload:?}");
-            assert!(first.output_records > 0, "{workload:?}");
+            if workload == FlinkJmhWorkload::GlobalWindow {
+                assert_eq!(first.output_records, 0, "{workload:?}");
+            } else {
+                assert!(first.output_records > 0, "{workload:?}");
+            }
         }
     }
 

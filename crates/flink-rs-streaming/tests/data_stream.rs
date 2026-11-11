@@ -8770,7 +8770,7 @@ fn session_windows_reject_triggers_without_merge_support() {
 }
 
 #[test]
-fn global_windows_reduce_each_key_until_bounded_completion() {
+fn global_windows_do_not_emit_without_a_custom_trigger() {
     let environment = ExecutionEnvironment::new();
     let result = environment
         .from_records([
@@ -8785,14 +8785,65 @@ fn global_windows_reduce_each_key_until_bounded_completion() {
 
     environment.execute().unwrap();
 
-    let mut values = result
+    assert!(result.values().unwrap().is_empty());
+}
+
+#[test]
+fn global_windows_emit_when_a_custom_trigger_fires() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(('a', 2), 1),
+            StreamRecord::with_timestamp(('b', 7), 2),
+            StreamRecord::with_timestamp(('a', 3), 3),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(GlobalWindows::new())
+        .trigger(EveryTwoElements)
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let values = result
         .values()
         .unwrap()
         .into_iter()
         .map(StreamRecord::into_value)
         .collect::<Vec<_>>();
-    values.sort_unstable();
-    assert_eq!(values, vec![("a", 5), ("b", 7)]);
+    assert_eq!(values, vec![('a', 5)]);
+}
+
+#[test]
+fn bounded_record_source_is_lazy_and_emits_its_final_watermark() {
+    let environment = ExecutionEnvironment::new();
+    let generated = Arc::new(AtomicUsize::new(0));
+    let source_generated = Arc::clone(&generated);
+    let result = environment
+        .from_record_source(move || {
+            let source_generated = Arc::clone(&source_generated);
+            (0..2).map(move |value| {
+                source_generated.fetch_add(1, Ordering::Relaxed);
+                StreamRecord::with_timestamp(('a', value), value as i64)
+            })
+        })
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    assert_eq!(generated.load(Ordering::Relaxed), 0);
+    environment.execute().unwrap();
+    assert_eq!(generated.load(Ordering::Relaxed), 2);
+
+    let values = result
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(StreamRecord::into_value)
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![('a', 1)]);
 }
 
 #[test]
