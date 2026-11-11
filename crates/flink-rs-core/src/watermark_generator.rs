@@ -218,12 +218,24 @@ where
         G: WatermarkGenerator<T>,
     {
         if self.idleness_timer.check_if_idle_at(now) {
-            if !self.is_idle_now {
-                output.mark_idle();
-                self.is_idle_now = true;
-            }
+            self.mark_idle_once(output);
         } else {
             self.inner.on_periodic_emit(output);
+        }
+    }
+
+    fn mark_idle_once(&mut self, output: &mut dyn WatermarkGeneratorOutput) {
+        if !self.is_idle_now {
+            output.mark_idle();
+            self.is_idle_now = true;
+        }
+    }
+
+    fn mark_active_once(&mut self, output: &mut dyn WatermarkGeneratorOutput) {
+        if self.is_idle_now || !self.is_activity_reported {
+            output.mark_active();
+            self.is_idle_now = false;
+            self.is_activity_reported = true;
         }
     }
 }
@@ -242,11 +254,7 @@ where
         self.inner.on_event(event, event_timestamp, output);
         self.idleness_timer.activity();
 
-        if self.is_idle_now || !self.is_activity_reported {
-            output.mark_active();
-            self.is_idle_now = false;
-            self.is_activity_reported = true;
-        }
+        self.mark_active_once(output);
     }
 
     fn on_periodic_emit(&mut self, output: &mut dyn WatermarkGeneratorOutput) {
