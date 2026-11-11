@@ -1887,11 +1887,15 @@ where
     ///
     /// If the operator does not emit that tag, the resulting stream contains
     /// no records but still receives the operator's watermarks and statuses.
-    pub fn get_side_output(&self, output_tag: &OutputTag<T>) -> DataStream<T> {
+    /// The side output can have a different value type from the main stream.
+    pub fn get_side_output<U>(&self, output_tag: &OutputTag<U>) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+    {
         let node_id = self
             .environment
             .lock_graph()
-            .add_side_output::<T>(self.node_id, output_tag.id().to_owned());
+            .add_side_output::<T, U>(self.node_id, output_tag.id().to_owned());
         self.stream_for_node(node_id)
     }
 
@@ -5977,7 +5981,7 @@ where
         });
         let node_id = {
             let mut graph = self.stream.environment.lock_graph();
-            match node_kind {
+            let node_id = match node_kind {
                 StreamNodeKind::WindowReduce => graph.add_window_reduce::<KeyedValue<K, T>, OUT>(
                     self.stream.node_id,
                     type_name::<KeyedValue<K, T>>(),
@@ -5990,7 +5994,11 @@ where
                         window_reduce,
                     ),
                 _ => unreachable!("window operation must use a window node kind"),
+            };
+            if let Some(tag_id) = &self.late_output_tag {
+                graph.register_side_output::<T>(node_id, tag_id.clone());
             }
+            node_id
         };
         self.stream.stream_for_node(node_id)
     }

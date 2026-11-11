@@ -522,6 +522,17 @@ pub enum GraphValidationError {
         /// The type required by the target node.
         target_type: &'static str,
     },
+    /// A side-output tag is selected with an incompatible value type.
+    SideOutputTypeMismatch {
+        /// The side-output selection with the incompatible type.
+        node_id: StreamNodeId,
+        /// The tag shared by the incompatible declarations.
+        tag_id: String,
+        /// The emitted type, or the first selected type for an undeclared tag.
+        source_type: &'static str,
+        /// The value type requested by this selection.
+        target_type: &'static str,
+    },
     /// A node's operator kind does not match its runtime implementation.
     OperatorKindMismatch {
         /// The node with inconsistent operator metadata.
@@ -574,6 +585,15 @@ impl fmt::Display for GraphValidationError {
                     "runtime operator does not match node {node_id}'s kind"
                 )
             }
+            Self::SideOutputTypeMismatch {
+                node_id,
+                tag_id,
+                source_type,
+                target_type,
+            } => write!(
+                formatter,
+                "side output `{tag_id}` at node {node_id} expects {target_type}, but the tag is declared as {source_type}"
+            ),
             Self::Cycle => write!(formatter, "the active stream graph contains a cycle"),
         }
     }
@@ -588,11 +608,15 @@ pub(crate) struct ExecutableGraph {
 
 pub(crate) struct GraphBuilder {
     nodes: Vec<OperatorNode>,
+    side_output_types: HashMap<(StreamNodeId, String), (TypeId, &'static str)>,
 }
 
 impl GraphBuilder {
     pub(crate) fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            side_output_types: HashMap::new(),
+        }
     }
 
     pub(crate) fn add_source<T: 'static>(
@@ -857,7 +881,16 @@ impl GraphBuilder {
         })
     }
 
-    pub(crate) fn add_side_output<T: 'static>(
+    pub(crate) fn register_side_output<T: 'static>(
+        &mut self,
+        producer: StreamNodeId,
+        tag_id: String,
+    ) {
+        self.side_output_types
+            .insert((producer, tag_id), (TypeId::of::<T>(), type_name::<T>()));
+    }
+
+    pub(crate) fn add_side_output<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
         tag_id: String,
@@ -866,10 +899,10 @@ impl GraphBuilder {
             name: format!("SideOutput({tag_id})"),
             kind: StreamNodeKind::SideOutput,
             parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(type_name::<O>()),
             operator: Operator::SideOutput(tag_id),
         })
     }
@@ -960,6 +993,7 @@ impl GraphBuilder {
         active_ids.sort_unstable();
 
         let mut source_count = 0;
+        let mut selected_side_output_types = HashMap::new();
         let mut indegree = vec![0usize; self.nodes.len()];
         let mut children = vec![Vec::new(); self.nodes.len()];
         for node_id in &active_ids {
@@ -990,6 +1024,28 @@ impl GraphBuilder {
             }
             if node.descriptor.kind == StreamNodeKind::Source {
                 source_count += 1;
+            }
+            if let Operator::SideOutput(tag_id) = &node.operator {
+                let Some(output_type) = node.output_type_id else {
+                    return Err(GraphValidationError::InvalidTypeMetadata { node_id: *node_id });
+                };
+                let output_name = node.descriptor.output_type.unwrap_or("unknown");
+                let selected = selected_side_output_types
+                    .entry((node.parents[0], tag_id.as_str()))
+                    .or_insert_with(|| {
+                        self.side_output_types
+                            .get(&(node.parents[0], tag_id.clone()))
+                            .copied()
+                            .unwrap_or((output_type, output_name))
+                    });
+                if *selected != (output_type, output_name) {
+                    return Err(GraphValidationError::SideOutputTypeMismatch {
+                        node_id: *node_id,
+                        tag_id: tag_id.clone(),
+                        source_type: selected.1,
+                        target_type: output_name,
+                    });
+                }
             }
 
             for (input_index, parent_id) in node.parents.iter().copied().enumerate() {
@@ -1226,6 +1282,36 @@ mod tests {
                 target_type: type_name::<String>(),
             }
         );
+    }
+
+    #[test]
+    fn side_output_selection_still_validates_its_parent_main_type() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
+        let side = builder.add_side_output::<bool, String>(source, "side".to_owned());
+        no_op_sink::<String>(&mut builder, side);
+        assert_eq!(
+            validation_error(&builder),
+            GraphValidationError::InputTypeMismatch {
+                node_id: side,
+                input_index: 0,
+                source_type: type_name::<i32>(),
+                target_type: type_name::<bool>(),
+            }
+        );
+    }
+
+    #[test]
+    fn unused_conflicting_side_output_selections_do_not_affect_the_active_graph() {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
+        builder.register_side_output::<String>(source, "side".to_owned());
+        let active = builder.add_side_output::<i32, String>(source, "side".to_owned());
+        no_op_sink::<String>(&mut builder, active);
+        let unused = builder.add_side_output::<i32, bool>(source, "side".to_owned());
+        let graph = builder.executable_graph().unwrap();
+        assert!(graph.nodes.contains_key(&active));
+        assert!(!graph.nodes.contains_key(&unused));
     }
 
     #[test]

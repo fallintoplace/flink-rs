@@ -290,7 +290,7 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
             })
             .collect::<Result<Vec<_>, _>>()?;
         let records_in = if let Operator::SideOutput(tag_id) = &node.operator {
-            record_count(&side_output_events(input_outputs[0], tag_id))
+            record_count(&side_output_events(node, input_outputs[0], tag_id)?)
         } else {
             input_outputs
                 .iter()
@@ -337,7 +337,7 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
                 run_incremental_batch(node, &input_outputs[0].main, reducer)?
             }
             Operator::SideOutput(tag_id) => {
-                OperatorOutput::main(side_output_events(input_outputs[0], tag_id))
+                OperatorOutput::main(side_output_events(node, input_outputs[0], tag_id)?)
             }
             Operator::Union => OperatorOutput::main(run_union(node, &input_outputs)?),
             Operator::Sink {
@@ -1247,7 +1247,7 @@ fn process_incremental_output(
         }
         let parent_output = parent_outputs[0].1;
         let events = match &node.operator {
-            Operator::SideOutput(tag_id) => side_output_events(parent_output, tag_id),
+            Operator::SideOutput(tag_id) => side_output_events(node, parent_output, tag_id)?,
             Operator::Union => Vec::new(),
             _ => parent_output.main.clone(),
         };
@@ -1593,7 +1593,7 @@ fn process_linear_incremental_output(
                 output
             }
             Operator::SideOutput(tag_id) => {
-                let output = OperatorOutput::main(side_output_events(&input, tag_id));
+                let output = OperatorOutput::main(side_output_events(node, &input, tag_id)?);
                 add_incremental_records_in(counters, *node_id, record_count(&output.main))?;
                 output
             }
@@ -1958,15 +1958,34 @@ fn append_operator_output(target: &mut OperatorOutput, mut next: OperatorOutput)
     }
 }
 
-fn side_output_events(input: &OperatorOutput, tag_id: &str) -> Vec<RuntimeEvent> {
-    input.side_outputs.get(tag_id).cloned().unwrap_or_else(|| {
+fn side_output_events(
+    node: &OperatorNode,
+    input: &OperatorOutput,
+    tag_id: &str,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let events = input.side_outputs.get(tag_id).cloned().unwrap_or_else(|| {
         input
             .main
             .iter()
             .filter(|event| !matches!(event, RuntimeEvent::Record(_)))
             .cloned()
             .collect()
-    })
+    });
+    for event in &events {
+        if let RuntimeEvent::Record(record) = event {
+            if Some(record.value.as_ref().type_id()) != node.output_type_id {
+                return Err(operator_failure(
+                    node,
+                    None,
+                    format!(
+                        "side output `{tag_id}` value does not match {}",
+                        node.descriptor.output_type.unwrap_or("unknown")
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(events)
 }
 
 fn run_sink(
@@ -2154,17 +2173,83 @@ impl RecordAttributesCombiner {
 #[cfg(test)]
 mod tests {
     use super::{
-        RecordAttributesCombiner, execute_incremental_graph_with_dispatch, incremental_graph_order,
+        ExecutionError, OperatorStage, RecordAttributesCombiner,
+        execute_incremental_graph_with_dispatch, incremental_graph_order,
         is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
+        side_output_events,
     };
     use crate::graph::{
         ExecutableGraph, GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord,
-        SharedValue,
+        SharedValue, StreamNodeId,
     };
     use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
     use std::sync::{Arc, Mutex};
 
     type CollectedRecords = Arc<Mutex<Vec<(i32, Option<i64>)>>>;
+
+    fn side_output_graph() -> (ExecutableGraph, StreamNodeId) {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
+        let side = builder.add_side_output::<i32, String>(source, "side".to_owned());
+        builder.add_sink::<String>(
+            side,
+            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
+            Arc::new(|| Ok(())),
+        );
+        (builder.executable_graph().unwrap(), side)
+    }
+
+    #[test]
+    fn side_output_projection_rejects_a_mismatched_runtime_payload() {
+        let (graph, side) = side_output_graph();
+        let mut input = OperatorOutput::default();
+        input.side_outputs.insert(
+            "side".to_owned(),
+            vec![RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::new(7_i32),
+                Some(2),
+            ))],
+        );
+        let error = side_output_events(&graph.nodes[&side], &input, "side")
+            .err()
+            .expect("projection should reject the wrong type");
+        assert!(matches!(error, ExecutionError::OperatorFailed {
+            node_id, stage: OperatorStage::Process, record_index: None, message, ..
+        } if node_id == side && message.contains("side") && message.contains("String")));
+    }
+
+    #[test]
+    fn side_output_projection_checks_the_selected_port_and_keeps_control_events() {
+        let (graph, side) = side_output_graph();
+        let node = &graph.nodes[&side];
+        let mut input = OperatorOutput::main(vec![
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(42_i32), Some(1))),
+            RuntimeEvent::Watermark(Watermark::new(5)),
+        ]);
+        input.side_outputs.insert(
+            "side".to_owned(),
+            vec![
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new("selected".to_owned()), Some(2))),
+                RuntimeEvent::Watermark(Watermark::new(5)),
+            ],
+        );
+        let selected = side_output_events(node, &input, "side").unwrap();
+        assert_eq!(selected.len(), 2);
+        let RuntimeEvent::Record(record) = &selected[0] else {
+            panic!("expected selected record");
+        };
+        assert_eq!(record.value.downcast_ref::<String>().unwrap(), "selected");
+        assert_eq!(record.timestamp, Some(2));
+        assert!(
+            matches!(selected[1], RuntimeEvent::Watermark(watermark) if watermark == Watermark::new(5))
+        );
+        let absent = side_output_events(node, &input, "absent").unwrap();
+        assert_eq!(absent.len(), 1);
+        assert!(
+            matches!(absent[0], RuntimeEvent::Watermark(watermark) if watermark == Watermark::new(5))
+        );
+    }
 
     fn linear_map_graph(collected: CollectedRecords) -> ExecutableGraph {
         let mut builder = GraphBuilder::new();
