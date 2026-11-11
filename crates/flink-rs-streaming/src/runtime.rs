@@ -810,8 +810,7 @@ fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> 
                 late_records_dropped: counters.late_records_dropped,
             }
         })
-        .collect();
-    metrics
+        .collect()
 }
 
 fn close_sources(
