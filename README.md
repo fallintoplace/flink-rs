@@ -200,5 +200,30 @@ Local throughput is useful for checking the pipeline and this executor; it is
 not comparable with published Yahoo benchmark results, which depend on their
 own deployment and measurement setup.
 
+## DEBS 2022 market-data workload
+
+The `flink-rs-debs2022` package replays the [DEBS 2022 Grand Challenge](https://2022.debs.org/call-for-grand-challenge-solutions/)
+market-data queries over the official CSV export. It groups trades by symbol
+and five-minute tumbling window, carries the last price in each window into
+EMA(38)/EMA(100), and detects buy/sell crossovers. Each output also carries the
+latest three advices for its symbol.
+
+Download one or more CSV files from the [official dataset](https://doi.org/10.5281/zenodo.6382482)
+and run a bounded replay:
+
+```sh
+cargo run --release -p flink-rs-debs2022 -- --input data/debs2022-gc-trading-day-08-11-21.csv --limit 1000000
+cargo run --release -p flink-rs-debs2022 -- --input data/debs2022-gc-trading-day-08-11-21.csv --input data/debs2022-gc-trading-day-09-11-21.csv
+```
+
+The dataset is licensed CC BY-NC-SA 4.0 and is not included here. The runner
+reports CSV rows, priced events, query outputs, crossovers, elapsed time,
+throughput, and an output checksum. It reads the challenge's global CEST times
+as UTC+02:00 and keeps the fourth fractional-second digit for ordering events
+that fall in the same millisecond. The bounded local replay emits a final
+watermark to flush its last window. It does not implement the challenge
+platform's dynamic subscriptions or remote evaluation API, so its numbers are
+local workload results, not DEBS challenge rankings.
+
 See the [roadmap](https://github.com/fallintoplace/flink-rs/blob/main/ROADMAP.md)
 for the path toward the full Flink feature set.
