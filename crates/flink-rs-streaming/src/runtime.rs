@@ -790,6 +790,15 @@ fn execute_incremental_graph_with_dispatch(
         close_incremental_operators(&opened_operators, &mut operators, &graph.nodes),
     );
     let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
+    let metrics = incremental_metrics(&order, &counters);
+
+    Ok(ExecutionReport {
+        plan: graph.plan,
+        node_metrics: metrics,
+    })
+}
+
+fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> Vec<NodeMetrics> {
     let metrics = order
         .iter()
         .map(|node_id| {
@@ -802,11 +811,7 @@ fn execute_incremental_graph_with_dispatch(
             }
         })
         .collect();
-
-    Ok(ExecutionReport {
-        plan: graph.plan,
-        node_metrics: metrics,
-    })
+    metrics
 }
 
 fn close_sources(
