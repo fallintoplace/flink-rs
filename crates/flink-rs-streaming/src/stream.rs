@@ -3081,6 +3081,8 @@ pub trait EventTimeWindowAssigner<T>: Send + Sync + 'static {
     /// assigned window is still active, merging it into a window whose cleanup
     /// time has passed is rejected as an operator error. Already-late assigned
     /// windows continue through the late-data path.
+    /// Equal window bounds always share state, even if this policy returns
+    /// `None`. Reusing a single unchanged window does not invoke merge hooks.
     fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
         candidate
             .intersects(existing)
@@ -3196,6 +3198,8 @@ pub trait WindowAssigner<T>: Send + Sync + 'static {
     /// Returns the result of merging `candidate` with `existing`, if supported.
     /// When the assigned window is still active, merging it into a window
     /// whose cleanup time has passed is rejected as an operator error.
+    /// Equal window bounds share state even if this policy returns `None`;
+    /// reusing one unchanged window does not invoke merge hooks.
     fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
         candidate
             .intersects(existing)
@@ -5194,6 +5198,11 @@ where
                                                     merged_window = result;
                                                     merged_windows.push(existing_window);
                                                     did_merge = true;
+                                                } else if existing_window == merged_window {
+                                                    // Equal bounds share one state namespace even
+                                                    // when the custom policy excludes equality.
+                                                    merged_windows.push(existing_window);
+                                                    did_merge = true;
                                                 }
                                             }
                                             if !did_merge {
@@ -5205,6 +5214,8 @@ where
                                     } else if state.contains_key(&(keyed_key.clone(), window)) {
                                         merged_windows.push(window);
                                     }
+                                    let preserves_existing_window =
+                                        merged_windows.as_slice() == [merged_window];
 
                                     let current_time = match time_domain {
                                         WindowTimeDomain::EventTime => current_watermark,
@@ -5217,6 +5228,7 @@ where
                                     );
                                     if cleanup_time <= current_time {
                                         if !merged_windows.is_empty()
+                                            && !preserves_existing_window
                                             && (time_domain == WindowTimeDomain::ProcessingTime
                                                 || window_cleanup_time(
                                                     window,
@@ -5275,7 +5287,7 @@ where
                                                     order.min(accumulator.insertion_order)
                                                 }),
                                         );
-                                        if merging_assigner {
+                                        if merging_assigner && !preserves_existing_window {
                                             if let Some(timestamp) =
                                                 accumulator.processing_time_cleanup_timer
                                             {
