@@ -20,6 +20,10 @@ use crate::graph::{
 use crate::stream::finish_bounded_source;
 use crate::{ExecutionPlan, GraphValidationError};
 
+mod union;
+
+use self::union::*;
+
 /// The lifecycle stage in which a local operator failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperatorStage {
@@ -2005,150 +2009,6 @@ fn record_count(events: &[RuntimeEvent]) -> usize {
         .iter()
         .filter(|event| matches!(event, RuntimeEvent::Record(_)))
         .count()
-}
-
-struct UnionEventMerger {
-    valve: StatusWatermarkValve,
-    record_attributes: RecordAttributesCombiner,
-}
-
-impl UnionEventMerger {
-    fn new(input_count: usize) -> Self {
-        Self {
-            valve: StatusWatermarkValve::new(input_count),
-            record_attributes: RecordAttributesCombiner::new(input_count),
-        }
-    }
-}
-
-fn run_union(
-    node: &OperatorNode,
-    inputs: &[&OperatorOutput],
-) -> Result<Vec<RuntimeEvent>, ExecutionError> {
-    let inputs = inputs
-        .iter()
-        .enumerate()
-        .map(|(index, input)| (index, *input))
-        .collect::<Vec<_>>();
-    let mut merger = UnionEventMerger::new(inputs.len());
-    run_union_inputs(node, &inputs, &mut merger)
-}
-
-fn run_union_inputs(
-    node: &OperatorNode,
-    inputs: &[(usize, &OperatorOutput)],
-    merger: &mut UnionEventMerger,
-) -> Result<Vec<RuntimeEvent>, ExecutionError> {
-    let mut positions = vec![0usize; inputs.len()];
-    let mut output = Vec::new();
-    let mut valve_output = CollectedWatermarks::default();
-
-    loop {
-        let mut advanced = false;
-        for (input_index, (channel, input)) in inputs.iter().enumerate() {
-            let Some(event) = input.main.get(positions[input_index]) else {
-                continue;
-            };
-            positions[input_index] += 1;
-            advanced = true;
-            match event {
-                RuntimeEvent::Record(_) => output.push(event.clone()),
-                RuntimeEvent::LatencyMarker(marker) => {
-                    output.push(RuntimeEvent::LatencyMarker(*marker));
-                }
-                RuntimeEvent::RecordAttributes(attributes) => {
-                    if let Some(attributes) = merger
-                        .record_attributes
-                        .input_record_attributes(*channel, *attributes)
-                    {
-                        output.push(RuntimeEvent::RecordAttributes(attributes));
-                    }
-                }
-                RuntimeEvent::Watermark(watermark) => merger
-                    .valve
-                    .input_watermark(*channel, *watermark, &mut valve_output)
-                    .map_err(|error| ExecutionError::WatermarkValveFailed {
-                        node_id: node.descriptor.id,
-                        message: error.to_string(),
-                    })?,
-                RuntimeEvent::WatermarkStatus(status) => merger
-                    .valve
-                    .input_watermark_status(*channel, *status, &mut valve_output)
-                    .map_err(|error| ExecutionError::WatermarkValveFailed {
-                        node_id: node.descriptor.id,
-                        message: error.to_string(),
-                    })?,
-            }
-            output.append(&mut valve_output.0);
-        }
-        if !advanced {
-            break;
-        }
-    }
-
-    Ok(output)
-}
-
-struct RecordAttributesCombiner {
-    input_attributes: Vec<Option<RecordAttributes>>,
-    backlog_inputs: usize,
-    undefined_inputs: usize,
-    last_output: Option<RecordAttributes>,
-}
-
-impl RecordAttributesCombiner {
-    fn new(input_count: usize) -> Self {
-        Self {
-            input_attributes: vec![None; input_count],
-            backlog_inputs: 0,
-            undefined_inputs: input_count,
-            last_output: None,
-        }
-    }
-
-    fn input_record_attributes(
-        &mut self,
-        channel: usize,
-        attributes: RecordAttributes,
-    ) -> Option<RecordAttributes> {
-        let previous = self.input_attributes[channel];
-        if previous == Some(attributes) {
-            return None;
-        }
-
-        match previous {
-            Some(previous) if previous.is_backlog() != attributes.is_backlog() => {
-                if attributes.is_backlog() {
-                    self.backlog_inputs += 1;
-                } else {
-                    self.backlog_inputs -= 1;
-                }
-            }
-            None => {
-                self.undefined_inputs -= 1;
-                if attributes.is_backlog() {
-                    self.backlog_inputs += 1;
-                }
-            }
-            Some(_) => {}
-        }
-        self.input_attributes[channel] = Some(attributes);
-
-        let is_backlog = if self.backlog_inputs > 0 {
-            true
-        } else if self.undefined_inputs == 0 {
-            false
-        } else {
-            return None;
-        };
-        let combined = RecordAttributes::new(is_backlog);
-        if self.last_output == Some(combined) {
-            return None;
-        }
-
-        self.last_output = Some(combined);
-        Some(combined)
-    }
 }
 
 #[cfg(test)]
