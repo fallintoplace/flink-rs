@@ -803,22 +803,33 @@ impl GraphBuilder {
         })
     }
 
+    fn add_stateful_unary<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        name: &str,
+        kind: StreamNodeKind,
+        input_type_name: &'static str,
+        operator: Operator,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: name.to_owned(),
+            kind,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![input_type_name],
+            output_type: Some(type_name::<O>()),
+            operator,
+        })
+    }
+
     pub(crate) fn add_reduce<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
         input_type_name: &'static str,
         reducer: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "KeyedReduce".to_owned(),
-            kind: StreamNodeKind::Reduce,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![input_type_name],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::Reduce(reducer),
-        })
+        self.add_stateful_unary::<I, O>(parent, "KeyedReduce", StreamNodeKind::Reduce, input_type_name, Operator::Reduce(reducer))
     }
 
     pub(crate) fn add_window_reduce<I: 'static, O: 'static>(
@@ -827,16 +838,7 @@ impl GraphBuilder {
         input_type_name: &'static str,
         reducer: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "WindowReduce".to_owned(),
-            kind: StreamNodeKind::WindowReduce,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![input_type_name],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::WindowReduce(reducer),
-        })
+        self.add_stateful_unary::<I, O>(parent, "WindowReduce", StreamNodeKind::WindowReduce, input_type_name, Operator::WindowReduce(reducer))
     }
 
     pub(crate) fn add_window_aggregate<I: 'static, O: 'static>(
@@ -845,16 +847,7 @@ impl GraphBuilder {
         input_type_name: &'static str,
         aggregate: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "WindowAggregate".to_owned(),
-            kind: StreamNodeKind::WindowAggregate,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![input_type_name],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::WindowReduce(aggregate),
-        })
+        self.add_stateful_unary::<I, O>(parent, "WindowAggregate", StreamNodeKind::WindowAggregate, input_type_name, Operator::WindowReduce(aggregate))
     }
 
     pub(crate) fn add_side_output<T: 'static>(
