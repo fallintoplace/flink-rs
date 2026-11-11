@@ -54,7 +54,10 @@ fn workloads(c: &mut Criterion) {
         group.throughput(Throughput::Elements(records as u64));
         group.bench_with_input(BenchmarkId::new(name, records), &records, |b, count| {
             black_box(run_workload(workload, *count).unwrap());
-            b.iter(|| black_box(run_benchmark_workload(workload, black_box(*count)).unwrap()));
+            b.iter(|| {
+                run_benchmark_workload(workload, black_box(*count)).unwrap();
+                black_box(())
+            });
         });
     }
     group.finish();

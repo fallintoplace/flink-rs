@@ -2164,7 +2164,9 @@ mod tests {
     use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
     use std::sync::{Arc, Mutex};
 
-    fn linear_map_graph(collected: Arc<Mutex<Vec<(i32, Option<i64>)>>>) -> ExecutableGraph {
+    type CollectedRecords = Arc<Mutex<Vec<(i32, Option<i64>)>>>;
+
+    fn linear_map_graph(collected: CollectedRecords) -> ExecutableGraph {
         let mut builder = GraphBuilder::new();
         let events = vec![
             RuntimeEvent::Record(RuntimeRecord::new(Arc::new(3), Some(10))),

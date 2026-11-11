@@ -405,14 +405,11 @@ fn load_legacy_accident_windows<R: BufRead>(
         HashMap::new();
     let mut position_groups: HashMap<(i64, i64, i64), LegacyStopPositionAggregate> = HashMap::new();
     let mut previous_time = None;
-    let mut records_read = 0_u64;
-
-    for input in InputReader::new(reader) {
-        if max_records.is_some_and(|limit| records_read >= limit) {
+    for (records_read, input) in InputReader::new(reader).enumerate() {
+        if max_records.is_some_and(|limit| records_read as u64 >= limit) {
             break;
         }
         let record = input.map_err(format_input_error)?;
-        records_read += 1;
         let time = input_time(&record);
         if let Some(previous) = previous_time {
             if time < previous {
