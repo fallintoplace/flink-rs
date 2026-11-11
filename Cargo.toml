@@ -10,6 +10,7 @@ members = [
     "crates/flink-rs-linearroad",
     "crates/flink-rs-debs2022",
     "crates/flink-rs-theodolite",
+    "crates/flink-rs-tpcx-iot",
 ]
 resolver = "2"
 

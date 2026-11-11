@@ -374,6 +374,47 @@ or capacity metrics, or qualify as official Theodolite results. Theodolite
 measures those outcomes across resource and input-load configurations using
 its deployment framework and SLOs.
 
+## TPCx-IoT-style local workload
+
+The `flink-rs-tpcx-iot` package sends deterministic 1 KB sensor records through
+the local DataStream executor. It writes each batch to two or more Machbase Neo
+HTTP endpoints and runs queries over two 5-second event-time ranges while the
+worker streams continue ingesting. Each run uses a unique tag prefix, creates
+the table if needed, and verifies the final row count and value sum without
+truncating prior data. The generator rotates ten driver IDs and 200 sensor
+names, so larger runs produce repeated readings for each driver/sensor pair.
+It caps a run at 20 million rows to keep millisecond timestamps unique for
+those repeated tags. Combined in-flight CSV batches are capped at 256 MiB; a
+large batch size may need fewer workers.
+
+Start two local Machbase Neo instances:
+
+```sh
+docker run -d --name machbase-neo-1 -p 5654:5654 machbase/machbase-neo:v8.7.1
+docker run -d --name machbase-neo-2 -p 5655:5654 machbase/machbase-neo:v8.7.1
+```
+
+Wait for both HTTP APIs to answer:
+
+```sh
+curl 'http://127.0.0.1:5654/db/query?q=select%201'
+curl 'http://127.0.0.1:5655/db/query?q=select%201'
+```
+
+Then run the workload, or pass repeated `--db-url` options for other HTTP
+endpoints:
+
+```sh
+cargo run --release -p flink-rs-tpcx-iot -- \
+  --events 2000 --batch-size 100 --workers 4 --query-every-batches 2
+```
+
+This is an integration workload inspired by TPCx-IoT. It is not an official
+TPCx-IoT result: it does not run the gated TPC kit or its complete phases, and
+writing to multiple endpoints from the application does not provide
+database-managed replication. The reported records/second measures this local
+runner and database setup only.
+
 ## Apache Flink JMH workload ports
 
 The `flink-rs-flink-jmh` Criterion suite ports the four Flink
