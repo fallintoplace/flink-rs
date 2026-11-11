@@ -4037,12 +4037,8 @@ impl<T> WindowTrigger<T> for DefaultProcessingTimeTrigger {
         window: TimeWindow,
         context: &mut TriggerContext<'_>,
     ) -> Result<TriggerResult, String> {
-        if window.max_timestamp() <= context.current_processing_time() {
-            Ok(TriggerResult::Fire)
-        } else {
-            context.register_processing_time_timer(window.max_timestamp());
-            Ok(TriggerResult::Continue)
-        }
+        context.register_processing_time_timer(window.max_timestamp());
+        Ok(TriggerResult::Continue)
     }
 
     fn on_event_time(
@@ -5077,18 +5073,16 @@ where
                                 let mut is_skipped_element = true;
                                 for window in windows {
                                     if !merging_assigner {
-                                        let current_time = match time_domain {
-                                            WindowTimeDomain::EventTime => current_watermark,
-                                            WindowTimeDomain::ProcessingTime => {
-                                                current_processing_time
-                                            }
-                                        };
                                         let cleanup_time = window_cleanup_time(
                                             window,
                                             allowed_lateness,
                                             time_domain,
                                         );
-                                        if cleanup_time <= current_time {
+                                        // Processing-time records can arrive at max_timestamp;
+                                        // add them before the due timer fires and cleans up.
+                                        if time_domain == WindowTimeDomain::EventTime
+                                            && cleanup_time <= current_watermark
+                                        {
                                             continue;
                                         }
                                         is_skipped_element = false;
@@ -5222,13 +5216,13 @@ where
                                         time_domain,
                                     );
                                     if cleanup_time <= current_time {
-                                        if merging_assigner
-                                            && !merged_windows.is_empty()
-                                            && window_cleanup_time(
-                                                window,
-                                                allowed_lateness,
-                                                time_domain,
-                                            ) > current_time
+                                        if !merged_windows.is_empty()
+                                            && (time_domain == WindowTimeDomain::ProcessingTime
+                                                || window_cleanup_time(
+                                                    window,
+                                                    allowed_lateness,
+                                                    time_domain,
+                                                ) > current_time)
                                         {
                                             let message = match time_domain {
                                                 WindowTimeDomain::EventTime => format!(
@@ -5244,10 +5238,10 @@ where
                                             });
                                         }
 
-                                        // A late element does not merge into existing sessions. Keep
-                                        // their state and timers intact, and let the late-data path
-                                        // below account for the skipped record.
-                                        continue;
+                                        if time_domain == WindowTimeDomain::EventTime {
+                                            // Late elements leave existing sessions intact.
+                                            continue;
+                                        }
                                     }
                                     is_skipped_element = false;
 
