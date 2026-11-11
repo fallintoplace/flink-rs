@@ -1594,7 +1594,7 @@ fn process_linear_incremental_output(
             }
             Operator::SideOutput(tag_id) => {
                 let output = OperatorOutput::main(side_output_events(&input, tag_id));
-                add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                add_incremental_records_in(counters, *node_id, record_count(&output.main))?;
                 output
             }
             Operator::Sink { invoke, .. } => {
