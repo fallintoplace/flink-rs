@@ -938,7 +938,7 @@ impl GraphBuilder {
         children: &[Vec<StreamNodeId>],
     ) -> Result<Vec<StreamNodeId>, GraphValidationError> {
         let mut ready = BinaryHeap::new();
-        for node_id in &active_ids {
+        for node_id in active_ids {
             if indegree[node_id.0] == 0 {
                 ready.push(Reverse(node_id.0));
             }
