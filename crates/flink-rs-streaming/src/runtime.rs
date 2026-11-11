@@ -1108,8 +1108,7 @@ fn poll_multi_source(
 }
 
 fn repeats_due_processing_timer(previous: Option<i64>, next: Option<i64>, now: i64) -> bool {
-    previous.is_some_and(|deadline| deadline <= now)
-        && next.is_some_and(|deadline| deadline <= now)
+    previous.is_some_and(|deadline| deadline <= now) && next.is_some_and(|deadline| deadline <= now)
 }
 
 fn prepare_polling_source_wait(
@@ -1142,8 +1141,7 @@ fn prepare_polling_source_wait(
         let operator = operators.get(node_id).expect("stateful graph node");
         let current_time = operator.current_processing_time();
         let next_deadline = operator.next_processing_time_timer();
-        if repeats_due_processing_timer(previous_deadline, next_deadline, current_time)
-        {
+        if repeats_due_processing_timer(previous_deadline, next_deadline, current_time) {
             return Err(operator_failure(
                 node,
                 None,
@@ -1206,8 +1204,7 @@ fn process_polling_source_wait(
                     "processing-time clock did not advance during the requested source wait",
                 ));
             }
-            if repeats_due_processing_timer(snapshot.next_deadline, next_deadline, current_time)
-            {
+            if repeats_due_processing_timer(snapshot.next_deadline, next_deadline, current_time) {
                 return Err(operator_failure(
                     node,
                     None,
