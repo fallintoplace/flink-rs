@@ -783,6 +783,7 @@ impl ExecutionEnvironment {
     /// An idle source is reactivated first, matching Flink's bounded source
     /// completion behavior. Watermarks emitted while the source is idle are
     /// ignored, and repeated status changes are deduplicated.
+    /// Emitting a record resumes an idle source before later watermarks.
     pub fn from_elements<T, I>(&self, elements: I) -> DataStream<T>
     where
         T: Send + Sync + 'static,
@@ -1031,9 +1032,16 @@ pub(crate) fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEve
     let mut output = Vec::with_capacity(events.len() + 2);
     for event in events {
         match event {
-            RuntimeEvent::Record(_)
-            | RuntimeEvent::LatencyMarker(_)
-            | RuntimeEvent::RecordAttributes(_) => output.push(event),
+            RuntimeEvent::Record(_) => {
+                if status.is_idle() {
+                    status = WatermarkStatus::Active;
+                    output.push(RuntimeEvent::WatermarkStatus(status));
+                }
+                output.push(event);
+            }
+            RuntimeEvent::LatencyMarker(_) | RuntimeEvent::RecordAttributes(_) => {
+                output.push(event)
+            }
             RuntimeEvent::Watermark(_) if status.is_idle() => {}
             RuntimeEvent::Watermark(_) => output.push(event),
             RuntimeEvent::WatermarkStatus(next_status) if status != next_status => {
@@ -1074,9 +1082,16 @@ fn finish_subpartitioned_source(
 
     for (subpartition_index, event) in elements {
         match event {
-            RuntimeEvent::Record(_)
-            | RuntimeEvent::LatencyMarker(_)
-            | RuntimeEvent::RecordAttributes(_) => output.push(event.clone()),
+            RuntimeEvent::Record(_) => {
+                if valve.last_output_status().is_idle() {
+                    valve.input_watermark_status(0, WatermarkStatus::Active, &mut valve_output)?;
+                    output.append(&mut valve_output.0);
+                }
+                output.push(event.clone());
+            }
+            RuntimeEvent::LatencyMarker(_) | RuntimeEvent::RecordAttributes(_) => {
+                output.push(event.clone())
+            }
             RuntimeEvent::Watermark(watermark) => {
                 valve.input_subpartition_watermark(
                     0,
