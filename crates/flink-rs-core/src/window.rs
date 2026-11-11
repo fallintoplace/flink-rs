@@ -444,15 +444,19 @@ fn assign_tumbling_window(
     base_offset: i64,
     stagger_offset: i64,
 ) -> Result<TimeWindow, WindowError> {
-    let offset = if stagger_offset == 0 {
-        base_offset.rem_euclid(size)
-    } else {
-        (i128::from(base_offset) + i128::from(stagger_offset)).rem_euclid(i128::from(size)) as i64
-    };
+    let offset = normalized_tumbling_offset(base_offset, stagger_offset, size);
     let start = window_start_with_offset(timestamp, offset, size)?;
     let end = i64::try_from(i128::from(start) + i128::from(size))
         .map_err(|_| WindowError::ArithmeticOverflow)?;
     TimeWindow::new(start, end)
+}
+
+fn normalized_tumbling_offset(base_offset: i64, stagger_offset: i64, size: i64) -> i64 {
+    if stagger_offset == 0 {
+        base_offset.rem_euclid(size)
+    } else {
+        (i128::from(base_offset) + i128::from(stagger_offset)).rem_euclid(i128::from(size)) as i64
+    }
 }
 
 fn assign_sliding_windows(
