@@ -122,6 +122,22 @@ pub struct StatusWatermarkValve {
 }
 
 impl StatusWatermarkValve {
+    fn from_channels(
+        input_channels: Vec<InputChannel>,
+        subpartitions: Vec<SubpartitionStatus>,
+        has_shared_input_channel: bool,
+    ) -> Self {
+        let aligned_subpartitions = (0..subpartitions.len()).collect();
+        Self {
+            input_channels,
+            subpartitions,
+            has_shared_input_channel,
+            aligned_subpartitions,
+            last_output_watermark: Watermark::MIN,
+            last_output_status: WatermarkStatus::Active,
+        }
+    }
+
     /// Creates a valve for `input_channels` channels.
     ///
     /// Every channel has one subpartition with index `0`, which starts active,
@@ -138,15 +154,7 @@ impl StatusWatermarkValve {
             subpartitions.push(SubpartitionStatus::new(status_index));
         }
 
-        let aligned_subpartitions = (0..subpartitions.len()).collect();
-        Self {
-            input_channels: channels,
-            subpartitions,
-            has_shared_input_channel: false,
-            aligned_subpartitions,
-            last_output_watermark: Watermark::MIN,
-            last_output_status: WatermarkStatus::Active,
-        }
+        Self::from_channels(channels, subpartitions, false)
     }
 
     /// Creates a valve with the configured subpartition indexes for each input channel.
@@ -201,16 +209,11 @@ impl StatusWatermarkValve {
             input_channels.push(InputChannel::Shared { status_indexes });
         }
 
-        let aligned_subpartitions = (0..subpartitions.len()).collect();
-
-        Ok(Self {
+        Ok(Self::from_channels(
             input_channels,
             subpartitions,
             has_shared_input_channel,
-            aligned_subpartitions,
-            last_output_watermark: Watermark::MIN,
-            last_output_status: WatermarkStatus::Active,
-        })
+        ))
     }
 
     /// Returns the number of input channels tracked by this valve.
