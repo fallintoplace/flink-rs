@@ -6,7 +6,7 @@ pipelines. The API is split into core stream types and runtime operations.
 ## Stream building blocks
 
 The `flink-rs-core` crate contains timestamped records, latency markers,
-backlog attributes, watermarks, watermark generators, and time-window types.
+backlog attributes, watermarks, watermark generators, and window types.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
@@ -67,7 +67,7 @@ use flink_rs_streaming::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let environment = ExecutionEnvironment::new();
     let late_tag = OutputTag::<(&str, i32)>::new("late-records");
-    let result = environment
+    let windowed = environment
         .from_records([
             StreamRecord::with_timestamp(("shop-1", 2), 1_000),
             StreamRecord::with_timestamp(("shop-1", 3), 1_500),
@@ -76,9 +76,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .window(TumblingEventTimeWindows::new(1_000, 0)?)
         .allowed_lateness(Duration::from_secs(5))?
         .side_output_late_data(&late_tag)
-        .reduce(|previous, current| (previous.0, previous.1 + current.1))
-        .collect_records();
-    let late = result.get_side_output(&late_tag).collect_records();
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let result = windowed.collect_records();
+    let late = windowed.get_side_output(&late_tag).collect_records();
 
     environment.execute()?;
     assert_eq!(
@@ -89,3 +89,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Global windows
+
+`GlobalWindows::new()` keeps all records for a key and never fires by default.
+`GlobalWindows::with_end_of_stream_trigger()` emits each key when the combined
+input watermark reaches the terminal `MAX` value:
+
+```rust
+use flink_rs_streaming::{ExecutionEnvironment, GlobalWindows, StreamRecord};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([1, 2, 3])
+        .key_by(|_| ())
+        .window(GlobalWindows::with_end_of_stream_trigger())
+        .reduce(|left, right| left + right)
+        .collect_records();
+
+    environment.execute()?;
+    assert_eq!(result.values()?, vec![StreamRecord::with_timestamp(6, i64::MAX)]);
+    Ok(())
+}
+```
+
+Global windows use the distinct `GlobalWindow` type. They do not expire or
+classify records as late when watermarks advance. Their result timestamp is
+`i64::MAX`. A live polling source must finish, or emit that terminal watermark,
+before the end-of-stream trigger fires.
+
+Custom global triggers implement `WindowTrigger<T, GlobalWindow>` and receive
+`TriggerContext<'_, GlobalWindow>`. Timed-window triggers keep `TimeWindow` as
+the default type. Custom window identities can own data, implement `Window`,
+and use the same assigner, trigger, and timer APIs. `context.window_ref()`
+borrows an identity; `context.window()` returns a clone.
+
+When explicitly specifying method type arguments, use `.window::<Assigner, _>`
+or `.processing_time_window::<Assigner, _>` so the window type can be inferred.

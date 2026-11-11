@@ -1,17 +1,67 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Time windows and their assignment rules.
+//! Window identities and time-based assignment rules.
 
 use std::error::Error;
 use std::fmt;
+use std::hash::Hash;
 
 /// Maximum `size / slide` ratio accepted by Apache Flink's sliding assigner.
 pub const MAX_WINDOW_NUM: i64 = 10_000_000;
 
+/// Identity and result timestamp of a window kept by an operator.
+///
+/// Ordering makes window merges deterministic. Windows with equal identity
+/// share accumulator, trigger state, and timers for one key.
+pub trait Window: Clone + fmt::Debug + Eq + Hash + Ord + Send + Sync + 'static {
+    /// Returns the timestamp attached to results emitted for this window.
+    fn max_timestamp(&self) -> i64;
+
+    /// Returns the default merge result, or `None` if these windows stay separate.
+    ///
+    /// Assigners can override this policy. The runtime only applies it when
+    /// the assigner opts into merging.
+    fn merge(&self, _other: &Self) -> Option<Self> {
+        None
+    }
+}
+
+/// A single window containing every record for a key, without a time boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GlobalWindow;
+
+impl GlobalWindow {
+    /// Returns the global window identity.
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns Flink's end-of-stream result timestamp.
+    pub const fn max_timestamp(self) -> i64 {
+        i64::MAX
+    }
+}
+
+impl Window for GlobalWindow {
+    fn max_timestamp(&self) -> i64 {
+        GlobalWindow::max_timestamp(*self)
+    }
+}
+
 /// A half-open time interval: `start <= timestamp < end`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimeWindow {
     start: i64,
     end: i64,
+}
+
+impl Window for TimeWindow {
+    fn max_timestamp(&self) -> i64 {
+        TimeWindow::max_timestamp(*self)
+    }
+
+    fn merge(&self, other: &Self) -> Option<Self> {
+        self.intersects(*other).then(|| self.cover(*other))
+    }
 }
 
 impl TimeWindow {

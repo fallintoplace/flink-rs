@@ -22,7 +22,7 @@ pub struct BenchmarkRecord {
 /// A selected workload from Apache Flink's `WindowBenchmarks` or `KeyByBenchmarks`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlinkJmhWorkload {
-    /// One global event-time window per key.
+    /// One global window per key with the default never-firing trigger.
     GlobalWindow,
     /// 10,000-second tumbling event-time windows.
     TumblingWindow,
