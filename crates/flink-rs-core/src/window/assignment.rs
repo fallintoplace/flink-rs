@@ -30,21 +30,40 @@ pub(super) fn assign_sliding_windows(
     slide: i64,
     offset: i64,
 ) -> Result<Vec<TimeWindow>, WindowError> {
-    let last_start = window_start_with_offset(timestamp, offset, slide)?;
-    let lower_bound = i128::from(timestamp) - i128::from(size);
-    let expected_count = ((size - 1) / slide + 1) as usize;
-    let mut windows = Vec::with_capacity(expected_count);
-    let mut start = i128::from(last_start);
-
-    while start > lower_bound {
-        let start_i64 = i64::try_from(start).map_err(|_| WindowError::ArithmeticOverflow)?;
-        let end_i64 =
-            i64::try_from(start + i128::from(size)).map_err(|_| WindowError::ArithmeticOverflow)?;
-        windows.push(TimeWindow::new(start_i64, end_i64)?);
-        start -= i128::from(slide);
-    }
-
+    let mut windows = Vec::new();
+    assign_sliding_windows_into(timestamp, size, slide, offset, &mut windows)?;
     Ok(windows)
+}
+
+pub(super) fn assign_sliding_windows_into(
+    timestamp: i64,
+    size: i64,
+    slide: i64,
+    offset: i64,
+    windows: &mut Vec<TimeWindow>,
+) -> Result<(), WindowError> {
+    windows.clear();
+    let result = (|| {
+        let last_start = window_start_with_offset(timestamp, offset, slide)?;
+        let lower_bound = i128::from(timestamp) - i128::from(size);
+        let expected_count = ((size - 1) / slide + 1) as usize;
+        windows.reserve(expected_count);
+        let mut start = i128::from(last_start);
+
+        while start > lower_bound {
+            let start_i64 = i64::try_from(start).map_err(|_| WindowError::ArithmeticOverflow)?;
+            let end_i64 = i64::try_from(start + i128::from(size))
+                .map_err(|_| WindowError::ArithmeticOverflow)?;
+            windows.push(TimeWindow::new(start_i64, end_i64)?);
+            start -= i128::from(slide);
+        }
+
+        Ok(())
+    })();
+    if result.is_err() {
+        windows.clear();
+    }
+    result
 }
 
 pub(super) fn validate_sliding_window(
