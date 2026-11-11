@@ -18,6 +18,7 @@ const MAX_FREE_FLOW_VEHICLES: i64 = 50;
 const MIN_FREE_FLOW_LAV: i64 = 40;
 const ACCIDENT_REPORT_INTERVAL: i64 = 30;
 const ACCIDENT_DETECTION_SECONDS: i64 = 90;
+pub(crate) const LEGACY_VALIDATOR_STOP_DURATION: i64 = 120;
 
 /// Stateful processor for all five numbered Linear Road input record types.
 ///
@@ -31,6 +32,8 @@ pub struct LinearRoadProcessor {
     zero_based_travel_time: bool,
     run_started: Instant,
     last_time: Option<i64>,
+    legacy_validator_compat: bool,
+    legacy_accident_windows: LegacyAccidentWindows,
     current_minute: Option<i64>,
     current_segment_speeds: HashMap<SegmentKey, HashMap<i64, SpeedAccumulator>>,
     completed_minutes: VecDeque<MinuteSummary>,
@@ -82,6 +85,8 @@ impl LinearRoadProcessor {
             run_started: Instant::now(),
             zero_based_travel_time: true,
             last_time: None,
+            legacy_validator_compat: false,
+            legacy_accident_windows: LegacyAccidentWindows::default(),
             current_minute: None,
             current_segment_speeds: HashMap::new(),
             completed_minutes: VecDeque::new(),
@@ -100,6 +105,11 @@ impl LinearRoadProcessor {
     /// to zero-based numbering.
     pub fn set_zero_based_travel_time(&mut self, zero_based: bool) {
         self.zero_based_travel_time = zero_based;
+    }
+
+    pub(crate) fn set_legacy_validator_accident_windows(&mut self, windows: LegacyAccidentWindows) {
+        self.legacy_validator_compat = true;
+        self.legacy_accident_windows = windows;
     }
 
     /// Processes one input record and returns all result rows it produces.
@@ -195,7 +205,9 @@ impl LinearRoadProcessor {
         let vehicle_id = report.vehicle_id;
         let new_stop = stop_key(&report);
         let prior = self.vehicles.get(&vehicle_id).cloned().unwrap_or_default();
-        self.update_active_accidents_for_position(vehicle_id, &report);
+        if !self.legacy_validator_compat {
+            self.update_active_accidents_for_position(vehicle_id, &report);
+        }
         if prior.stopped_at != new_stop {
             if let Some(old_stop) = prior.stopped_at {
                 self.remove_stopped_vehicle(old_stop, vehicle_id);
@@ -242,8 +254,10 @@ impl LinearRoadProcessor {
             speed.observations += 1;
         }
 
-        if let Some(key) = new_stop {
-            self.add_stopped_report(key, vehicle_id, report.time);
+        if !self.legacy_validator_compat {
+            if let Some(key) = new_stop {
+                self.add_stopped_report(key, vehicle_id, report.time);
+            }
         }
 
         let accident_segments = if entered_segment {
@@ -328,6 +342,12 @@ impl LinearRoadProcessor {
             0 => (segment.segment, (segment.segment + 4).min(99), 1),
             _ => ((segment.segment - 4).max(0), segment.segment, 1),
         };
+        if self.legacy_validator_compat {
+            return (first..=last).step_by(step as usize).any(|candidate| {
+                self.legacy_accident_windows
+                    .is_active(segment.direction, candidate, current_minute)
+            });
+        }
         (first..=last).step_by(step as usize).any(|candidate| {
             let key = SegmentKey {
                 segment: candidate,
@@ -347,6 +367,14 @@ impl LinearRoadProcessor {
             _ => ((segment.segment - 4).max(0), segment.segment),
         };
         let minute = time / SECONDS_PER_MINUTE;
+        if self.legacy_validator_compat {
+            return (first..=last)
+                .filter(|candidate| {
+                    self.legacy_accident_windows
+                        .is_active(segment.direction, *candidate, minute)
+                })
+                .collect();
+        }
         let mut accident_segments = Vec::new();
         for candidate in first..=last {
             let key = SegmentKey {
@@ -696,6 +724,55 @@ struct ActiveAccident {
     participants: HashSet<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct LegacyAccidentSegment {
+    direction: i64,
+    segment: i64,
+}
+
+#[derive(Clone, Copy)]
+struct LegacyAccidentWindow {
+    first_alert_minute: i64,
+    last_active_minute: i64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct LegacyAccidentWindows {
+    by_segment: HashMap<LegacyAccidentSegment, Vec<LegacyAccidentWindow>>,
+}
+
+impl LegacyAccidentWindows {
+    pub(crate) fn add_position_group(
+        &mut self,
+        direction: i64,
+        segment: i64,
+        first_pair_time: i64,
+        last_pair_time: i64,
+    ) {
+        self.by_segment
+            .entry(LegacyAccidentSegment { direction, segment })
+            .or_default()
+            .push(LegacyAccidentWindow {
+                first_alert_minute: first_pair_time.saturating_add(ACCIDENT_DETECTION_SECONDS)
+                    / SECONDS_PER_MINUTE
+                    + 1,
+                last_active_minute: last_pair_time.saturating_add(LEGACY_VALIDATOR_STOP_DURATION)
+                    / SECONDS_PER_MINUTE
+                    + 1,
+            });
+    }
+
+    pub(crate) fn is_active(&self, direction: i64, segment: i64, minute: i64) -> bool {
+        self.by_segment
+            .get(&LegacyAccidentSegment { direction, segment })
+            .is_some_and(|windows| {
+                windows.iter().any(|window| {
+                    minute >= window.first_alert_minute && minute <= window.last_active_minute
+                })
+            })
+    }
+}
+
 fn record_time(record: &InputRecord) -> i64 {
     match record {
         InputRecord::Position(report) => report.time,
@@ -738,7 +815,7 @@ mod tests {
         AccountBalanceRequest, InputRecord, PositionReport, SegmentHistoryStore, TollHistoryStore,
     };
 
-    use super::{LinearRoadProcessor, ProcessError};
+    use super::{LegacyAccidentWindows, LinearRoadProcessor, ProcessError};
 
     fn position(time: i64, vehicle_id: i64, segment: i64, speed: i64) -> InputRecord {
         InputRecord::Position(PositionReport {
@@ -933,6 +1010,26 @@ mod tests {
         let cleared = processor.process(position(240, 5, 2, 45)).unwrap();
         assert!(
             !cleared
+                .iter()
+                .any(|record| matches!(record, crate::OutputRecord::AccidentAlert { .. }))
+        );
+    }
+
+    #[test]
+    fn legacy_validator_mode_expires_accidents_after_its_fixed_duration() {
+        let mut processor = LinearRoadProcessor::new();
+        let mut windows = LegacyAccidentWindows::default();
+        windows.add_position_group(0, 5, 0, 0);
+        processor.set_legacy_validator_accident_windows(windows);
+
+        let still_active = processor.process(position(239, 3, 2, 45)).unwrap();
+        assert!(still_active.iter().any(|record| matches!(
+            record,
+            crate::OutputRecord::AccidentAlert { segment: 5, .. }
+        )));
+        let expired = processor.process(position(240, 4, 2, 45)).unwrap();
+        assert!(
+            !expired
                 .iter()
                 .any(|record| matches!(record, crate::OutputRecord::AccidentAlert { .. }))
         );

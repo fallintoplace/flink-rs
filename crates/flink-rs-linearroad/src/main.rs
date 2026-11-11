@@ -54,6 +54,10 @@ fn parse_args(
             config.pace_input = true;
             continue;
         }
+        if option == "--legacy-validator-compat" {
+            config.legacy_validator_compat = true;
+            continue;
+        }
         let value = match inline_value {
             Some(value) => value,
             None => arguments
@@ -97,6 +101,7 @@ fn print_help() {
          --start-dow <0..6>         Weekday at simulation time zero (default: 0)\n\
          --travel-time-encoding <zero-based|one-based>  Default: zero-based\n\
          --max-records <count>      Stop after this many rows for smoke runs\n\
+         --legacy-validator-compat  Match legacy 120-second stop grouping\n\
          --pace                     Deliver rows on their simulation timestamps\n\
          --runtime                  Use the local DataStream executor (small inputs)\n\
          --help                     Show this message"
@@ -121,6 +126,7 @@ mod tests {
             "--travel-time-encoding".to_owned(),
             "one-based".to_owned(),
             "--pace".to_owned(),
+            "--legacy-validator-compat".to_owned(),
         ])
         .unwrap();
 
@@ -129,6 +135,7 @@ mod tests {
         assert_eq!(config.max_records, Some(100));
         assert!(config.use_local_runtime);
         assert!(config.pace_input);
+        assert!(config.legacy_validator_compat);
         assert!(!config.zero_based_travel_time);
     }
 }
