@@ -82,7 +82,7 @@ impl KeyGroupPartitioning {
         let key_group = (murmur_hash(key_hash) as usize) % self.max_parallelism;
         KeyGroupAssignment {
             key_group,
-            subtask: key_group * self.parallelism / self.max_parallelism,
+            subtask: self.owner_for_key_group(key_group),
         }
     }
 
@@ -98,7 +98,11 @@ impl KeyGroupPartitioning {
             });
         }
 
-        Ok(key_group * self.parallelism / self.max_parallelism)
+        Ok(self.owner_for_key_group(key_group))
+    }
+
+    fn owner_for_key_group(self, key_group: usize) -> usize {
+        key_group * self.parallelism / self.max_parallelism
     }
 
     /// Returns the inclusive key-group range owned by a subtask.
