@@ -932,7 +932,7 @@ impl GraphBuilder {
         id
     }
 
-    pub(crate) fn executable_graph(&self) -> Result<ExecutableGraph, GraphValidationError> {
+    fn sink_reachable_nodes(&self) -> Result<HashSet<StreamNodeId>, GraphValidationError> {
         let sinks = self
             .nodes
             .iter()
@@ -955,6 +955,12 @@ impl GraphBuilder {
             }
             pending.extend(node.parents.iter().copied());
         }
+
+        Ok(active)
+    }
+
+    pub(crate) fn executable_graph(&self) -> Result<ExecutableGraph, GraphValidationError> {
+        let active = self.sink_reachable_nodes()?;
 
         let mut active_ids = active.iter().copied().collect::<Vec<_>>();
         active_ids.sort_unstable();
