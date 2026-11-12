@@ -294,18 +294,27 @@ where
 {
     fn add(&self, accumulator: Option<Arc<T>>, value: &Arc<T>) -> Result<Arc<T>, String> {
         match accumulator {
-            Some(previous) => self
-                .reducer
-                .reduce(previous.as_ref(), value.as_ref())
-                .map(Arc::new),
+            Some(mut previous) => {
+                let reduced = self.reducer.reduce(previous.as_ref(), value.as_ref())?;
+                if let Some(previous_value) = Arc::get_mut(&mut previous) {
+                    *previous_value = reduced;
+                    Ok(previous)
+                } else {
+                    Ok(Arc::new(reduced))
+                }
+            }
             None => Ok(Arc::clone(value)),
         }
     }
 
-    fn merge(&self, left: Arc<T>, right: Arc<T>) -> Result<Arc<T>, String> {
-        self.reducer
-            .reduce(left.as_ref(), right.as_ref())
-            .map(Arc::new)
+    fn merge(&self, mut left: Arc<T>, right: Arc<T>) -> Result<Arc<T>, String> {
+        let reduced = self.reducer.reduce(left.as_ref(), right.as_ref())?;
+        if let Some(left_value) = Arc::get_mut(&mut left) {
+            *left_value = reduced;
+            Ok(left)
+        } else {
+            Ok(Arc::new(reduced))
+        }
     }
 
     fn get_result(&self, accumulator: &Arc<T>) -> Result<Arc<T>, String> {
@@ -1238,9 +1247,9 @@ mod window_timer_tests {
         DefaultEventTimeTrigger, DefaultProcessingTimeTrigger, DueEventTimeTimers,
         ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
         WindowAccumulator, WindowCleanupConfig, WindowMergeContext, WindowNamespaces,
-        WindowReducer, WindowTimeDomain, WindowTimerContext, WindowTrigger, WindowTriggerState,
-        fire_due_processing_time_timers_with_index, fire_due_window_timers,
-        fire_due_window_timers_with_index, merge_trigger_states,
+        WindowOperation, WindowReducer, WindowTimeDomain, WindowTimerContext, WindowTimerSet,
+        WindowTrigger, WindowTriggerState, fire_due_processing_time_timers_with_index,
+        fire_due_window_timers, fire_due_window_timers_with_index, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
     use flink_rs_core::{TimeWindow, Window};
@@ -1248,6 +1257,67 @@ mod window_timer_tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn window_timer_set_keeps_single_timer_inline_and_deduplicates() {
+        let mut timers = WindowTimerSet::default();
+
+        assert!(timers.is_empty());
+        assert!(timers.insert(12));
+        assert!(!timers.insert(12));
+        assert_eq!(timers.minimum, Some(12));
+        assert!(timers.additional.is_empty());
+        assert_eq!(timers.iter().copied().collect::<Vec<_>>(), [12]);
+    }
+
+    #[test]
+    fn window_timer_set_orders_multiple_timers_and_promotes_after_removal() {
+        let mut timers = WindowTimerSet::default();
+
+        for (timestamp, expected) in [
+            (i64::MAX, true),
+            (10, true),
+            (i64::MIN, true),
+            (20, true),
+            (10, false),
+        ] {
+            assert_eq!(timers.insert(timestamp), expected);
+        }
+        assert_eq!(
+            timers.iter().copied().collect::<Vec<_>>(),
+            [i64::MIN, 10, 20, i64::MAX]
+        );
+        assert!(!timers.insert(i64::MAX));
+        assert!(timers.remove(&i64::MIN));
+        assert_eq!(timers.minimum, Some(10));
+        assert_eq!(
+            timers.iter().copied().collect::<Vec<_>>(),
+            [10, 20, i64::MAX]
+        );
+        assert!(timers.remove(&20));
+        assert!(!timers.remove(&0));
+        assert!(timers.insert(0));
+        assert_eq!(
+            timers.iter().copied().collect::<Vec<_>>(),
+            [0, 10, i64::MAX]
+        );
+    }
+
+    #[test]
+    fn window_timer_set_insert_and_remove_last_timer_restore_empty_state() {
+        let mut timers = WindowTimerSet::default();
+        for timestamp in [3, 1, 2, 1] {
+            timers.insert(timestamp);
+        }
+
+        assert_eq!(timers.iter().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(timers.contains(&2));
+        assert!(timers.remove(&1));
+        assert!(timers.remove(&2));
+        assert!(timers.remove(&3));
+        assert!(timers.is_empty());
+        assert!(timers.iter().next().is_none());
+    }
 
     #[test]
     fn completed_event_time_timers_release_owned_keys_and_allow_rearming() {
@@ -1400,7 +1470,9 @@ mod window_timer_tests {
             (first_window, WindowTriggerState::default(), 0),
             (second_window, WindowTriggerState::default(), 1),
         ];
-        source_states[0].1.processing_time_timers.extend([10, 20]);
+        for timestamp in [10, 20] {
+            source_states[0].1.processing_time_timers.insert(timestamp);
+        }
         source_states[1].1.processing_time_timers.insert(10);
 
         let mut timer_index = ProcessingTimeTimerIndex::default();
@@ -1428,7 +1500,11 @@ mod window_timer_tests {
         .unwrap_or_else(|error| panic!("merge failed: {}", error.message));
 
         assert_eq!(
-            merged_state.processing_time_timers,
+            merged_state
+                .processing_time_timers
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from([10, 30])
         );
         assert_eq!(
@@ -1436,7 +1512,12 @@ mod window_timer_tests {
             BTreeMap::from([(10, 1), (20, 1), (30, 1)])
         );
         assert_eq!(
-            source_states[0].1.processing_time_timers,
+            source_states[0]
+                .1
+                .processing_time_timers
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from([20])
         );
         assert!(source_states[1].1.is_empty());
@@ -1476,9 +1557,9 @@ mod window_timer_tests {
 
     fn accumulator(insertion_order: usize, timers: &[i64]) -> WindowAccumulator<Arc<i32>> {
         let mut trigger_state = WindowTriggerState::default();
-        trigger_state
-            .processing_time_timers
-            .extend(timers.iter().copied());
+        for timestamp in timers {
+            trigger_state.processing_time_timers.insert(*timestamp);
+        }
         WindowAccumulator {
             value: Some(Arc::new(1)),
             insertion_order,
@@ -1491,6 +1572,39 @@ mod window_timer_tests {
         ReduceWindowOperation {
             reducer: WindowReducer::Stateless(reducer),
         }
+    }
+
+    #[test]
+    fn window_reduction_reuses_unique_accumulator_storage() {
+        let operation = test_window_operation();
+        let previous = Arc::new(4);
+        let allocation = Arc::as_ptr(&previous);
+
+        let updated = operation.add(Some(previous), &Arc::new(3)).unwrap();
+
+        assert_eq!(*updated, 7);
+        assert_eq!(Arc::as_ptr(&updated), allocation);
+
+        let left = Arc::new(5);
+        let allocation = Arc::as_ptr(&left);
+        let merged = operation.merge(left, Arc::new(2)).unwrap();
+
+        assert_eq!(*merged, 7);
+        assert_eq!(Arc::as_ptr(&merged), allocation);
+    }
+
+    #[test]
+    fn window_reduction_keeps_previously_emitted_values_unchanged() {
+        let operation = test_window_operation();
+        let previous = Arc::new(4);
+        let allocation = Arc::as_ptr(&previous);
+        let emitted = Arc::clone(&previous);
+
+        let updated = operation.add(Some(previous), &Arc::new(3)).unwrap();
+
+        assert_eq!(*emitted, 4);
+        assert_eq!(*updated, 7);
+        assert_ne!(Arc::as_ptr(&updated), allocation);
     }
 
     struct CountProcessingTimeFires(Arc<AtomicUsize>);
@@ -3222,6 +3336,18 @@ pub trait EventTimeWindowAssigner<T, W: Window = TimeWindow>: Send + Sync + 'sta
     /// Returns all windows containing the input, or a timestamp/bounds error.
     fn assign_windows(&self, value: &T, timestamp: Option<i64>) -> Result<Vec<W>, WindowError>;
 
+    /// Replaces `windows` with the assignment, reusing its allocation when supported.
+    fn assign_windows_into(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+        windows: &mut Vec<W>,
+    ) -> Result<(), WindowError> {
+        windows.clear();
+        windows.extend(self.assign_windows(value, timestamp)?);
+        Ok(())
+    }
+
     /// Assigns one window directly when this assigner always produces one.
     fn assign_single_window(
         &self,
@@ -3253,6 +3379,27 @@ pub trait EventTimeWindowAssigner<T, W: Window = TimeWindow>: Send + Sync + 'sta
         _random_sample: u64,
     ) -> Result<Vec<W>, WindowError> {
         self.assign_windows(value, timestamp)
+    }
+
+    /// Replaces `windows` with the staggered assignment, reusing its allocation when supported.
+    fn assign_windows_with_stagger_into(
+        &self,
+        value: &T,
+        timestamp: Option<i64>,
+        stagger: WindowStagger,
+        current_processing_time: i64,
+        random_sample: u64,
+        windows: &mut Vec<W>,
+    ) -> Result<(), WindowError> {
+        windows.clear();
+        windows.extend(self.assign_windows_with_stagger(
+            value,
+            timestamp,
+            stagger,
+            current_processing_time,
+            random_sample,
+        )?);
+        Ok(())
     }
 
     /// Returns whether this assigner merges windows per key.
@@ -3348,12 +3495,12 @@ pub enum WindowTimeDomain {
     Global,
 }
 
-enum AssignedWindowIter<W> {
+enum AssignedWindowIter<'a, W> {
     Single(Option<W>),
-    Many(std::vec::IntoIter<W>),
+    Many(std::vec::Drain<'a, W>),
 }
 
-impl<W> Iterator for AssignedWindowIter<W> {
+impl<W> Iterator for AssignedWindowIter<'_, W> {
     type Item = W;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -3386,6 +3533,31 @@ pub trait WindowAssigner<T, W: Window = TimeWindow>: Send + Sync + 'static {
         stagger: WindowStagger,
         random_sample: u64,
     ) -> Result<Vec<W>, WindowError>;
+
+    /// Replaces `windows` with the assignment, reusing its allocation when supported.
+    // This mirrors `assign_windows_at` and adds the reusable output buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn assign_windows_into_at(
+        &self,
+        value: &T,
+        event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+        windows: &mut Vec<W>,
+    ) -> Result<(), WindowError> {
+        windows.clear();
+        windows.extend(self.assign_windows_at(
+            value,
+            event_timestamp,
+            current_processing_time,
+            stagger_processing_time,
+            stagger,
+            random_sample,
+        )?);
+        Ok(())
+    }
 
     /// Assigns one window without allocating a vector when possible.
     fn assign_single_window_at(
@@ -3449,6 +3621,33 @@ where
                 stagger,
                 stagger_processing_time,
                 random_sample,
+            )
+        }
+    }
+
+    fn assign_windows_into_at(
+        &self,
+        value: &T,
+        event_timestamp: Option<i64>,
+        _current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+        windows: &mut Vec<W>,
+    ) -> Result<(), WindowError> {
+        if stagger == WindowStagger::Aligned
+            || !matches!(event_timestamp, Some(timestamp) if timestamp != i64::MIN)
+        {
+            EventTimeWindowAssigner::assign_windows_into(&self.0, value, event_timestamp, windows)
+        } else {
+            EventTimeWindowAssigner::assign_windows_with_stagger_into(
+                &self.0,
+                value,
+                event_timestamp,
+                stagger,
+                stagger_processing_time,
+                random_sample,
+                windows,
             )
         }
     }
@@ -3538,6 +3737,19 @@ impl<T> WindowAssigner<T> for SlidingProcessingTimeWindows {
     ) -> Result<Vec<TimeWindow>, WindowError> {
         self.assign_windows(current_processing_time)
     }
+
+    fn assign_windows_into_at(
+        &self,
+        _value: &T,
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        _stagger_processing_time: i64,
+        _stagger: WindowStagger,
+        _random_sample: u64,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        self.assign_windows_into(current_processing_time, windows)
+    }
 }
 
 impl<T> ProcessingTimeWindowAssigner<T> for SlidingProcessingTimeWindows {}
@@ -3579,6 +3791,15 @@ impl<T> EventTimeWindowAssigner<T> for SlidingEventTimeWindows {
         timestamp: Option<i64>,
     ) -> Result<Vec<TimeWindow>, WindowError> {
         SlidingEventTimeWindows::assign_windows(*self, timestamp)
+    }
+
+    fn assign_windows_into(
+        &self,
+        _value: &T,
+        timestamp: Option<i64>,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        SlidingEventTimeWindows::assign_windows_into(*self, timestamp, windows)
     }
 }
 
@@ -3891,10 +4112,56 @@ impl TriggerResult {
     }
 }
 
+// Keep the common single timer inline and the remaining timestamps sorted.
+#[derive(Default)]
+struct WindowTimerSet {
+    minimum: Option<i64>,
+    additional: BTreeSet<i64>,
+}
+
+impl WindowTimerSet {
+    fn insert(&mut self, timestamp: i64) -> bool {
+        match self.minimum {
+            Some(minimum) if timestamp == minimum => false,
+            Some(minimum) if timestamp < minimum => {
+                self.additional.insert(minimum);
+                self.minimum = Some(timestamp);
+                true
+            }
+            Some(_) => self.additional.insert(timestamp),
+            None => {
+                self.minimum = Some(timestamp);
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, timestamp: &i64) -> bool {
+        if self.minimum == Some(*timestamp) {
+            self.minimum = self.additional.pop_first();
+            true
+        } else {
+            self.additional.remove(timestamp)
+        }
+    }
+
+    fn contains(&self, timestamp: &i64) -> bool {
+        self.minimum == Some(*timestamp) || self.additional.contains(timestamp)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.minimum.is_none()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &i64> {
+        self.minimum.iter().chain(self.additional.iter())
+    }
+}
+
 #[derive(Default)]
 struct WindowTriggerState {
-    event_time_timers: BTreeSet<i64>,
-    processing_time_timers: BTreeSet<i64>,
+    event_time_timers: WindowTimerSet,
+    processing_time_timers: WindowTimerSet,
     user_state: HashMap<String, Box<dyn Any + Send + Sync>>,
 }
 
@@ -4427,27 +4694,28 @@ impl<A> WindowAccumulator<A> {
 }
 
 struct WindowNamespaces<K, W, A> {
-    active: HashMap<(K, W), WindowAccumulator<A>>,
+    active: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
     // Cleanup can leave trigger state or timers behind. Keep these namespaces
     // outside the active panes without adding metadata to every hot entry.
-    retired: HashMap<(K, W), WindowAccumulator<A>>,
+    retired: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
 }
 
 impl<K, W, A> Default for WindowNamespaces<K, W, A> {
     fn default() -> Self {
         Self {
-            active: HashMap::new(),
-            retired: HashMap::new(),
+            active: HashMap::with_hasher(ahash::RandomState::new()),
+            retired: HashMap::with_hasher(ahash::RandomState::new()),
         }
     }
 }
 
-impl<K, W, A> From<HashMap<(K, W), WindowAccumulator<A>>> for WindowNamespaces<K, W, A> {
+impl<K: Eq + Hash, W: Window, A> From<HashMap<(K, W), WindowAccumulator<A>>>
+    for WindowNamespaces<K, W, A>
+{
     fn from(active: HashMap<(K, W), WindowAccumulator<A>>) -> Self {
-        Self {
-            active,
-            retired: HashMap::new(),
-        }
+        let mut state = Self::default();
+        state.active.extend(active);
+        state
     }
 }
 
@@ -4727,7 +4995,7 @@ where
 {
     let mut due_timers = DueEventTimeTimers::default();
     for ((key, window), accumulator) in state.iter() {
-        for timestamp in &accumulator.trigger_state.event_time_timers {
+        for timestamp in accumulator.trigger_state.event_time_timers.iter() {
             if *timestamp <= timer_context.current_watermark {
                 due_timers.enqueue(key, window.clone(), *timestamp, accumulator.insertion_order);
             }
@@ -4805,7 +5073,7 @@ where
                 remove_window_from_index(windows_by_key, &key, &window);
             }
         }
-        for timestamp in &accumulator.trigger_state.event_time_timers {
+        for timestamp in accumulator.trigger_state.event_time_timers.iter() {
             if *timestamp <= timer_context.current_watermark {
                 due_timers.enqueue(
                     &key,
@@ -4858,7 +5126,7 @@ where
 
         let mut due = Vec::new();
         for ((key, window), accumulator) in state.iter() {
-            for timestamp in &accumulator.trigger_state.processing_time_timers {
+            for timestamp in accumulator.trigger_state.processing_time_timers.iter() {
                 if *timestamp <= timer_context.current_processing_time {
                     due.push((
                         *timestamp,
@@ -5372,6 +5640,7 @@ where
             let mut insertion_order = 0usize;
             let mut record_index = 0usize;
             let mut stagger_context = None::<(i64, u64)>;
+            let mut assigned_windows = Vec::<W>::new();
 
             let process = move |command: IncrementalCommand<'_>| {
                 match command {
@@ -5434,20 +5703,21 @@ where
                                         });
                                     }
                                     None => {
-                                        let windows = assigner
-                                            .assign_windows_at(
+                                        assigner
+                                            .assign_windows_into_at(
                                                 keyed.value.as_ref(),
                                                 record.timestamp,
                                                 current_processing_time,
                                                 stagger_processing_time,
                                                 stagger,
                                                 random_sample,
+                                                &mut assigned_windows,
                                             )
                                             .map_err(|error| BatchError {
                                                 record_index: Some(record_index),
                                                 message: error.to_string(),
                                             })?;
-                                        AssignedWindowIter::Many(windows.into_iter())
+                                        AssignedWindowIter::Many(assigned_windows.drain(..))
                                     }
                                 };
                                 let keyed_key = (keyed.subtask, keyed.key_group, keyed.key.clone());

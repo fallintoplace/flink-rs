@@ -102,6 +102,19 @@ fn sliding_processing_windows_assign_all_overlapping_windows() {
 }
 
 #[test]
+fn sliding_processing_window_assignment_reuses_the_output_buffer() {
+    let assigner = SlidingProcessingTimeWindows::new(10, 5, 0).unwrap();
+    let mut windows = Vec::with_capacity(4);
+    windows.push(window(100, 110));
+    let allocation = windows.as_ptr();
+
+    assigner.assign_windows_into(0, &mut windows).unwrap();
+
+    assert_eq!(windows, vec![window(0, 10), window(-5, 5)]);
+    assert_eq!(windows.as_ptr(), allocation);
+}
+
+#[test]
 fn sliding_processing_windows_validate_fan_out_and_integer_bounds() {
     assert!(SlidingProcessingTimeWindows::new(0, 1, 0).is_err());
     assert!(SlidingProcessingTimeWindows::new(1, 0, 0).is_err());

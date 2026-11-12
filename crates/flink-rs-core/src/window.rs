@@ -393,6 +393,17 @@ impl SlidingEventTimeWindows {
         let timestamp = require_event_timestamp(timestamp)?;
         assign_sliding_windows(timestamp, self.size, self.slide, self.offset)
     }
+
+    /// Replaces `windows` with the assignment, reusing its allocation when possible.
+    pub fn assign_windows_into(
+        self,
+        timestamp: Option<i64>,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        windows.clear();
+        let timestamp = require_event_timestamp(timestamp)?;
+        assign_sliding_windows_into(timestamp, self.size, self.slide, self.offset, windows)
+    }
 }
 
 /// Assigns processing-time timestamps to every overlapping sliding window.
@@ -436,10 +447,25 @@ impl SlidingProcessingTimeWindows {
     ) -> Result<Vec<TimeWindow>, WindowError> {
         assign_sliding_windows(current_processing_time, self.size, self.slide, self.offset)
     }
+
+    /// Replaces `windows` with the assignment, reusing its allocation when possible.
+    pub fn assign_windows_into(
+        self,
+        current_processing_time: i64,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        assign_sliding_windows_into(
+            current_processing_time,
+            self.size,
+            self.slide,
+            self.offset,
+            windows,
+        )
+    }
 }
 
 mod assignment;
 use assignment::{
-    assign_sliding_windows, assign_tumbling_window, require_event_timestamp,
-    validate_size_and_offset, validate_sliding_window,
+    assign_sliding_windows, assign_sliding_windows_into, assign_tumbling_window,
+    require_event_timestamp, validate_size_and_offset, validate_sliding_window,
 };
