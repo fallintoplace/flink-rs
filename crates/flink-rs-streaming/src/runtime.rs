@@ -630,7 +630,16 @@ fn execute_incremental_graph_with_dispatch(
         close_incremental_operators(&opened_operators, &mut operators, &graph.nodes),
     );
     let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
-    let metrics = order
+    let metrics = incremental_metrics(&order, &counters);
+
+    Ok(ExecutionReport {
+        plan: graph.plan,
+        node_metrics: metrics,
+    })
+}
+
+fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> Vec<NodeMetrics> {
+    order
         .iter()
         .map(|node_id| {
             let counters = counters.get(node_id).copied().unwrap_or_default();
@@ -641,12 +650,7 @@ fn execute_incremental_graph_with_dispatch(
                 late_records_dropped: counters.late_records_dropped,
             }
         })
-        .collect();
-
-    Ok(ExecutionReport {
-        plan: graph.plan,
-        node_metrics: metrics,
-    })
+        .collect()
 }
 
 fn close_sources(
