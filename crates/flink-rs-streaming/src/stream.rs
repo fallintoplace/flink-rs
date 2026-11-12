@@ -3,7 +3,7 @@
 
 use std::any::{Any, type_name};
 use std::cmp::Reverse;
-use std::collections::hash_map::{Entry, RandomState};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -2413,6 +2413,162 @@ struct KeyedValue<K, T> {
     subtask: usize,
 }
 
+type KeyedStateMap<K, V> = hashbrown::HashMap<(usize, Option<usize>, K), V, ahash::RandomState>;
+
+fn new_keyed_state_map<K, V>() -> KeyedStateMap<K, V> {
+    hashbrown::HashMap::with_hasher(ahash::RandomState::new())
+}
+
+fn keyed_state_get_or_insert_with<'a, K, V>(
+    state: &'a mut KeyedStateMap<K, V>,
+    subtask: usize,
+    key_group: Option<usize>,
+    key: &K,
+    initialize: impl FnOnce() -> V,
+) -> (bool, &'a mut V)
+where
+    K: Clone + Eq + Hash,
+{
+    let hash = state.hasher().hash_one((&subtask, &key_group, key));
+    match state.raw_entry_mut().from_hash(
+        hash,
+        |(candidate_subtask, candidate_group, candidate_key)| {
+            candidate_subtask == &subtask && candidate_group == &key_group && candidate_key == key
+        },
+    ) {
+        hashbrown::hash_map::RawEntryMut::Occupied(entry) => (false, entry.into_mut()),
+        hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+            // State owns the key, so clone it only when this namespace is new.
+            let state_key = (subtask, key_group, key.clone());
+            let value = entry.insert_hashed_nocheck(hash, state_key, initialize()).1;
+            (true, value)
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyed_state_tests {
+    use super::{keyed_state_get_or_insert_with, new_keyed_state_map};
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CloneTrackedKey {
+        value: usize,
+        clones: Arc<AtomicUsize>,
+    }
+
+    impl Clone for CloneTrackedKey {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::Relaxed);
+            Self {
+                value: self.value,
+                clones: Arc::clone(&self.clones),
+            }
+        }
+    }
+
+    impl PartialEq for CloneTrackedKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.value == other.value
+        }
+    }
+
+    impl Eq for CloneTrackedKey {}
+
+    impl Hash for CloneTrackedKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.value.hash(state);
+        }
+    }
+
+    #[derive(Clone)]
+    struct CollidingKey(&'static str);
+
+    impl PartialEq for CollidingKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for CollidingKey {}
+
+    impl Hash for CollidingKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            0_u8.hash(state);
+        }
+    }
+
+    #[test]
+    fn repeated_state_hits_do_not_clone_the_key() {
+        let clones = Arc::new(AtomicUsize::new(0));
+        let key = CloneTrackedKey {
+            value: 7,
+            clones: Arc::clone(&clones),
+        };
+        let mut state = new_keyed_state_map();
+        let (inserted, value) =
+            keyed_state_get_or_insert_with(&mut state, 0, None, &key, || 1_usize);
+        assert!(inserted);
+        assert_eq!(*value, 1);
+
+        for _ in 0..8 {
+            let (inserted, value) =
+                keyed_state_get_or_insert_with(&mut state, 0, None, &key, || {
+                    unreachable!("an occupied lookup must not initialize state")
+                });
+            assert!(!inserted);
+            *value += 1;
+        }
+
+        assert_eq!(state.len(), 1);
+        assert_eq!(clones.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn subtask_and_key_group_are_part_of_state_identity() {
+        let key = String::from("same-key");
+        let mut state = new_keyed_state_map();
+        for (subtask, key_group, value) in [(0, None, 10), (1, None, 20), (0, Some(3), 30)] {
+            let (inserted, state_value) =
+                keyed_state_get_or_insert_with(&mut state, subtask, key_group, &key, || value);
+            assert!(inserted);
+            assert_eq!(*state_value, value);
+        }
+
+        assert_eq!(state.len(), 3);
+        for (subtask, key_group, expected) in [(0, None, 10), (1, None, 20), (0, Some(3), 30)] {
+            let (inserted, state_value) =
+                keyed_state_get_or_insert_with(&mut state, subtask, key_group, &key, || {
+                    unreachable!("existing namespaces must be found")
+                });
+            assert!(!inserted);
+            assert_eq!(*state_value, expected);
+        }
+    }
+
+    #[test]
+    fn equal_hashes_do_not_merge_distinct_keys() {
+        let mut state = new_keyed_state_map();
+        for (key, value) in [(CollidingKey("left"), 1), (CollidingKey("right"), 2)] {
+            let (inserted, state_value) =
+                keyed_state_get_or_insert_with(&mut state, 0, None, &key, || value);
+            assert!(inserted);
+            assert_eq!(*state_value, value);
+        }
+
+        assert_eq!(state.len(), 2);
+        for (key, expected) in [(CollidingKey("left"), 1), (CollidingKey("right"), 2)] {
+            let (inserted, state_value) =
+                keyed_state_get_or_insert_with(&mut state, 0, None, &key, || {
+                    unreachable!("existing keys must be found after a collision")
+                });
+            assert!(!inserted);
+            assert_eq!(*state_value, expected);
+        }
+    }
+}
+
 struct KeyedRichMapAdapter<K, T, F> {
     function: F,
     _types: PhantomData<fn(&K, &T)>,
@@ -2489,7 +2645,7 @@ where
 
 struct RichKeyedReduceOperator<K, T, F> {
     function: F,
-    state: HashMap<(usize, Option<usize>, K), Arc<T>>,
+    state: KeyedStateMap<K, Arc<T>>,
     record_index: usize,
     _value_type: PhantomData<fn() -> T>,
 }
@@ -2508,25 +2664,26 @@ where
         let output = match event {
             RuntimeEvent::Record(record) => {
                 let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
-                let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
-                let aggregate = match self.state.get_mut(&state_key) {
-                    Some(previous) => {
-                        let aggregate = Arc::new(
-                            self.function
-                                .reduce(previous.as_ref(), keyed.value.as_ref())
-                                .map_err(|message| BatchError {
-                                    record_index: Some(self.record_index),
-                                    message,
-                                })?,
-                        );
-                        *previous = Arc::clone(&aggregate);
-                        aggregate
-                    }
-                    None => {
-                        let aggregate = Arc::clone(&keyed.value);
-                        self.state.insert(state_key, Arc::clone(&aggregate));
-                        aggregate
-                    }
+                let (inserted, previous) = keyed_state_get_or_insert_with(
+                    &mut self.state,
+                    keyed.subtask,
+                    keyed.key_group,
+                    &keyed.key,
+                    || Arc::clone(&keyed.value),
+                );
+                let aggregate = if inserted {
+                    Arc::clone(previous)
+                } else {
+                    let aggregate = Arc::new(
+                        self.function
+                            .reduce(previous.as_ref(), keyed.value.as_ref())
+                            .map_err(|message| BatchError {
+                                record_index: Some(self.record_index),
+                                message,
+                            })?,
+                    );
+                    *previous = Arc::clone(&aggregate);
+                    aggregate
                 };
                 self.record_index += 1;
                 vec![RuntimeEvent::Record(RuntimeRecord::new(
@@ -2772,7 +2929,7 @@ where
         });
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             let reducer = Arc::clone(&reducer);
-            let mut state = HashMap::<(usize, Option<usize>, K), Arc<T>>::new();
+            let mut state = new_keyed_state_map::<K, Arc<T>>();
             let mut record_index = 0usize;
             let process = move |command: IncrementalCommand<'_>| {
                 let mut output = Vec::new();
@@ -2788,25 +2945,26 @@ where
                                     message: "runtime value does not match keyed stream type"
                                         .to_owned(),
                                 })?;
-                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
-                            let aggregate = match state.get_mut(&state_key) {
-                                Some(previous) => {
-                                    let aggregate = Arc::new(
-                                        reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
-                                            |message| BatchError {
-                                                record_index: Some(record_index),
-                                                message,
-                                            },
-                                        )?,
-                                    );
-                                    *previous = Arc::clone(&aggregate);
-                                    aggregate
-                                }
-                                None => {
-                                    let aggregate = Arc::clone(&keyed.value);
-                                    state.insert(state_key, Arc::clone(&aggregate));
-                                    aggregate
-                                }
+                            let (inserted, previous) = keyed_state_get_or_insert_with(
+                                &mut state,
+                                keyed.subtask,
+                                keyed.key_group,
+                                &keyed.key,
+                                || Arc::clone(&keyed.value),
+                            );
+                            let aggregate = if inserted {
+                                Arc::clone(previous)
+                            } else {
+                                let aggregate = Arc::new(
+                                    reducer(previous.as_ref(), keyed.value.as_ref()).map_err(
+                                        |message| BatchError {
+                                            record_index: Some(record_index),
+                                            message,
+                                        },
+                                    )?,
+                                );
+                                *previous = Arc::clone(&aggregate);
+                                aggregate
                             };
                             output.push(RuntimeEvent::Record(RuntimeRecord::new(
                                 aggregate,
@@ -2851,7 +3009,7 @@ where
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             Box::new(RichKeyedReduceOperator::<K, T, Function> {
                 function: factory(),
-                state: HashMap::new(),
+                state: new_keyed_state_map(),
                 record_index: 0,
                 _value_type: PhantomData,
             })
@@ -2939,7 +3097,7 @@ where
         let selector = Arc::new(selector);
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             let selector = Arc::clone(&selector);
-            let mut state = HashMap::<(usize, Option<usize>, K), (Arc<T>, Order)>::new();
+            let mut state = new_keyed_state_map::<K, (Arc<T>, Order)>();
             let mut record_index = 0usize;
             let process = move |command: IncrementalCommand<'_>| {
                 let mut output = Vec::new();
@@ -2960,25 +3118,41 @@ where
                                     record_index: Some(record_index),
                                     message: error.to_string(),
                                 })?;
-                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
-                            let value = match state.entry(state_key) {
-                                Entry::Vacant(entry) => {
-                                    entry.insert((Arc::clone(&keyed.value), order));
+                            let mut order = Some(order);
+                            let (inserted, current) = keyed_state_get_or_insert_with(
+                                &mut state,
+                                keyed.subtask,
+                                keyed.key_group,
+                                &keyed.key,
+                                || {
+                                    (
+                                        Arc::clone(&keyed.value),
+                                        order
+                                            .take()
+                                            .expect("vacant keyed state takes its selected order"),
+                                    )
+                                },
+                            );
+                            let value = if inserted {
+                                Arc::clone(&current.0)
+                            } else {
+                                let ordering = order
+                                    .as_ref()
+                                    .expect("occupied keyed state keeps the selected order")
+                                    .cmp(&current.1);
+                                let select_current = if maximum {
+                                    ordering.is_gt() || (ordering.is_eq() && !first)
+                                } else {
+                                    ordering.is_lt() || (ordering.is_eq() && !first)
+                                };
+                                if select_current {
+                                    current.0 = Arc::clone(&keyed.value);
+                                    current.1 = order
+                                        .take()
+                                        .expect("selected values keep their selected order");
                                     Arc::clone(&keyed.value)
-                                }
-                                Entry::Occupied(mut entry) => {
-                                    let ordering = order.cmp(&entry.get().1);
-                                    let select_current = if maximum {
-                                        ordering.is_gt() || (ordering.is_eq() && !first)
-                                    } else {
-                                        ordering.is_lt() || (ordering.is_eq() && !first)
-                                    };
-                                    if select_current {
-                                        entry.insert((Arc::clone(&keyed.value), order));
-                                        Arc::clone(&keyed.value)
-                                    } else {
-                                        Arc::clone(&entry.get().0)
-                                    }
+                                } else {
+                                    Arc::clone(&current.0)
                                 }
                             };
                             output.push(RuntimeEvent::Record(RuntimeRecord::new(
