@@ -4,7 +4,7 @@
 use super::*;
 
 #[cfg(test)]
-fn fire_due_window_timers<K, T, ACC, OUT, W: Window>(
+pub(super) fn fire_due_window_timers<K, T, ACC, OUT, W: Window>(
     state: &mut WindowNamespaces<K, W, ACC>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
     cleanup: WindowCleanupConfig,
@@ -19,7 +19,7 @@ where
     fire_due_window_timers_with_index(state, None, timer_context, cleanup, output)
 }
 
-fn fire_due_window_timers_with_index<K, T, ACC, OUT, W: Window>(
+pub(super) fn fire_due_window_timers_with_index<K, T, ACC, OUT, W: Window>(
     state: &mut WindowNamespaces<K, W, ACC>,
     mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
@@ -128,7 +128,7 @@ where
     Ok(())
 }
 
-fn remove_window_from_index<K: Eq + Hash, W: Window>(
+pub(super) fn remove_window_from_index<K: Eq + Hash, W: Window>(
     windows_by_key: &mut WindowsByKey<K, W>,
     key: &K,
     window: &W,
@@ -142,7 +142,7 @@ fn remove_window_from_index<K: Eq + Hash, W: Window>(
     }
 }
 
-fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT, W: Window>(
+pub(super) fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT, W: Window>(
     state: &mut WindowNamespaces<K, W, ACC>,
     mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
@@ -287,7 +287,7 @@ where
     Ok(())
 }
 
-fn merge_trigger_states<T: 'static, W: Window>(
+pub(super) fn merge_trigger_states<T: 'static, W: Window>(
     trigger: &dyn WindowTrigger<T, W>,
     merged_window: &W,
     mut merged_state: WindowTriggerState,
@@ -327,7 +327,7 @@ fn merge_trigger_states<T: 'static, W: Window>(
     Ok(merged_state)
 }
 
-fn clear_merged_trigger_namespace<T: 'static, W: Window>(
+pub(super) fn clear_merged_trigger_namespace<T: 'static, W: Window>(
     trigger: &dyn WindowTrigger<T, W>,
     window: &W,
     state: &mut WindowTriggerState,
