@@ -4,10 +4,11 @@
 use super::*;
 
 impl GraphBuilder {
-    pub(crate) fn add_source<T: 'static>(
+    // All source variants share the same output type metadata and no input edges.
+    fn add_typed_source<T: 'static>(
         &mut self,
         name: impl Into<String>,
-        source: SourceFn,
+        operator: Operator,
     ) -> StreamNodeId {
         self.add_node(NodeSpec {
             name: name.into(),
@@ -17,8 +18,16 @@ impl GraphBuilder {
             output_type_id: Some(TypeId::of::<T>()),
             input_types: Vec::new(),
             output_type: Some(type_name::<T>()),
-            operator: Operator::Source(source),
+            operator,
         })
+    }
+
+    pub(crate) fn add_source<T: 'static>(
+        &mut self,
+        name: impl Into<String>,
+        source: SourceFn,
+    ) -> StreamNodeId {
+        self.add_typed_source::<T>(name, Operator::Source(source))
     }
 
     pub(crate) fn add_iterator_source<T: 'static>(
@@ -26,16 +35,7 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: IteratorSourceFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::IteratorSource(source),
-        })
+        self.add_typed_source::<T>(name, Operator::IteratorSource(source))
     }
 
     pub(crate) fn add_polling_source<T: 'static>(
@@ -43,16 +43,7 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: PollingSourceFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::PollingSource(source),
-        })
+        self.add_typed_source::<T>(name, Operator::PollingSource(source))
     }
 
     pub(crate) fn add_rich_bounded_source<T: 'static>(
@@ -60,15 +51,6 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: RichSourceFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::RichBoundedSource(source),
-        })
+        self.add_typed_source::<T>(name, Operator::RichBoundedSource(source))
     }
 }
