@@ -360,6 +360,8 @@ where
             let mut record_index = 0usize;
             let mut stagger_context = None::<(i64, u64)>;
             let mut assigned_windows = Vec::<W>::new();
+            let mut merge_candidates = Vec::<W>::new();
+            let mut merged_windows = Vec::<W>::new();
 
             let process = move |command: IncrementalCommand<'_>| {
                 match command {
@@ -579,26 +581,25 @@ where
 
                                     let keyed_key =
                                         (keyed.subtask, keyed.key_group, keyed.key.clone());
-                                    let mut merged_windows = Vec::new();
+                                    merged_windows.clear();
                                     let mut merged_window = window.clone();
                                     if merging_assigner {
                                         loop {
-                                            let mut existing_windows: Vec<W> = windows_by_key
-                                                .get(&keyed_key)
-                                                .map(|windows| {
+                                            merge_candidates.clear();
+                                            if let Some(windows) = windows_by_key.get(&keyed_key) {
+                                                merge_candidates.extend(
                                                     windows
                                                         .iter()
                                                         .filter(|window| {
                                                             !merged_windows.contains(*window)
                                                         })
-                                                        .cloned()
-                                                        .collect()
-                                                })
-                                                .unwrap_or_default();
-                                            existing_windows.sort();
+                                                        .cloned(),
+                                                );
+                                            }
+                                            merge_candidates.sort();
 
                                             let mut did_merge = false;
-                                            for existing_window in existing_windows {
+                                            for existing_window in merge_candidates.drain(..) {
                                                 if let Some(result) = assigner.merge_window(
                                                     merged_window.clone(),
                                                     existing_window.clone(),
@@ -704,7 +705,7 @@ where
                                         };
                                     let clear_target = !preserves_existing_window && active_target;
                                     let mut merged_trigger_states = Vec::new();
-                                    for source_window in merged_windows {
+                                    for source_window in merged_windows.drain(..) {
                                         let state_key = (keyed_key.clone(), source_window.clone());
                                         let Some(mut accumulator) = state.active.remove(&state_key)
                                         else {

@@ -208,6 +208,47 @@ pub(super) fn process_linear_single_event(
     Ok(())
 }
 
+pub(super) fn process_linear_map_sink_event(
+    event: RuntimeEvent,
+    producer_index: usize,
+    order: &[StreamNodeId],
+    nodes: &[&OperatorNode],
+    counters: &mut ExecutionCounters,
+) -> Result<(), ExecutionError> {
+    add_incremental_single_event_output(order[producer_index], &event, counters)?;
+    let RuntimeEvent::Record(record) = event else {
+        return Ok(());
+    };
+
+    let map_index = producer_index + 1;
+    let map_node = nodes[map_index];
+    let Operator::Map(mapper) = &map_node.operator else {
+        return Err(unsupported_incremental_graph());
+    };
+    let map_record_index = add_incremental_mapped_record(counters, order[map_index])?;
+    let mapped = callback(
+        map_node,
+        OperatorStage::Process,
+        Some(map_record_index),
+        || mapper(&record),
+    )?;
+    let mapped_record = RuntimeRecord::new(mapped, record.timestamp);
+
+    let sink_index = map_index + 1;
+    let sink_node = nodes[sink_index];
+    let Operator::Sink { invoke, .. } = &sink_node.operator else {
+        return Err(unsupported_incremental_graph());
+    };
+    let sink_record_index = add_incremental_records_in(counters, order[sink_index], 1)?;
+    callback(
+        sink_node,
+        OperatorStage::Process,
+        Some(sink_record_index),
+        || invoke(&mapped_record),
+    )?;
+    Ok(())
+}
+
 pub(super) fn add_incremental_single_event_output(
     node_id: StreamNodeId,
     event: &RuntimeEvent,

@@ -14,19 +14,14 @@ pub(super) fn run_tuple_key_by(
     let sink_checksum = Arc::clone(&checksum);
     let keyed = environment
         .from_record_source(move || {
-            (0..record_count).map(|counter| {
-                StreamRecord::new(BenchmarkRecord {
-                    key: (counter % 10) as i64,
-                    value: 1,
-                })
-            })
+            (0..record_count).map(|counter| StreamRecord::new(((counter % 10) as i32, 1_i32)))
         })
-        .key_by(|record| record.key);
+        .key_by(|record| record.0);
     if verify_output {
         keyed.sink(move |key, record| {
             sink_records.fetch_add(1, Ordering::Relaxed);
             sink_checksum.fetch_add(
-                checksum_key_value(*key as u64, record.value as u64),
+                checksum_key_value(*key as u64, record.1 as u64),
                 Ordering::Relaxed,
             );
             Ok::<_, std::convert::Infallible>(())
@@ -53,17 +48,14 @@ pub(super) fn run_array_key_by(
     let sink_checksum = Arc::clone(&checksum);
     let keyed = environment
         .from_record_source(move || {
-            (0..record_count).map(|counter| StreamRecord::new(vec![(counter % 10) as i64, 1]))
+            (0..record_count).map(|counter| StreamRecord::new([(counter % 10) as i32, 1_i32]))
         })
         .key_by(|record| record[0]);
     if verify_output {
         keyed.sink(move |key, record| {
-            let value = record
-                .get(1)
-                .ok_or_else(|| "array key-by record has no value column".to_owned())?;
             sink_records.fetch_add(1, Ordering::Relaxed);
             sink_checksum.fetch_add(
-                checksum_key_value(*key as u64, *value as u64),
+                checksum_key_value(*key as u64, record[1] as u64),
                 Ordering::Relaxed,
             );
             Ok::<_, String>(())
