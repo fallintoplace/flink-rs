@@ -93,7 +93,7 @@ pub(super) struct RecordAttributesCombiner {
 }
 
 impl RecordAttributesCombiner {
-    fn new(input_count: usize) -> Self {
+    pub(super) fn new(input_count: usize) -> Self {
         Self {
             input_attributes: vec![None; input_count],
             backlog_inputs: 0,
