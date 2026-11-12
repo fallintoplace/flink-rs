@@ -963,6 +963,35 @@ impl GraphBuilder {
         id
     }
 
+    fn topological_sort(
+        active_ids: &[StreamNodeId],
+        mut indegree: Vec<usize>,
+        children: &[Vec<StreamNodeId>],
+    ) -> Result<Vec<StreamNodeId>, GraphValidationError> {
+        let mut ready = BinaryHeap::new();
+        for node_id in active_ids {
+            if indegree[node_id.0] == 0 {
+                ready.push(Reverse(node_id.0));
+            }
+        }
+        let mut topological_order = Vec::with_capacity(active_ids.len());
+        while let Some(Reverse(node_index)) = ready.pop() {
+            let node_id = StreamNodeId(node_index);
+            topological_order.push(node_id);
+            for child in &children[node_index] {
+                indegree[child.0] -= 1;
+                if indegree[child.0] == 0 {
+                    ready.push(Reverse(child.0));
+                }
+            }
+        }
+        if topological_order.len() != active_ids.len() {
+            return Err(GraphValidationError::Cycle);
+        }
+
+        Ok(topological_order)
+    }
+
     fn sink_reachable_nodes(&self) -> Result<HashSet<StreamNodeId>, GraphValidationError> {
         let sinks = self
             .nodes
@@ -1074,26 +1103,7 @@ impl GraphBuilder {
             return Err(GraphValidationError::NoSources);
         }
 
-        let mut ready = BinaryHeap::new();
-        for node_id in &active_ids {
-            if indegree[node_id.0] == 0 {
-                ready.push(Reverse(node_id.0));
-            }
-        }
-        let mut topological_order = Vec::with_capacity(active.len());
-        while let Some(Reverse(node_index)) = ready.pop() {
-            let node_id = StreamNodeId(node_index);
-            topological_order.push(node_id);
-            for child in &children[node_index] {
-                indegree[child.0] -= 1;
-                if indegree[child.0] == 0 {
-                    ready.push(Reverse(child.0));
-                }
-            }
-        }
-        if topological_order.len() != active.len() {
-            return Err(GraphValidationError::Cycle);
-        }
+        let topological_order = Self::topological_sort(&active_ids, indegree, &children)?;
 
         let graph_nodes = active_ids
             .iter()
