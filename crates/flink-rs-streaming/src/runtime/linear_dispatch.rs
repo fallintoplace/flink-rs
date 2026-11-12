@@ -62,7 +62,10 @@ pub(super) fn is_single_source_single_sink_chain(
     true
 }
 
-pub(super) fn is_single_event_linear_chain(order: &[StreamNodeId], nodes: &[&OperatorNode]) -> bool {
+pub(super) fn is_single_event_linear_chain(
+    order: &[StreamNodeId],
+    nodes: &[&OperatorNode],
+) -> bool {
     order.iter().enumerate().all(|(index, _)| {
         let operator = &nodes[index].operator;
         match (index, operator) {
@@ -135,7 +138,11 @@ pub(super) fn process_linear_single_event(
         let node = nodes[index];
         let is_record = matches!(event, RuntimeEvent::Record(_));
         let record_index = if is_record {
-            Some(add_incremental_records_in(counters, *node_id, 1)?)
+            Some(if matches!(&node.operator, Operator::Map(_)) {
+                add_incremental_mapped_record(counters, *node_id)?
+            } else {
+                add_incremental_records_in(counters, *node_id, 1)?
+            })
         } else {
             None
         };
@@ -151,7 +158,6 @@ pub(super) fn process_linear_single_event(
                     }
                     event => event,
                 };
-                add_incremental_single_event_output(*node_id, &event, counters)?;
             }
             Operator::Filter(predicate) => {
                 if let RuntimeEvent::Record(record) = &event {
@@ -268,7 +274,7 @@ pub(super) fn process_linear_incremental_output(
                 output
             }
             Operator::SideOutput(tag_id) => {
-                let output = OperatorOutput::main(side_output_events(&input, tag_id));
+                let output = OperatorOutput::main(side_output_events(node, &input, tag_id)?);
                 add_incremental_records_in(counters, *node_id, record_count(&output.main))?;
                 output
             }
