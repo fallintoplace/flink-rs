@@ -2028,10 +2028,10 @@ where
         invoke: SinkFn,
         close: SinkCloseFn,
     ) -> DataStreamSink {
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_sink::<T>(self.node_id, open, invoke, close);
+        let node_id =
+            self.environment
+                .lock_graph()
+                .add_sink::<T>(self.node_id, open, invoke, close);
         DataStreamSink { node_id }
     }
 
