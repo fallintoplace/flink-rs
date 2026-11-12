@@ -3,12 +3,12 @@
 
 use super::*;
 
-impl<T, A> WindowAssigner<T> for EventTimeAssignerAdapter<A>
+impl<T, A, W: Window> WindowAssigner<T, W> for EventTimeAssignerAdapter<A>
 where
-    A: EventTimeWindowAssigner<T>,
+    A: EventTimeWindowAssigner<T, W>,
 {
     fn time_domain(&self) -> WindowTimeDomain {
-        WindowTimeDomain::EventTime
+        EventTimeWindowAssigner::time_domain(&self.0)
     }
 
     fn assign_windows_at(
@@ -19,7 +19,7 @@ where
         stagger_processing_time: i64,
         stagger: WindowStagger,
         random_sample: u64,
-    ) -> Result<Vec<TimeWindow>, WindowError> {
+    ) -> Result<Vec<W>, WindowError> {
         if stagger == WindowStagger::Aligned
             || !matches!(event_timestamp, Some(timestamp) if timestamp != i64::MIN)
         {
@@ -36,6 +36,33 @@ where
         }
     }
 
+    fn assign_windows_into_at(
+        &self,
+        value: &T,
+        event_timestamp: Option<i64>,
+        _current_processing_time: i64,
+        stagger_processing_time: i64,
+        stagger: WindowStagger,
+        random_sample: u64,
+        windows: &mut Vec<W>,
+    ) -> Result<(), WindowError> {
+        if stagger == WindowStagger::Aligned
+            || !matches!(event_timestamp, Some(timestamp) if timestamp != i64::MIN)
+        {
+            EventTimeWindowAssigner::assign_windows_into(&self.0, value, event_timestamp, windows)
+        } else {
+            EventTimeWindowAssigner::assign_windows_with_stagger_into(
+                &self.0,
+                value,
+                event_timestamp,
+                stagger,
+                stagger_processing_time,
+                random_sample,
+                windows,
+            )
+        }
+    }
+
     fn assign_single_window_at(
         &self,
         value: &T,
@@ -44,7 +71,7 @@ where
         _stagger_processing_time: i64,
         stagger: WindowStagger,
         _random_sample: u64,
-    ) -> Option<Result<TimeWindow, WindowError>> {
+    ) -> Option<Result<W, WindowError>> {
         if stagger == WindowStagger::Aligned
             || !matches!(event_timestamp, Some(timestamp) if timestamp != i64::MIN)
         {
@@ -58,7 +85,7 @@ where
         EventTimeWindowAssigner::is_merging(&self.0)
     }
 
-    fn merge_window(&self, candidate: TimeWindow, existing: TimeWindow) -> Option<TimeWindow> {
+    fn merge_window(&self, candidate: W, existing: W) -> Option<W> {
         EventTimeWindowAssigner::merge_window(&self.0, candidate, existing)
     }
 }
@@ -121,6 +148,19 @@ impl<T> WindowAssigner<T> for SlidingProcessingTimeWindows {
     ) -> Result<Vec<TimeWindow>, WindowError> {
         self.assign_windows(current_processing_time)
     }
+
+    fn assign_windows_into_at(
+        &self,
+        _value: &T,
+        _event_timestamp: Option<i64>,
+        current_processing_time: i64,
+        _stagger_processing_time: i64,
+        _stagger: WindowStagger,
+        _random_sample: u64,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        self.assign_windows_into(current_processing_time, windows)
+    }
 }
 
 impl<T> ProcessingTimeWindowAssigner<T> for SlidingProcessingTimeWindows {}
@@ -162,5 +202,14 @@ impl<T> EventTimeWindowAssigner<T> for SlidingEventTimeWindows {
         timestamp: Option<i64>,
     ) -> Result<Vec<TimeWindow>, WindowError> {
         SlidingEventTimeWindows::assign_windows(*self, timestamp)
+    }
+
+    fn assign_windows_into(
+        &self,
+        _value: &T,
+        timestamp: Option<i64>,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        SlidingEventTimeWindows::assign_windows_into(*self, timestamp, windows)
     }
 }
