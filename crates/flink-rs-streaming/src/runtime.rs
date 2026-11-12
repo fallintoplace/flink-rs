@@ -134,6 +134,7 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::KeyedProcess(_)
         | Operator::CoProcess(_)
         | Operator::KeyedCoProcess(_)
+        | Operator::IntervalJoin(_)
         | Operator::WindowReduce(_)
         | Operator::SideOutput(_)
         | Operator::Union
@@ -205,7 +206,8 @@ fn dispatch_bounded_operator(
         Operator::CoMap { .. }
         | Operator::CoFlatMap { .. }
         | Operator::CoProcess(_)
-        | Operator::KeyedCoProcess(_) => {
+        | Operator::KeyedCoProcess(_)
+        | Operator::IntervalJoin(_) => {
             return Err(unsupported_incremental_graph());
         }
         Operator::Union => OperatorOutput::main(run_union(node, input_outputs)?),
@@ -465,7 +467,8 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             Operator::CoMap { .. }
             | Operator::CoFlatMap { .. }
             | Operator::CoProcess(_)
-            | Operator::KeyedCoProcess(_) => node.parents.len() == 2,
+            | Operator::KeyedCoProcess(_)
+            | Operator::IntervalJoin(_) => node.parents.len() == 2,
             Operator::Union => node.parents.len() >= 2,
             Operator::Sink { .. } => {
                 sink_count += 1;

@@ -1718,3 +1718,434 @@ where
         self.timers.processing_time.next_timestamp()
     }
 }
+
+/// Context available while processing one pair in a keyed interval join.
+pub struct IntervalJoinContext<'a> {
+    left_timestamp: i64,
+    right_timestamp: i64,
+    side_outputs: &'a mut HashMap<String, Vec<RuntimeEvent>>,
+}
+
+impl IntervalJoinContext<'_> {
+    /// Returns the timestamp of the matched left record.
+    pub fn left_timestamp(&self) -> i64 {
+        self.left_timestamp
+    }
+
+    /// Returns the timestamp of the matched right record.
+    pub fn right_timestamp(&self) -> i64 {
+        self.right_timestamp
+    }
+
+    /// Returns the larger timestamp of the matched records.
+    pub fn timestamp(&self) -> i64 {
+        self.left_timestamp.max(self.right_timestamp)
+    }
+
+    /// Emits `value` to the stream identified by `output_tag`.
+    ///
+    /// The side output receives the same maximum timestamp as the joined pair.
+    pub fn output<T>(&mut self, output_tag: &OutputTag<T>, value: T)
+    where
+        T: Send + Sync + 'static,
+    {
+        let timestamp = self.timestamp();
+        self.side_outputs
+            .entry(output_tag.id().to_owned())
+            .or_default()
+            .push(RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::new(value),
+                Some(timestamp),
+            )));
+    }
+}
+
+/// Processes each matching pair emitted by a keyed interval join.
+pub trait IntervalJoinFunction<T1, T2, U>: Send + 'static {
+    /// Prepares this function before it receives pairs in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Processes one pair of left and right values.
+    fn process_element(
+        &mut self,
+        left: &T1,
+        right: &T2,
+        context: &mut IntervalJoinContext<'_>,
+    ) -> Result<Vec<U>, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct IntervalJoinBuffers<T1, T2> {
+    left: BTreeMap<i64, Vec<Arc<T1>>>,
+    right: BTreeMap<i64, Vec<Arc<T2>>>,
+}
+
+impl<T1, T2> Default for IntervalJoinBuffers<T1, T2> {
+    fn default() -> Self {
+        Self {
+            left: BTreeMap::new(),
+            right: BTreeMap::new(),
+        }
+    }
+}
+
+struct IntervalJoinPair<T1, T2> {
+    left: Arc<T1>,
+    right: Arc<T2>,
+    left_timestamp: i64,
+    right_timestamp: i64,
+}
+
+pub(super) struct IntervalJoinOperator<K, T1, T2, U, F> {
+    function: F,
+    buffers: HashMap<KeyedTimerOwner<K>, IntervalJoinBuffers<T1, T2>>,
+    timers: KeyedProcessTimers<K>,
+    lower_bound: i128,
+    upper_bound: i128,
+    left_cleanup_offset: i128,
+    right_cleanup_offset: i128,
+    left_late_data_tag: Option<String>,
+    right_late_data_tag: Option<String>,
+    current_watermark: i64,
+    has_watermark: bool,
+    record_index: usize,
+    _output_type: PhantomData<fn() -> U>,
+}
+
+impl<K, T1, T2, U, F> IntervalJoinOperator<K, T1, T2, U, F> {
+    pub(super) fn new(
+        function: F,
+        lower_bound_ms: i64,
+        upper_bound_ms: i64,
+        lower_bound_inclusive: bool,
+        upper_bound_inclusive: bool,
+        left_late_data_tag: Option<String>,
+        right_late_data_tag: Option<String>,
+    ) -> Self {
+        let lower_bound = i128::from(lower_bound_ms) + if lower_bound_inclusive { 0 } else { 1 };
+        let upper_bound = i128::from(upper_bound_ms) - if upper_bound_inclusive { 0 } else { 1 };
+        Self {
+            function,
+            buffers: HashMap::new(),
+            timers: KeyedProcessTimers::default(),
+            lower_bound,
+            upper_bound,
+            left_cleanup_offset: upper_bound.max(0),
+            right_cleanup_offset: (-lower_bound).max(0),
+            left_late_data_tag,
+            right_late_data_tag,
+            current_watermark: i64::MIN,
+            has_watermark: false,
+            record_index: 0,
+            _output_type: PhantomData,
+        }
+    }
+}
+
+impl<K, T1, T2, U, F> IntervalJoinOperator<K, T1, T2, U, F>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T1: Send + Sync + 'static,
+    T2: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: IntervalJoinFunction<T1, T2, U>,
+{
+    fn incremental_output(
+        &self,
+        events: Vec<RuntimeEvent>,
+        side_outputs: HashMap<String, Vec<RuntimeEvent>>,
+        late_records_dropped: usize,
+    ) -> IncrementalOutput {
+        IncrementalOutput {
+            output: crate::graph::OperatorOutput {
+                main: events,
+                side_outputs,
+                late_records_dropped,
+            },
+            current_processing_time: i64::MIN,
+            next_processing_time_timer: None,
+        }
+    }
+
+    fn cleanup_timer(timestamp: i64, offset: i128) -> i64 {
+        (i128::from(timestamp) + offset).min(i128::from(i64::MAX)) as i64
+    }
+
+    fn timestamp_range(lower: i128, upper: i128) -> Option<(i64, i64)> {
+        if lower > upper || upper < i128::from(i64::MIN) || lower > i128::from(i64::MAX) {
+            return None;
+        }
+        Some((
+            lower.max(i128::from(i64::MIN)) as i64,
+            upper.min(i128::from(i64::MAX)) as i64,
+        ))
+    }
+
+    fn expire_owner(&mut self, owner: &KeyedTimerOwner<K>) {
+        let remove_owner = if let Some(buffers) = self.buffers.get_mut(owner) {
+            buffers.left.retain(|timestamp, _| {
+                i128::from(*timestamp) + self.left_cleanup_offset
+                    > i128::from(self.current_watermark)
+            });
+            buffers.right.retain(|timestamp, _| {
+                i128::from(*timestamp) + self.right_cleanup_offset
+                    > i128::from(self.current_watermark)
+            });
+            buffers.left.is_empty() && buffers.right.is_empty()
+        } else {
+            false
+        };
+        if remove_owner {
+            self.buffers.remove(owner);
+        }
+    }
+
+    fn fire_due_timers(&mut self, due_through: i64) {
+        while let Some((_timestamp, owners)) = self.timers.event_time.pop_due(due_through) {
+            for owner in owners {
+                self.expire_owner(&owner);
+            }
+        }
+    }
+
+    fn process_left(
+        &mut self,
+        record: &RuntimeRecord,
+        output: &mut Vec<RuntimeEvent>,
+        side_outputs: &mut HashMap<String, Vec<RuntimeEvent>>,
+        late_records_dropped: &mut usize,
+    ) -> Result<(), BatchError> {
+        let Some(timestamp) = record.timestamp else {
+            return Err(BatchError {
+                record_index: Some(self.record_index),
+                message: "interval join requires timestamps on all records".to_owned(),
+            });
+        };
+        let keyed = rich_input::<KeyedValue<K, T1>>(record, self.record_index)?;
+        if timestamp < self.current_watermark {
+            if let Some(tag_id) = &self.left_late_data_tag {
+                side_outputs
+                    .entry(tag_id.clone())
+                    .or_default()
+                    .push(RuntimeEvent::Record(RuntimeRecord::new(
+                        Arc::clone(&keyed.value) as crate::graph::SharedValue,
+                        Some(timestamp),
+                    )));
+            } else {
+                *late_records_dropped += 1;
+            }
+            self.record_index += 1;
+            return Ok(());
+        }
+
+        let owner = (keyed.subtask, keyed.key_group, keyed.key.clone());
+        let mut pairs = Vec::new();
+        if let Some((lower, upper)) = Self::timestamp_range(
+            i128::from(timestamp) + self.lower_bound,
+            i128::from(timestamp) + self.upper_bound,
+        ) {
+            let buffers = self.buffers.entry(owner.clone()).or_default();
+            for (right_timestamp, values) in buffers.right.range(lower..=upper) {
+                pairs.extend(values.iter().map(|right| IntervalJoinPair {
+                    left: Arc::clone(&keyed.value),
+                    right: Arc::clone(right),
+                    left_timestamp: timestamp,
+                    right_timestamp: *right_timestamp,
+                }));
+            }
+        }
+        self.buffers
+            .entry(owner.clone())
+            .or_default()
+            .left
+            .entry(timestamp)
+            .or_default()
+            .push(Arc::clone(&keyed.value));
+        self.timers.event_time.register(
+            Self::cleanup_timer(timestamp, self.left_cleanup_offset),
+            owner,
+        );
+        self.process_pairs(pairs, output, side_outputs)?;
+        self.record_index += 1;
+        Ok(())
+    }
+
+    fn process_right(
+        &mut self,
+        record: &RuntimeRecord,
+        output: &mut Vec<RuntimeEvent>,
+        side_outputs: &mut HashMap<String, Vec<RuntimeEvent>>,
+        late_records_dropped: &mut usize,
+    ) -> Result<(), BatchError> {
+        let Some(timestamp) = record.timestamp else {
+            return Err(BatchError {
+                record_index: Some(self.record_index),
+                message: "interval join requires timestamps on all records".to_owned(),
+            });
+        };
+        let keyed = rich_input::<KeyedValue<K, T2>>(record, self.record_index)?;
+        if timestamp < self.current_watermark {
+            if let Some(tag_id) = &self.right_late_data_tag {
+                side_outputs
+                    .entry(tag_id.clone())
+                    .or_default()
+                    .push(RuntimeEvent::Record(RuntimeRecord::new(
+                        Arc::clone(&keyed.value) as crate::graph::SharedValue,
+                        Some(timestamp),
+                    )));
+            } else {
+                *late_records_dropped += 1;
+            }
+            self.record_index += 1;
+            return Ok(());
+        }
+
+        let owner = (keyed.subtask, keyed.key_group, keyed.key.clone());
+        let mut pairs = Vec::new();
+        if let Some((lower, upper)) = Self::timestamp_range(
+            i128::from(timestamp) - self.upper_bound,
+            i128::from(timestamp) - self.lower_bound,
+        ) {
+            let buffers = self.buffers.entry(owner.clone()).or_default();
+            for (left_timestamp, values) in buffers.left.range(lower..=upper) {
+                pairs.extend(values.iter().map(|left| IntervalJoinPair {
+                    left: Arc::clone(left),
+                    right: Arc::clone(&keyed.value),
+                    left_timestamp: *left_timestamp,
+                    right_timestamp: timestamp,
+                }));
+            }
+        }
+        self.buffers
+            .entry(owner.clone())
+            .or_default()
+            .right
+            .entry(timestamp)
+            .or_default()
+            .push(Arc::clone(&keyed.value));
+        self.timers.event_time.register(
+            Self::cleanup_timer(timestamp, self.right_cleanup_offset),
+            owner,
+        );
+        self.process_pairs(pairs, output, side_outputs)?;
+        self.record_index += 1;
+        Ok(())
+    }
+
+    fn process_pairs(
+        &mut self,
+        pairs: Vec<IntervalJoinPair<T1, T2>>,
+        output: &mut Vec<RuntimeEvent>,
+        side_outputs: &mut HashMap<String, Vec<RuntimeEvent>>,
+    ) -> Result<(), BatchError> {
+        for pair in pairs {
+            let mut context = IntervalJoinContext {
+                left_timestamp: pair.left_timestamp,
+                right_timestamp: pair.right_timestamp,
+                side_outputs,
+            };
+            let values = self
+                .function
+                .process_element(pair.left.as_ref(), pair.right.as_ref(), &mut context)
+                .map_err(|message| BatchError {
+                    record_index: Some(self.record_index),
+                    message,
+                })?;
+            let timestamp = context.timestamp();
+            output.extend(values.into_iter().map(|value| {
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), Some(timestamp)))
+            }));
+        }
+        Ok(())
+    }
+}
+
+impl<K, T1, T2, U, F> IncrementalOperator for IntervalJoinOperator<K, T1, T2, U, F>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T1: Send + Sync + 'static,
+    T2: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: IntervalJoinFunction<T1, T2, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let mut output = Vec::new();
+        match event {
+            RuntimeEvent::Watermark(watermark) => {
+                self.current_watermark = self.current_watermark.max(watermark.timestamp());
+                self.has_watermark = true;
+                self.fire_due_timers(self.current_watermark);
+                output.push(event.clone());
+            }
+            event => output.push(event.clone()),
+        }
+        Ok(self.incremental_output(output, HashMap::new(), 0))
+    }
+
+    fn process_input(
+        &mut self,
+        input_index: usize,
+        event: &RuntimeEvent,
+    ) -> Result<IncrementalOutput, BatchError> {
+        let RuntimeEvent::Record(record) = event else {
+            return self.process_event(event);
+        };
+        let mut output = Vec::new();
+        let mut side_outputs = HashMap::new();
+        let mut late_records_dropped = 0;
+        match input_index {
+            0 => self.process_left(
+                record,
+                &mut output,
+                &mut side_outputs,
+                &mut late_records_dropped,
+            )?,
+            1 => self.process_right(
+                record,
+                &mut output,
+                &mut side_outputs,
+                &mut late_records_dropped,
+            )?,
+            _ => {
+                return Err(BatchError {
+                    record_index: Some(self.record_index),
+                    message: format!("interval join input index {input_index} is out of range"),
+                });
+            }
+        }
+        if self.has_watermark {
+            self.fire_due_timers(self.current_watermark);
+        }
+        Ok(self.incremental_output(output, side_outputs, late_records_dropped))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(self.incremental_output(Vec::new(), HashMap::new(), 0))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(self.incremental_output(Vec::new(), HashMap::new(), 0))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}

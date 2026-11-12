@@ -58,6 +58,8 @@ behavior, not just a similarly named API.
 - [x] Two-input keyed co-process functions with separate key selectors,
       shared per-key state and timers, typed side outputs, lifecycle hooks, and
       event-time watermarks combined across active inputs
+- [x] Keyed event-time interval joins with signed inclusive/exclusive bounds,
+      timestamped pair outputs, watermark cleanup, and per-input late-data tags
 - [x] Typed two-input map and flat-map transforms with per-input callbacks,
       timestamp preservation, and combined control events
 - [x] Unkeyed two-input process functions with per-input callbacks,

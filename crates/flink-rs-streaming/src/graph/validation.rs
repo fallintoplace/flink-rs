@@ -241,6 +241,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::KeyedProcess, Operator::KeyedProcess(_))
             | (StreamNodeKind::CoProcess, Operator::CoProcess(_))
             | (StreamNodeKind::KeyedCoProcess, Operator::KeyedCoProcess(_))
+            | (StreamNodeKind::IntervalJoin, Operator::IntervalJoin(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))
             | (StreamNodeKind::SideOutput, Operator::SideOutput(_))

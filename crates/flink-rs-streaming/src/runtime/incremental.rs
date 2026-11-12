@@ -59,6 +59,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     | Operator::CoFlatMap { .. }
                     | Operator::CoProcess(_)
                     | Operator::KeyedCoProcess(_)
+                    | Operator::IntervalJoin(_)
             ) {
                 union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
             }
@@ -67,6 +68,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                 | Operator::KeyedProcess(factory)
                 | Operator::CoProcess(factory)
                 | Operator::KeyedCoProcess(factory)
+                | Operator::IntervalJoin(factory)
                 | Operator::WindowReduce(factory)
                 | Operator::RichMap(factory)
                 | Operator::RichFlatMap(factory)

@@ -279,3 +279,193 @@ where
         first_stream.stream_for_node(node_id)
     }
 }
+
+/// A pair of keyed streams ready to configure an event-time interval join.
+pub struct KeyedIntervalJoin<K, T1, T2> {
+    first: KeyedStream<K, T1>,
+    second: KeyedStream<K, T2>,
+}
+
+/// A keyed interval join with its time bounds and late-data outputs configured.
+pub struct KeyedIntervalJoinBuilder<K, T1, T2> {
+    first: KeyedStream<K, T1>,
+    second: KeyedStream<K, T2>,
+    lower_bound_ms: i64,
+    upper_bound_ms: i64,
+    lower_bound_inclusive: bool,
+    upper_bound_inclusive: bool,
+    left_late_data_tag: Option<String>,
+    right_late_data_tag: Option<String>,
+}
+
+/// An invalid keyed interval join configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntervalJoinError {
+    /// The lower time bound is greater than the upper time bound.
+    LowerBoundAfterUpperBound {
+        /// Configured lower bound in milliseconds.
+        lower_bound_ms: i64,
+        /// Configured upper bound in milliseconds.
+        upper_bound_ms: i64,
+    },
+}
+
+impl fmt::Display for IntervalJoinError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LowerBoundAfterUpperBound {
+                lower_bound_ms,
+                upper_bound_ms,
+            } => write!(
+                formatter,
+                "interval join lower bound {lower_bound_ms}ms is greater than upper bound {upper_bound_ms}ms"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IntervalJoinError {}
+
+impl<K, T> KeyedStream<K, T>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    /// Starts an event-time interval join with another stream keyed the same way.
+    ///
+    /// Both streams must belong to the same execution environment and use the
+    /// same key type. Use [`KeyedIntervalJoin::between`] to configure the
+    /// inclusive time bounds.
+    pub fn interval_join<T2>(
+        &self,
+        other: &KeyedStream<K, T2>,
+    ) -> Result<KeyedIntervalJoin<K, T, T2>, StreamBuildError>
+    where
+        T2: Send + Sync + 'static,
+    {
+        self.stream.connect(&other.stream)?;
+        Ok(KeyedIntervalJoin {
+            first: self.clone(),
+            second: other.clone(),
+        })
+    }
+}
+
+impl<K, T1, T2> KeyedIntervalJoin<K, T1, T2>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T1: Send + Sync + 'static,
+    T2: Send + Sync + 'static,
+{
+    /// Sets signed millisecond bounds for matching right timestamps.
+    ///
+    /// A right record matches a left record at timestamp `t` when its
+    /// timestamp is within `[t + lower_bound_ms, t + upper_bound_ms]`.
+    /// Both bounds are inclusive unless the corresponding builder method
+    /// makes one exclusive.
+    pub fn between(
+        self,
+        lower_bound_ms: i64,
+        upper_bound_ms: i64,
+    ) -> Result<KeyedIntervalJoinBuilder<K, T1, T2>, IntervalJoinError> {
+        if lower_bound_ms > upper_bound_ms {
+            return Err(IntervalJoinError::LowerBoundAfterUpperBound {
+                lower_bound_ms,
+                upper_bound_ms,
+            });
+        }
+        Ok(KeyedIntervalJoinBuilder {
+            first: self.first,
+            second: self.second,
+            lower_bound_ms,
+            upper_bound_ms,
+            lower_bound_inclusive: true,
+            upper_bound_inclusive: true,
+            left_late_data_tag: None,
+            right_late_data_tag: None,
+        })
+    }
+}
+
+impl<K, T1, T2> KeyedIntervalJoinBuilder<K, T1, T2>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T1: Send + Sync + 'static,
+    T2: Send + Sync + 'static,
+{
+    /// Excludes records exactly on the lower time bound.
+    pub fn lower_bound_exclusive(mut self) -> Self {
+        self.lower_bound_inclusive = false;
+        self
+    }
+
+    /// Excludes records exactly on the upper time bound.
+    pub fn upper_bound_exclusive(mut self) -> Self {
+        self.upper_bound_inclusive = false;
+        self
+    }
+
+    /// Sends late records from the left input to `output_tag`.
+    pub fn left_late_data_output(mut self, output_tag: &OutputTag<T1>) -> Self {
+        self.left_late_data_tag = Some(output_tag.id().to_owned());
+        self
+    }
+
+    /// Sends late records from the right input to `output_tag`.
+    pub fn right_late_data_output(mut self, output_tag: &OutputTag<T2>) -> Self {
+        self.right_late_data_tag = Some(output_tag.id().to_owned());
+        self
+    }
+
+    /// Joins matching pairs and returns zero or more output values per pair.
+    ///
+    /// Each output record receives the greater timestamp from its input pair.
+    /// The function and interval buffers are local to one execution.
+    pub fn process<U, Factory, Function>(self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: IntervalJoinFunction<T1, T2, U>,
+    {
+        let factory = Arc::new(factory);
+        let lower_bound_ms = self.lower_bound_ms;
+        let upper_bound_ms = self.upper_bound_ms;
+        let lower_bound_inclusive = self.lower_bound_inclusive;
+        let upper_bound_inclusive = self.upper_bound_inclusive;
+        let left_late_data_tag = self.left_late_data_tag;
+        let right_late_data_tag = self.right_late_data_tag;
+        let registered_left_late_data_tag = left_late_data_tag.clone();
+        let registered_right_late_data_tag = right_late_data_tag.clone();
+        let process: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(IntervalJoinOperator::<K, T1, T2, U, Function>::new(
+                factory(),
+                lower_bound_ms,
+                upper_bound_ms,
+                lower_bound_inclusive,
+                upper_bound_inclusive,
+                left_late_data_tag.clone(),
+                right_late_data_tag.clone(),
+            ))
+        });
+        let first_stream = &self.first.stream;
+        let second_stream = &self.second.stream;
+        let node_id = {
+            let mut graph = first_stream.environment.lock_graph();
+            let node_id = graph.add_interval_join::<KeyedValue<K, T1>, KeyedValue<K, T2>, U>(
+                first_stream.node_id,
+                second_stream.node_id,
+                type_name::<KeyedValue<K, T1>>(),
+                type_name::<KeyedValue<K, T2>>(),
+                process,
+            );
+            if let Some(tag_id) = registered_left_late_data_tag {
+                graph.register_side_output::<T1>(node_id, tag_id);
+            }
+            if let Some(tag_id) = registered_right_late_data_tag {
+                graph.register_side_output::<T2>(node_id, tag_id);
+            }
+            node_id
+        };
+        first_stream.stream_for_node(node_id)
+    }
+}
