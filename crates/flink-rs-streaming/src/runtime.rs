@@ -169,7 +169,7 @@ fn dispatch_bounded_operator(
         Operator::SideOutput(tag_id) => {
             OperatorOutput::main(side_output_events(node, input_outputs[0], tag_id)?)
         }
-        Operator::Union => OperatorOutput::main(run_union(node, &input_outputs)?),
+        Operator::Union => OperatorOutput::main(run_union(node, input_outputs)?),
         Operator::Sink {
             open,
             invoke,
