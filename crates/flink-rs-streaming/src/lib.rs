@@ -9,10 +9,10 @@ mod runtime;
 mod stream;
 
 pub use flink_rs_core::{
-    LatencyMarker, RecordAttributes, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
-    StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
-    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WatermarkValveError, WindowError,
-    WindowStagger,
+    GlobalWindow, LatencyMarker, RecordAttributes, SlidingEventTimeWindows,
+    SlidingProcessingTimeWindows, StreamElement, StreamRecord, TimeWindow,
+    TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark, WatermarkStatus,
+    WatermarkValveError, Window, WindowError, WindowStagger,
 };
 pub use graph::{
     ExecutionPlan, GraphValidationError, StreamEdge, StreamGraph, StreamNode, StreamNodeId,

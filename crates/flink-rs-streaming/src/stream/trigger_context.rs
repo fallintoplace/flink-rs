@@ -3,9 +3,14 @@
 
 use super::*;
 
-impl TriggerContext<'_> {
-    /// Returns the window currently being evaluated.
-    pub const fn window(&self) -> TimeWindow {
+impl<W: Window> TriggerContext<'_, W> {
+    /// Returns a clone of the window currently being evaluated.
+    pub fn window(&self) -> W {
+        self.window.clone()
+    }
+
+    /// Borrows the window currently being evaluated.
+    pub const fn window_ref(&self) -> &W {
         self.window
     }
 
@@ -20,6 +25,10 @@ impl TriggerContext<'_> {
     }
 
     /// Registers a callback when a watermark at or beyond `timestamp` is processed.
+    ///
+    /// Pending registrations at the same timestamp are deduplicated. A timer
+    /// is removed before its callback, so registering it again from a callback
+    /// can fire it again during the same watermark advance.
     pub fn register_event_time_timer(&mut self, timestamp: i64) {
         self.state.event_time_timers.insert(timestamp);
     }
@@ -30,7 +39,11 @@ impl TriggerContext<'_> {
     }
 
     /// Registers a callback when processing time reaches or passes `timestamp`
-    /// at a bounded-input checkpoint.
+    /// at an input checkpoint or during a polling-source wait.
+    ///
+    /// Pending registrations at the same timestamp are deduplicated. A timer
+    /// is removed before its callback, so registering it again from a callback
+    /// can fire it again during the same processing-time advance.
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
         if self.state.processing_time_timers.insert(timestamp) {
             self.processing_time_timer_index.register(timestamp);
@@ -82,9 +95,9 @@ impl TriggerContext<'_> {
     ///
     /// Call this from [`WindowTrigger::on_merge`]. Values are folded in window
     /// order after any value already stored for the resulting window. If no
-    /// target value exists, the first source value seeds the result. State that
-    /// has not been read with this method is discarded when old windows are
-    /// cleared.
+    /// target value exists, the first source value seeds the result. Merged
+    /// values are removed from their source namespaces. Other named state
+    /// stays in its source namespace unless [`WindowTrigger::clear`] removes it.
     pub fn merge_state<T, F>(&mut self, name: &str, mut merge: F) -> Result<(), TriggerStateError>
     where
         T: Any + Default + Send + Sync + 'static,
@@ -107,7 +120,7 @@ impl TriggerContext<'_> {
             })
             .transpose()?;
 
-        for (_, merge_state) in merge_states {
+        for (_, merge_state, _) in merge_states {
             let Some(next) = merge_state.user_state.remove(name) else {
                 continue;
             };
