@@ -1247,9 +1247,9 @@ mod window_timer_tests {
         DefaultEventTimeTrigger, DefaultProcessingTimeTrigger, DueEventTimeTimers,
         ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
         WindowAccumulator, WindowCleanupConfig, WindowMergeContext, WindowNamespaces,
-        WindowOperation, WindowReducer, WindowTimeDomain, WindowTimerContext, WindowTrigger,
-        WindowTriggerState, fire_due_processing_time_timers_with_index, fire_due_window_timers,
-        fire_due_window_timers_with_index, merge_trigger_states,
+        WindowOperation, WindowReducer, WindowTimeDomain, WindowTimerContext, WindowTimerSet,
+        WindowTrigger, WindowTriggerState, fire_due_processing_time_timers_with_index,
+        fire_due_window_timers, fire_due_window_timers_with_index, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
     use flink_rs_core::{TimeWindow, Window};
@@ -1257,6 +1257,67 @@ mod window_timer_tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn window_timer_set_keeps_single_timer_inline_and_deduplicates() {
+        let mut timers = WindowTimerSet::default();
+
+        assert!(timers.is_empty());
+        assert!(timers.insert(12));
+        assert!(!timers.insert(12));
+        assert_eq!(timers.minimum, Some(12));
+        assert!(timers.additional.is_empty());
+        assert_eq!(timers.iter().copied().collect::<Vec<_>>(), [12]);
+    }
+
+    #[test]
+    fn window_timer_set_orders_multiple_timers_and_promotes_after_removal() {
+        let mut timers = WindowTimerSet::default();
+
+        for (timestamp, expected) in [
+            (i64::MAX, true),
+            (10, true),
+            (i64::MIN, true),
+            (20, true),
+            (10, false),
+        ] {
+            assert_eq!(timers.insert(timestamp), expected);
+        }
+        assert_eq!(
+            timers.iter().copied().collect::<Vec<_>>(),
+            [i64::MIN, 10, 20, i64::MAX]
+        );
+        assert!(!timers.insert(i64::MAX));
+        assert!(timers.remove(&i64::MIN));
+        assert_eq!(timers.minimum, Some(10));
+        assert_eq!(
+            timers.iter().copied().collect::<Vec<_>>(),
+            [10, 20, i64::MAX]
+        );
+        assert!(timers.remove(&20));
+        assert!(!timers.remove(&0));
+        assert!(timers.insert(0));
+        assert_eq!(
+            timers.iter().copied().collect::<Vec<_>>(),
+            [0, 10, i64::MAX]
+        );
+    }
+
+    #[test]
+    fn window_timer_set_insert_and_remove_last_timer_restore_empty_state() {
+        let mut timers = WindowTimerSet::default();
+        for timestamp in [3, 1, 2, 1] {
+            timers.insert(timestamp);
+        }
+
+        assert_eq!(timers.iter().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(timers.contains(&2));
+        assert!(timers.remove(&1));
+        assert!(timers.remove(&2));
+        assert!(timers.remove(&3));
+        assert!(timers.is_empty());
+        assert!(timers.iter().next().is_none());
+    }
 
     #[test]
     fn completed_event_time_timers_release_owned_keys_and_allow_rearming() {
@@ -1409,7 +1470,9 @@ mod window_timer_tests {
             (first_window, WindowTriggerState::default(), 0),
             (second_window, WindowTriggerState::default(), 1),
         ];
-        source_states[0].1.processing_time_timers.extend([10, 20]);
+        for timestamp in [10, 20] {
+            source_states[0].1.processing_time_timers.insert(timestamp);
+        }
         source_states[1].1.processing_time_timers.insert(10);
 
         let mut timer_index = ProcessingTimeTimerIndex::default();
@@ -1437,7 +1500,11 @@ mod window_timer_tests {
         .unwrap_or_else(|error| panic!("merge failed: {}", error.message));
 
         assert_eq!(
-            merged_state.processing_time_timers,
+            merged_state
+                .processing_time_timers
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from([10, 30])
         );
         assert_eq!(
@@ -1445,7 +1512,12 @@ mod window_timer_tests {
             BTreeMap::from([(10, 1), (20, 1), (30, 1)])
         );
         assert_eq!(
-            source_states[0].1.processing_time_timers,
+            source_states[0]
+                .1
+                .processing_time_timers
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
             BTreeSet::from([20])
         );
         assert!(source_states[1].1.is_empty());
@@ -1485,9 +1557,9 @@ mod window_timer_tests {
 
     fn accumulator(insertion_order: usize, timers: &[i64]) -> WindowAccumulator<Arc<i32>> {
         let mut trigger_state = WindowTriggerState::default();
-        trigger_state
-            .processing_time_timers
-            .extend(timers.iter().copied());
+        for timestamp in timers {
+            trigger_state.processing_time_timers.insert(*timestamp);
+        }
         WindowAccumulator {
             value: Some(Arc::new(1)),
             insertion_order,
@@ -4040,10 +4112,56 @@ impl TriggerResult {
     }
 }
 
+// Keep the common single timer inline and the remaining timestamps sorted.
+#[derive(Default)]
+struct WindowTimerSet {
+    minimum: Option<i64>,
+    additional: BTreeSet<i64>,
+}
+
+impl WindowTimerSet {
+    fn insert(&mut self, timestamp: i64) -> bool {
+        match self.minimum {
+            Some(minimum) if timestamp == minimum => false,
+            Some(minimum) if timestamp < minimum => {
+                self.additional.insert(minimum);
+                self.minimum = Some(timestamp);
+                true
+            }
+            Some(_) => self.additional.insert(timestamp),
+            None => {
+                self.minimum = Some(timestamp);
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, timestamp: &i64) -> bool {
+        if self.minimum == Some(*timestamp) {
+            self.minimum = self.additional.pop_first();
+            true
+        } else {
+            self.additional.remove(timestamp)
+        }
+    }
+
+    fn contains(&self, timestamp: &i64) -> bool {
+        self.minimum == Some(*timestamp) || self.additional.contains(timestamp)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.minimum.is_none()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &i64> {
+        self.minimum.iter().chain(self.additional.iter())
+    }
+}
+
 #[derive(Default)]
 struct WindowTriggerState {
-    event_time_timers: BTreeSet<i64>,
-    processing_time_timers: BTreeSet<i64>,
+    event_time_timers: WindowTimerSet,
+    processing_time_timers: WindowTimerSet,
     user_state: HashMap<String, Box<dyn Any + Send + Sync>>,
 }
 
@@ -4877,7 +4995,7 @@ where
 {
     let mut due_timers = DueEventTimeTimers::default();
     for ((key, window), accumulator) in state.iter() {
-        for timestamp in &accumulator.trigger_state.event_time_timers {
+        for timestamp in accumulator.trigger_state.event_time_timers.iter() {
             if *timestamp <= timer_context.current_watermark {
                 due_timers.enqueue(key, window.clone(), *timestamp, accumulator.insertion_order);
             }
@@ -4955,7 +5073,7 @@ where
                 remove_window_from_index(windows_by_key, &key, &window);
             }
         }
-        for timestamp in &accumulator.trigger_state.event_time_timers {
+        for timestamp in accumulator.trigger_state.event_time_timers.iter() {
             if *timestamp <= timer_context.current_watermark {
                 due_timers.enqueue(
                     &key,
@@ -5008,7 +5126,7 @@ where
 
         let mut due = Vec::new();
         for ((key, window), accumulator) in state.iter() {
-            for timestamp in &accumulator.trigger_state.processing_time_timers {
+            for timestamp in accumulator.trigger_state.processing_time_timers.iter() {
                 if *timestamp <= timer_context.current_processing_time {
                     due.push((
                         *timestamp,
