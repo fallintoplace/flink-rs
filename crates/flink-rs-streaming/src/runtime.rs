@@ -20,169 +20,8 @@ use crate::graph::{
 use crate::stream::finish_bounded_source;
 use crate::{ExecutionPlan, GraphValidationError};
 
-/// The lifecycle stage in which a local operator failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OperatorStage {
-    /// The operator's open callback failed.
-    Open,
-    /// The operator failed while processing a source or record.
-    Process,
-    /// The operator's close callback failed.
-    Close,
-}
-
-impl fmt::Display for OperatorStage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Open => write!(formatter, "open"),
-            Self::Process => write!(formatter, "process"),
-            Self::Close => write!(formatter, "close"),
-        }
-    }
-}
-
-/// An error encountered while validating or executing a stream graph.
-#[derive(Debug)]
-pub enum ExecutionError {
-    /// The environment's graph could not be translated into a valid plan.
-    InvalidGraph(GraphValidationError),
-    /// Another execution using this environment is already running.
-    ExecutionAlreadyRunning,
-    /// The environment's execution guard was poisoned by a panic.
-    ExecutionLockPoisoned,
-    /// An operator returned an error or panicked during execution.
-    OperatorFailed {
-        /// The failed operator's graph node.
-        node_id: StreamNodeId,
-        /// The operator's display name.
-        operator: String,
-        /// The lifecycle stage in which the failure occurred.
-        stage: OperatorStage,
-        /// The zero-based record index, if the failure occurred for a record.
-        record_index: Option<usize>,
-        /// The operator error or panic message.
-        message: String,
-    },
-    /// Multiple failures encountered during execution or sink cleanup.
-    MultipleFailures {
-        /// The execution failure, or first cleanup failure if execution succeeded.
-        primary: Box<ExecutionError>,
-        /// Other execution or cleanup failures encountered after the primary failure.
-        additional: Vec<ExecutionError>,
-    },
-    /// A validated operator's upstream output was missing during execution.
-    MissingInput {
-        /// The node whose input could not be found.
-        node_id: StreamNodeId,
-        /// The missing upstream node.
-        input_id: StreamNodeId,
-    },
-    /// The number of records entering an operator exceeds `usize`.
-    RecordCountOverflow {
-        /// The node whose input count overflowed.
-        node_id: StreamNodeId,
-    },
-    /// A multi-input watermark valve rejected an input event.
-    WatermarkValveFailed {
-        /// The union node whose input was rejected.
-        node_id: StreamNodeId,
-        /// The valve error.
-        message: String,
-    },
-    /// A source graph uses a shape unsupported by the incremental executor.
-    UnsupportedPollingGraph {
-        /// The reason incremental execution cannot run this graph.
-        reason: &'static str,
-    },
-}
-
-impl fmt::Display for ExecutionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidGraph(error) => write!(formatter, "invalid stream graph: {error}"),
-            Self::ExecutionAlreadyRunning => {
-                write!(
-                    formatter,
-                    "this execution environment is already running a job"
-                )
-            }
-            Self::ExecutionLockPoisoned => {
-                write!(formatter, "the execution environment lock is poisoned")
-            }
-            Self::OperatorFailed {
-                node_id,
-                operator,
-                stage,
-                record_index,
-                message,
-            } => {
-                write!(formatter, "{operator} node {node_id} failed during {stage}")?;
-                if let Some(record_index) = record_index {
-                    write!(formatter, " for record {record_index}")?;
-                }
-                write!(formatter, ": {message}")
-            }
-            Self::MultipleFailures {
-                primary,
-                additional,
-            } => {
-                write!(formatter, "{primary}")?;
-                if additional.is_empty() {
-                    return Ok(());
-                }
-                write!(formatter, "; additional failures: ")?;
-                for (index, error) in additional.iter().enumerate() {
-                    if index > 0 {
-                        write!(formatter, "; ")?;
-                    }
-                    write!(formatter, "{error}")?;
-                }
-                Ok(())
-            }
-            Self::MissingInput { node_id, input_id } => write!(
-                formatter,
-                "node {node_id} is missing output from upstream node {input_id}"
-            ),
-            Self::RecordCountOverflow { node_id } => {
-                write!(formatter, "input record count overflowed at node {node_id}")
-            }
-            Self::WatermarkValveFailed { node_id, message } => {
-                write!(
-                    formatter,
-                    "watermark valve at node {node_id} failed: {message}"
-                )
-            }
-            Self::UnsupportedPollingGraph { reason } => {
-                write!(
-                    formatter,
-                    "source graph is unsupported by this executor: {reason}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for ExecutionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidGraph(error) => Some(error),
-            Self::MultipleFailures { primary, .. } => Some(primary.as_ref()),
-            Self::ExecutionAlreadyRunning
-            | Self::ExecutionLockPoisoned
-            | Self::OperatorFailed { .. }
-            | Self::MissingInput { .. }
-            | Self::RecordCountOverflow { .. }
-            | Self::WatermarkValveFailed { .. }
-            | Self::UnsupportedPollingGraph { .. } => None,
-        }
-    }
-}
-
-impl From<GraphValidationError> for ExecutionError {
-    fn from(error: GraphValidationError) -> Self {
-        Self::InvalidGraph(error)
-    }
-}
+mod errors;
+pub use errors::{ExecutionError, OperatorStage};
 
 /// Counts records entering and leaving one operator during a job execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -270,6 +109,24 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
     })
 }
 
+fn bounded_records_in(
+    node: &OperatorNode,
+    inputs: &[&OperatorOutput],
+) -> Result<usize, ExecutionError> {
+    if let Operator::SideOutput(tag_id) = &node.operator {
+        Ok(record_count(&side_output_events(node, inputs[0], tag_id)?))
+    } else {
+        inputs
+            .iter()
+            .try_fold(0usize, |total, output| {
+                total.checked_add(record_count(&output.main))
+            })
+            .ok_or(ExecutionError::RecordCountOverflow {
+                node_id: node.descriptor.id,
+            })
+    }
+}
+
 fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
     let ExecutableGraph { plan, nodes } = graph;
     let mut outputs = HashMap::<StreamNodeId, OperatorOutput>::with_capacity(nodes.len());
@@ -289,16 +146,7 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let records_in = if let Operator::SideOutput(tag_id) = &node.operator {
-            record_count(&side_output_events(input_outputs[0], tag_id))
-        } else {
-            input_outputs
-                .iter()
-                .try_fold(0usize, |total, output| {
-                    total.checked_add(record_count(&output.main))
-                })
-                .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?
-        };
+        let records_in = bounded_records_in(node, &input_outputs)?;
 
         let output = match &node.operator {
             Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
@@ -337,7 +185,7 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
                 run_incremental_batch(node, &input_outputs[0].main, reducer)?
             }
             Operator::SideOutput(tag_id) => {
-                OperatorOutput::main(side_output_events(input_outputs[0], tag_id))
+                OperatorOutput::main(side_output_events(node, input_outputs[0], tag_id)?)
             }
             Operator::Union => OperatorOutput::main(run_union(node, &input_outputs)?),
             Operator::Sink {
@@ -483,6 +331,36 @@ struct PollingTimerSnapshot {
 
 type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
 
+fn build_incremental_source(
+    node: &OperatorNode,
+) -> Result<Option<IncrementalSource>, ExecutionError> {
+    let source = match &node.operator {
+        Operator::Source(factory) => Some(IncrementalSource::Bounded {
+            events: run_source(node, factory)?,
+            next_event: 0,
+        }),
+        Operator::IteratorSource(factory) => {
+            let events = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            Some(IncrementalSource::Iterator {
+                events,
+                emitted_final_watermark: false,
+            })
+        }
+        Operator::PollingSource(factory) => {
+            let factory = Arc::clone(factory);
+            let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            Some(IncrementalSource::Polling(source))
+        }
+        Operator::RichBoundedSource(factory) => {
+            let factory = Arc::clone(factory);
+            let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            Some(IncrementalSource::RichBounded(source))
+        }
+        _ => None,
+    };
+    Ok(source)
+}
+
 /// Runs bounded and polling inputs through the event-at-a-time executor.
 fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
     execute_incremental_graph_with_dispatch(graph, true)
@@ -519,30 +397,7 @@ fn execute_incremental_graph_with_dispatch(
     let setup = (|| {
         for (order_index, node_id) in order.iter().enumerate() {
             let node = graph.nodes.get(node_id).expect("validated graph node");
-            let source = match &node.operator {
-                Operator::Source(factory) => Some(IncrementalSource::Bounded {
-                    events: run_source(node, factory)?,
-                    next_event: 0,
-                }),
-                Operator::IteratorSource(factory) => {
-                    let events = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::Iterator {
-                        events,
-                        emitted_final_watermark: false,
-                    })
-                }
-                Operator::PollingSource(factory) => {
-                    let factory = Arc::clone(factory);
-                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::Polling(source))
-                }
-                Operator::RichBoundedSource(factory) => {
-                    let factory = Arc::clone(factory);
-                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::RichBounded(source))
-                }
-                _ => None,
-            };
+            let source = build_incremental_source(node)?;
             if let Some(source) = source {
                 sources.push(IncrementalSourceState {
                     node_id: *node_id,
@@ -628,13 +483,7 @@ fn execute_incremental_graph_with_dispatch(
             };
             let (source_index, result, waited) = if sources.len() == 1 {
                 let source = &mut sources[0];
-                let node = graph
-                    .nodes
-                    .get(&source.node_id)
-                    .expect("validated incremental source node");
-                let result = callback(node, OperatorStage::Process, None, || {
-                    source.source.poll_next(max_wait)
-                })?;
+                let result = poll_incremental_source(source, &graph.nodes, max_wait)?;
                 (0, result, max_wait)
             } else {
                 poll_multi_source(&mut sources, &graph.nodes, max_wait, &mut next_source_index)?
@@ -790,7 +639,16 @@ fn execute_incremental_graph_with_dispatch(
         close_incremental_operators(&opened_operators, &mut operators, &graph.nodes),
     );
     let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
-    let metrics = order
+    let metrics = incremental_metrics(&order, &counters);
+
+    Ok(ExecutionReport {
+        plan: graph.plan,
+        node_metrics: metrics,
+    })
+}
+
+fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> Vec<NodeMetrics> {
+    order
         .iter()
         .map(|node_id| {
             let counters = counters.get(node_id).copied().unwrap_or_default();
@@ -801,12 +659,7 @@ fn execute_incremental_graph_with_dispatch(
                 late_records_dropped: counters.late_records_dropped,
             }
         })
-        .collect();
-
-    Ok(ExecutionReport {
-        plan: graph.plan,
-        node_metrics: metrics,
-    })
+        .collect()
 }
 
 fn close_sources(
@@ -1064,6 +917,19 @@ fn unsupported_incremental_graph() -> ExecutionError {
     }
 }
 
+fn poll_incremental_source(
+    source: &mut IncrementalSourceState,
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+    max_wait: Option<Duration>,
+) -> Result<RuntimeSourcePoll, ExecutionError> {
+    let node = nodes
+        .get(&source.node_id)
+        .expect("validated incremental source node");
+    callback(node, OperatorStage::Process, None, || {
+        source.source.poll_next(max_wait)
+    })
+}
+
 fn poll_multi_source(
     sources: &mut [IncrementalSourceState],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
@@ -1076,12 +942,7 @@ fn poll_multi_source(
             continue;
         }
         let source = &mut sources[source_index];
-        let node = nodes
-            .get(&source.node_id)
-            .expect("validated incremental source node");
-        let result = callback(node, OperatorStage::Process, None, || {
-            source.source.poll_next(Some(Duration::ZERO))
-        })?;
+        let result = poll_incremental_source(source, nodes, Some(Duration::ZERO))?;
         if matches!(result, RuntimeSourcePoll::Pending) {
             continue;
         }
@@ -1097,14 +958,13 @@ fn poll_multi_source(
         .unwrap_or(MULTI_SOURCE_POLL_INTERVAL)
         .min(MULTI_SOURCE_POLL_INTERVAL);
     let source = &mut sources[source_index];
-    let node = nodes
-        .get(&source.node_id)
-        .expect("validated incremental source node");
-    let result = callback(node, OperatorStage::Process, None, || {
-        source.source.poll_next(Some(wait))
-    })?;
+    let result = poll_incremental_source(source, nodes, Some(wait))?;
     *next_source_index = (source_index + 1) % sources.len();
     Ok((source_index, result, Some(wait)))
+}
+
+fn repeats_due_processing_timer(previous: Option<i64>, next: Option<i64>, now: i64) -> bool {
+    previous.is_some_and(|deadline| deadline <= now) && next.is_some_and(|deadline| deadline <= now)
 }
 
 fn prepare_polling_source_wait(
@@ -1137,9 +997,7 @@ fn prepare_polling_source_wait(
         let operator = operators.get(node_id).expect("stateful graph node");
         let current_time = operator.current_processing_time();
         let next_deadline = operator.next_processing_time_timer();
-        if previous_deadline.is_some_and(|deadline| deadline <= current_time)
-            && next_deadline.is_some_and(|deadline| deadline <= current_time)
-        {
+        if repeats_due_processing_timer(previous_deadline, next_deadline, current_time) {
             return Err(operator_failure(
                 node,
                 None,
@@ -1202,11 +1060,7 @@ fn process_polling_source_wait(
                     "processing-time clock did not advance during the requested source wait",
                 ));
             }
-            if snapshot
-                .next_deadline
-                .is_some_and(|deadline| deadline <= current_time)
-                && next_deadline.is_some_and(|deadline| deadline <= current_time)
-            {
+            if repeats_due_processing_timer(snapshot.next_deadline, next_deadline, current_time) {
                 return Err(operator_failure(
                     node,
                     None,
@@ -1247,7 +1101,7 @@ fn process_incremental_output(
         }
         let parent_output = parent_outputs[0].1;
         let events = match &node.operator {
-            Operator::SideOutput(tag_id) => side_output_events(parent_output, tag_id),
+            Operator::SideOutput(tag_id) => side_output_events(node, parent_output, tag_id)?,
             Operator::Union => Vec::new(),
             _ => parent_output.main.clone(),
         };
@@ -1460,7 +1314,11 @@ fn process_linear_single_event(
         let node = nodes[index];
         let is_record = matches!(event, RuntimeEvent::Record(_));
         let record_index = if is_record {
-            Some(add_incremental_records_in(counters, *node_id, 1)?)
+            Some(if matches!(&node.operator, Operator::Map(_)) {
+                add_incremental_mapped_record(counters, *node_id)?
+            } else {
+                add_incremental_records_in(counters, *node_id, 1)?
+            })
         } else {
             None
         };
@@ -1476,7 +1334,6 @@ fn process_linear_single_event(
                     }
                     event => event,
                 };
-                add_incremental_single_event_output(*node_id, &event, counters)?;
             }
             Operator::Filter(predicate) => {
                 if let RuntimeEvent::Record(record) = &event {
@@ -1542,6 +1399,25 @@ fn add_incremental_single_event_output(
     Ok(())
 }
 
+fn add_incremental_mapped_record(
+    counters: &mut ExecutionCounters,
+    node_id: StreamNodeId,
+) -> Result<usize, ExecutionError> {
+    // Maps are one-to-one, and a failed map returns no execution report.
+    let metrics = counters.entry(node_id).or_default();
+    let record_index = metrics.records_in;
+    let records_in = record_index
+        .checked_add(1)
+        .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
+    let records_out = metrics
+        .records_out
+        .checked_add(1)
+        .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
+    metrics.records_in = records_in;
+    metrics.records_out = records_out;
+    Ok(record_index)
+}
+
 /// Dispatches through a single-parent chain without building a node-output map
 /// or cloning the incoming event vector at every operator.
 fn process_linear_incremental_output(
@@ -1593,8 +1469,8 @@ fn process_linear_incremental_output(
                 output
             }
             Operator::SideOutput(tag_id) => {
-                let output = OperatorOutput::main(side_output_events(&input, tag_id));
-                add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                let output = OperatorOutput::main(side_output_events(node, &input, tag_id)?);
+                add_incremental_records_in(counters, *node_id, record_count(&output.main))?;
                 output
             }
             Operator::Sink { invoke, .. } => {
@@ -1631,10 +1507,14 @@ fn add_incremental_output_metrics(
     output: &OperatorOutput,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
+    let records_out = record_count(&output.main);
+    if records_out == 0 && output.late_records_dropped == 0 {
+        return Ok(());
+    }
     let metrics = counters.entry(node_id).or_default();
     metrics.records_out = metrics
         .records_out
-        .checked_add(record_count(&output.main))
+        .checked_add(records_out)
         .ok_or(ExecutionError::RecordCountOverflow { node_id })?;
     metrics.late_records_dropped = metrics
         .late_records_dropped
@@ -1958,15 +1838,34 @@ fn append_operator_output(target: &mut OperatorOutput, mut next: OperatorOutput)
     }
 }
 
-fn side_output_events(input: &OperatorOutput, tag_id: &str) -> Vec<RuntimeEvent> {
-    input.side_outputs.get(tag_id).cloned().unwrap_or_else(|| {
+fn side_output_events(
+    node: &OperatorNode,
+    input: &OperatorOutput,
+    tag_id: &str,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let events = input.side_outputs.get(tag_id).cloned().unwrap_or_else(|| {
         input
             .main
             .iter()
             .filter(|event| !matches!(event, RuntimeEvent::Record(_)))
             .cloned()
             .collect()
-    })
+    });
+    for event in &events {
+        if let RuntimeEvent::Record(record) = event {
+            if Some(record.value.as_ref().type_id()) != node.output_type_id {
+                return Err(operator_failure(
+                    node,
+                    None,
+                    format!(
+                        "side output `{tag_id}` value does not match {}",
+                        node.descriptor.output_type.unwrap_or("unknown")
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(events)
 }
 
 fn run_sink(
@@ -2152,279 +2051,7 @@ impl RecordAttributesCombiner {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        RecordAttributesCombiner, execute_incremental_graph_with_dispatch, incremental_graph_order,
-        is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
-    };
-    use crate::graph::{
-        ExecutableGraph, GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord,
-        SharedValue,
-    };
-    use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus};
-    use std::sync::{Arc, Mutex};
-
-    type CollectedRecords = Arc<Mutex<Vec<(i32, Option<i64>)>>>;
-
-    fn linear_map_graph(collected: CollectedRecords) -> ExecutableGraph {
-        let mut builder = GraphBuilder::new();
-        let events = vec![
-            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(3), Some(10))),
-            RuntimeEvent::Watermark(Watermark::new(10)),
-            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(8), Some(20))),
-            RuntimeEvent::Watermark(Watermark::MAX),
-        ];
-        let source = builder.add_source::<i32>("source", Arc::new(move || Ok(events.clone())));
-        let mapped = builder.add_map::<i32, i32>(
-            source,
-            Arc::new(|record| {
-                let value = record.value.downcast_ref::<i32>().unwrap();
-                Ok(Arc::new(value + 1) as SharedValue)
-            }),
-        );
-        builder.add_sink::<i32>(
-            mapped,
-            Arc::new(|| Ok(())),
-            Arc::new(move |record| {
-                let value = *record.value.downcast_ref::<i32>().unwrap();
-                collected.lock().unwrap().push((value, record.timestamp));
-                Ok(())
-            }),
-            Arc::new(|| Ok(())),
-        );
-        builder.executable_graph().unwrap()
-    }
-
-    #[test]
-    fn linear_dispatch_matches_general_dispatch_for_records_and_control_events() {
-        let general_records = Arc::new(Mutex::new(Vec::new()));
-        let general_graph = linear_map_graph(Arc::clone(&general_records));
-        let order = incremental_graph_order(&general_graph).unwrap();
-        assert!(is_single_source_single_sink_chain(
-            &order,
-            &general_graph.nodes
-        ));
-        let general_report = execute_incremental_graph_with_dispatch(general_graph, false).unwrap();
-
-        let linear_records = Arc::new(Mutex::new(Vec::new()));
-        let linear_graph = linear_map_graph(Arc::clone(&linear_records));
-        let linear_report = execute_incremental_graph_with_dispatch(linear_graph, true).unwrap();
-
-        assert_eq!(linear_report, general_report);
-        assert_eq!(
-            *linear_records.lock().unwrap(),
-            *general_records.lock().unwrap()
-        );
-        assert_eq!(
-            *linear_records.lock().unwrap(),
-            vec![(4, Some(10)), (9, Some(20))]
-        );
-    }
-
-    #[test]
-    fn linear_dispatch_rejects_fanout_graphs() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let mapped =
-            builder.add_map::<i32, i32>(source, Arc::new(|record| Ok(Arc::clone(&record.value))));
-        builder.add_sink::<i32>(
-            mapped,
-            Arc::new(|| Ok(())),
-            Arc::new(|_| Ok(())),
-            Arc::new(|| Ok(())),
-        );
-        builder.add_sink::<i32>(
-            mapped,
-            Arc::new(|| Ok(())),
-            Arc::new(|_| Ok(())),
-            Arc::new(|| Ok(())),
-        );
-        let graph = builder.executable_graph().unwrap();
-        let order = incremental_graph_order(&graph).unwrap();
-
-        assert!(!is_single_source_single_sink_chain(&order, &graph.nodes));
-    }
-
-    #[test]
-    fn polling_source_events_reactivate_an_idle_source_before_forwarding() {
-        let mut status = WatermarkStatus::Idle;
-        let record = normalize_polling_source_event(
-            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(7), Some(12))),
-            &mut status,
-        );
-
-        assert_eq!(status, WatermarkStatus::Active);
-        assert!(matches!(
-            record.as_slice(),
-            [
-                RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
-                RuntimeEvent::Record(_)
-            ]
-        ));
-
-        let mut status = WatermarkStatus::Idle;
-        let watermark = normalize_polling_source_event(
-            RuntimeEvent::Watermark(Watermark::new(20)),
-            &mut status,
-        );
-
-        assert_eq!(status, WatermarkStatus::Active);
-        assert!(matches!(
-            watermark.as_slice(),
-            [
-                RuntimeEvent::WatermarkStatus(WatermarkStatus::Active),
-                RuntimeEvent::Watermark(value)
-            ] if *value == Watermark::new(20)
-        ));
-    }
-
-    #[test]
-    fn waits_for_all_inputs_before_emitting_false_backlog() {
-        let mut combiner = RecordAttributesCombiner::new(2);
-
-        assert_eq!(
-            combiner.input_record_attributes(0, RecordAttributes::new(false)),
-            None
-        );
-        assert_eq!(
-            combiner.input_record_attributes(1, RecordAttributes::new(false)),
-            Some(RecordAttributes::new(false))
-        );
-    }
-
-    #[test]
-    fn emits_only_backlog_changes_across_active_inputs() {
-        let mut combiner = RecordAttributesCombiner::new(2);
-
-        assert_eq!(
-            combiner.input_record_attributes(0, RecordAttributes::new(true)),
-            Some(RecordAttributes::new(true))
-        );
-        assert_eq!(
-            combiner.input_record_attributes(0, RecordAttributes::new(true)),
-            None
-        );
-        assert_eq!(
-            combiner.input_record_attributes(0, RecordAttributes::new(false)),
-            None
-        );
-        assert_eq!(
-            combiner.input_record_attributes(1, RecordAttributes::new(false)),
-            Some(RecordAttributes::new(false))
-        );
-        assert_eq!(
-            combiner.input_record_attributes(1, RecordAttributes::new(true)),
-            Some(RecordAttributes::new(true))
-        );
-        assert_eq!(
-            combiner.input_record_attributes(0, RecordAttributes::new(true)),
-            None
-        );
-        assert_eq!(
-            combiner.input_record_attributes(1, RecordAttributes::new(false)),
-            None
-        );
-        assert_eq!(
-            combiner.input_record_attributes(0, RecordAttributes::new(false)),
-            Some(RecordAttributes::new(false))
-        );
-    }
-
-    #[test]
-    fn map_preserves_latency_and_record_attribute_events() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let mapped = builder.add_map::<i32, i32>(
-            source,
-            Arc::new(|record| {
-                let value = record.value.downcast_ref::<i32>().unwrap();
-                Ok(Arc::new(value + 1) as SharedValue)
-            }),
-        );
-        builder.add_sink::<i32>(
-            mapped,
-            Arc::new(|| Ok(())),
-            Arc::new(|_| Ok(())),
-            Arc::new(|| Ok(())),
-        );
-        let graph = builder.executable_graph().unwrap();
-        let node = graph.nodes.get(&mapped).unwrap();
-        let Operator::Map(mapper) = &node.operator else {
-            unreachable!();
-        };
-
-        let marker = LatencyMarker::new(123, 456, 7);
-        let attributes = RecordAttributes::new(true);
-        let input = vec![
-            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(4), Some(17))),
-            RuntimeEvent::LatencyMarker(marker),
-            RuntimeEvent::RecordAttributes(attributes),
-            RuntimeEvent::Watermark(Watermark::new(18)),
-            RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle),
-        ];
-
-        let output = run_map(node, &input, mapper).unwrap();
-
-        assert_eq!(output.len(), 5);
-        let RuntimeEvent::Record(record) = &output[0] else {
-            panic!("the first output should be a record");
-        };
-        assert_eq!(*record.value.downcast_ref::<i32>().unwrap(), 5);
-        assert_eq!(record.timestamp, Some(17));
-        assert!(matches!(&output[1], RuntimeEvent::LatencyMarker(value) if *value == marker));
-        assert!(
-            matches!(&output[2], RuntimeEvent::RecordAttributes(value) if *value == attributes)
-        );
-        assert!(
-            matches!(&output[3], RuntimeEvent::Watermark(value) if *value == Watermark::new(18))
-        );
-        assert!(
-            matches!(&output[4], RuntimeEvent::WatermarkStatus(value) if *value == WatermarkStatus::Idle)
-        );
-    }
-
-    #[test]
-    fn union_forwards_latency_markers_and_combines_backlog_attributes() {
-        let mut builder = GraphBuilder::new();
-        let left = builder.add_source::<i32>("left", Arc::new(|| Ok(Vec::new())));
-        let right = builder.add_source::<i32>("right", Arc::new(|| Ok(Vec::new())));
-        let union = builder.add_union::<i32>(vec![left, right]);
-        builder.add_sink::<i32>(
-            union,
-            Arc::new(|| Ok(())),
-            Arc::new(|_| Ok(())),
-            Arc::new(|| Ok(())),
-        );
-        let graph = builder.executable_graph().unwrap();
-        let node = graph.nodes.get(&union).unwrap();
-        let marker = LatencyMarker::new(123, 456, 7);
-        let left_output = OperatorOutput::main(vec![
-            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(1), Some(10))),
-            RuntimeEvent::RecordAttributes(RecordAttributes::new(true)),
-            RuntimeEvent::LatencyMarker(marker),
-            RuntimeEvent::RecordAttributes(RecordAttributes::new(false)),
-        ]);
-        let right_output = OperatorOutput::main(vec![
-            RuntimeEvent::RecordAttributes(RecordAttributes::new(false)),
-            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(2), Some(20))),
-        ]);
-
-        let output = run_union(node, &[&left_output, &right_output]).unwrap();
-
-        assert_eq!(output.len(), 5);
-        let RuntimeEvent::Record(first) = &output[0] else {
-            panic!("the first output should be a record");
-        };
-        assert_eq!(*first.value.downcast_ref::<i32>().unwrap(), 1);
-        assert!(matches!(&output[1], RuntimeEvent::RecordAttributes(value) if value.is_backlog()));
-        let RuntimeEvent::Record(second) = &output[2] else {
-            panic!("the third output should be a record");
-        };
-        assert_eq!(*second.value.downcast_ref::<i32>().unwrap(), 2);
-        assert!(matches!(&output[3], RuntimeEvent::LatencyMarker(value) if *value == marker));
-        assert!(matches!(&output[4], RuntimeEvent::RecordAttributes(value) if !value.is_backlog()));
-    }
-}
+mod tests;
 
 #[derive(Default)]
 struct CollectedWatermarks(Vec<RuntimeEvent>);
