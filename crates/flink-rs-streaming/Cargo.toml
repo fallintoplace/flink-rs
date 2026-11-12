@@ -9,4 +9,5 @@ readme = "../../README.md"
 repository = "https://github.com/fallintoplace/flink-rs"
 
 [dependencies]
+ahash = "0.8.12"
 flink-rs-core = { path = "../flink-rs-core", version = "0.1.0" }

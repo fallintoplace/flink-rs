@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Monotonic inactivity tracking for event-time watermark generators.
+//! Tracks activity intervals for idle-source detection.
 
 use std::time::{Duration, Instant};
 
@@ -40,4 +40,3 @@ impl IdlenessTimer {
         now.saturating_duration_since(inactivity_start) > self.idle_timeout
     }
 }
-
