@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flink_rs_streaming::{
     ExecutionEnvironment, ExecutionError, KeyedProcessContext, KeyedProcessFunction,
-    KeyedStateError, ListStateDescriptor, MapStateDescriptor, OperatorStage, PollingSource,
-    PollingSourcePoll, StreamElement, StreamNodeKind, StreamRecord, TumblingEventTimeWindows,
-    ValueStateDescriptor, Watermark,
+    KeyedStateError, KeyedTimeDomain, ListStateDescriptor, MapStateDescriptor, OperatorStage,
+    PollingSource, PollingSourcePoll, StreamElement, StreamNodeKind, StreamRecord,
+    TumblingEventTimeWindows, ValueStateDescriptor, Watermark,
 };
 
 struct RunningCount {
@@ -712,5 +713,546 @@ fn state_type_errors_are_specific_and_have_a_stable_message() {
         }
         .to_string(),
         "keyed state \"counter\" was accessed with a different state type"
+    );
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TimerObservation {
+    key: char,
+    timestamp: i64,
+    domain: KeyedTimeDomain,
+    current_watermark: i64,
+    current_processing_time: i64,
+    state_count: i32,
+}
+
+struct EventTimerProbe {
+    count: ValueStateDescriptor<i32>,
+}
+
+impl KeyedProcessFunction<char, (char, i64), TimerObservation> for EventTimerProbe {
+    fn process_element(
+        &mut self,
+        value: &(char, i64),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<TimerObservation>, String> {
+        {
+            let mut state = context
+                .get_state(&self.count)
+                .map_err(|error| error.to_string())?;
+            state.update(state.value().copied().unwrap_or_default() + 1);
+        }
+
+        let timers = context.timer_service();
+        timers.register_event_time_timer(value.1);
+        timers.register_event_time_timer(value.1);
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<TimerObservation>, String> {
+        let state_count = context
+            .get_state(&self.count)
+            .map_err(|error| error.to_string())?
+            .value()
+            .copied()
+            .unwrap_or_default();
+        let key = *context.current_key();
+        let domain = context.time_domain().expect("timer callback has a domain");
+        let (current_watermark, current_processing_time) = {
+            let timers = context.timer_service();
+            (timers.current_watermark(), timers.current_processing_time())
+        };
+        assert_eq!(context.timestamp(), Some(timestamp));
+
+        Ok(vec![TimerObservation {
+            key,
+            timestamp,
+            domain,
+            current_watermark,
+            current_processing_time,
+            state_count,
+        }])
+    }
+}
+
+#[test]
+fn event_time_timers_are_deduplicated_per_key_and_fire_at_the_watermark() {
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 100);
+    let observed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 10), 1)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 10), 2)),
+            StreamElement::Record(StreamRecord::with_timestamp(('b', 10), 3)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Watermark(Watermark::new(10)),
+            // Registering a timer behind the current watermark fires it after
+            // this record's callback completes.
+            StreamElement::Record(StreamRecord::new(('c', 5))),
+        ])
+        .key_by(|(key, _)| *key)
+        .process(|| EventTimerProbe {
+            count: ValueStateDescriptor::new("count").with_default_value(0),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let mut records = observed
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.timestamp(), record.into_value()))
+        .collect::<Vec<_>>();
+    records.sort_by_key(|(_, observation)| observation.key);
+    assert_eq!(
+        records,
+        vec![
+            (
+                Some(10),
+                TimerObservation {
+                    key: 'a',
+                    timestamp: 10,
+                    domain: KeyedTimeDomain::EventTime,
+                    current_watermark: 10,
+                    current_processing_time: 100,
+                    state_count: 2,
+                },
+            ),
+            (
+                Some(10),
+                TimerObservation {
+                    key: 'b',
+                    timestamp: 10,
+                    domain: KeyedTimeDomain::EventTime,
+                    current_watermark: 10,
+                    current_processing_time: 100,
+                    state_count: 1,
+                },
+            ),
+            (
+                Some(5),
+                TimerObservation {
+                    key: 'c',
+                    timestamp: 5,
+                    domain: KeyedTimeDomain::EventTime,
+                    current_watermark: 10,
+                    current_processing_time: 100,
+                    state_count: 1,
+                },
+            ),
+        ]
+    );
+}
+
+struct EventTimerDelete;
+
+impl KeyedProcessFunction<char, (char, bool), (char, i64)> for EventTimerDelete {
+    fn process_element(
+        &mut self,
+        value: &(char, bool),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        let timers = context.timer_service();
+        if value.1 {
+            timers.register_event_time_timer(10);
+            timers.register_event_time_timer(10);
+        } else {
+            timers.delete_event_time_timer(10);
+        }
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        Ok(vec![(*context.current_key(), timestamp)])
+    }
+}
+
+#[test]
+fn deleting_an_event_time_timer_only_cancels_the_current_keys_timer() {
+    let environment = ExecutionEnvironment::new();
+    let observed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::new(('a', true))),
+            StreamElement::Record(StreamRecord::new(('b', true))),
+            StreamElement::Record(StreamRecord::new(('a', false))),
+            StreamElement::Watermark(Watermark::new(10)),
+        ])
+        .key_by(|(key, _)| *key)
+        .process(|| EventTimerDelete)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        observed.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('b', 10), 10)]
+    );
+}
+
+struct ProcessingTimerProbe {
+    rearm_once: bool,
+}
+
+impl KeyedProcessFunction<char, (char, i64), TimerObservation> for ProcessingTimerProbe {
+    fn process_element(
+        &mut self,
+        value: &(char, i64),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<TimerObservation>, String> {
+        let timestamp = context.timer_service().current_processing_time() + value.1;
+        context
+            .timer_service()
+            .register_processing_time_timer(timestamp);
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<TimerObservation>, String> {
+        let key = *context.current_key();
+        let domain = context.time_domain().expect("timer callback has a domain");
+        let (current_watermark, current_processing_time) = {
+            let timers = context.timer_service();
+            (timers.current_watermark(), timers.current_processing_time())
+        };
+        if self.rearm_once && timestamp == 10 {
+            context
+                .timer_service()
+                .register_processing_time_timer(timestamp + 10);
+        }
+        Ok(vec![TimerObservation {
+            key,
+            timestamp,
+            domain,
+            current_watermark,
+            current_processing_time,
+            state_count: 0,
+        }])
+    }
+}
+
+#[test]
+fn processing_time_timers_rearm_and_fire_with_timer_timestamps() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let clock_calls = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_calls.fetch_add(10, Ordering::SeqCst)
+    });
+    let observed = environment
+        .from_collection([('x', 10)])
+        .key_by(|(key, _)| *key)
+        .process(|| ProcessingTimerProbe { rearm_once: true })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let records = observed.values().unwrap();
+    assert_eq!(
+        records,
+        vec![
+            StreamRecord::with_timestamp(
+                TimerObservation {
+                    key: 'x',
+                    timestamp: 10,
+                    domain: KeyedTimeDomain::ProcessingTime,
+                    current_watermark: i64::MIN,
+                    current_processing_time: 10,
+                    state_count: 0,
+                },
+                10,
+            ),
+            StreamRecord::with_timestamp(
+                TimerObservation {
+                    key: 'x',
+                    timestamp: 20,
+                    domain: KeyedTimeDomain::ProcessingTime,
+                    current_watermark: i64::MAX,
+                    current_processing_time: 20,
+                    state_count: 0,
+                },
+                20,
+            ),
+        ]
+    );
+}
+
+#[test]
+fn processing_time_timers_registered_at_the_current_time_fire_after_the_record() {
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 0);
+    let observed = environment
+        .from_collection([('x', 0)])
+        .key_by(|(key, _)| *key)
+        .process(|| ProcessingTimerProbe { rearm_once: false })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        observed.values().unwrap(),
+        vec![StreamRecord::with_timestamp(
+            TimerObservation {
+                key: 'x',
+                timestamp: 0,
+                domain: KeyedTimeDomain::ProcessingTime,
+                current_watermark: i64::MIN,
+                current_processing_time: 0,
+                state_count: 0,
+            },
+            0,
+        )]
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ProcessingTimerAction {
+    Register,
+    Delete,
+    AdvanceClock,
+}
+
+struct ProcessingTimerDelete {
+    clock: Arc<AtomicI64>,
+}
+
+impl KeyedProcessFunction<char, (char, ProcessingTimerAction), (char, i64)>
+    for ProcessingTimerDelete
+{
+    fn process_element(
+        &mut self,
+        value: &(char, ProcessingTimerAction),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        match value.1 {
+            ProcessingTimerAction::Register => {
+                context.timer_service().register_processing_time_timer(5)
+            }
+            ProcessingTimerAction::Delete => {
+                context.timer_service().delete_processing_time_timer(5)
+            }
+            ProcessingTimerAction::AdvanceClock => self.clock.store(5, Ordering::SeqCst),
+        }
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        Ok(vec![(*context.current_key(), timestamp)])
+    }
+}
+
+#[test]
+fn deleting_a_processing_time_timer_only_cancels_the_current_keys_timer() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let clock_now = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_now.load(Ordering::SeqCst)
+    });
+    let function_clock = Arc::clone(&clock);
+    let observed = environment
+        .from_collection([
+            ('a', ProcessingTimerAction::Register),
+            ('b', ProcessingTimerAction::Register),
+            ('a', ProcessingTimerAction::Delete),
+            ('b', ProcessingTimerAction::AdvanceClock),
+        ])
+        .key_by(|(key, _)| *key)
+        .process(move || ProcessingTimerDelete {
+            clock: Arc::clone(&function_clock),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        observed.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('b', 5), 5)]
+    );
+}
+
+struct TimerPollingSource {
+    clock: Arc<AtomicI64>,
+    next: usize,
+}
+
+impl PollingSource<(char, i64)> for TimerPollingSource {
+    fn poll_next(
+        &mut self,
+        _max_wait: Option<Duration>,
+    ) -> Result<PollingSourcePoll<(char, i64)>, String> {
+        let poll = match self.next {
+            0 => PollingSourcePoll::Event(StreamElement::Record(StreamRecord::new(('x', 10)))),
+            1 => {
+                self.clock.store(10, Ordering::SeqCst);
+                PollingSourcePoll::Pending
+            }
+            _ => PollingSourcePoll::Finished,
+        };
+        self.next += 1;
+        Ok(poll)
+    }
+}
+
+#[test]
+fn processing_time_timers_fire_during_polling_source_waits() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let clock_now = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        clock_now.load(Ordering::SeqCst)
+    });
+    let source_clock = Arc::clone(&clock);
+    let observed = environment
+        .from_polling_source(move || TimerPollingSource {
+            clock: Arc::clone(&source_clock),
+            next: 0,
+        })
+        .key_by(|(key, _)| *key)
+        .process(|| ProcessingTimerProbe { rearm_once: false })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        observed.values().unwrap(),
+        vec![StreamRecord::with_timestamp(
+            TimerObservation {
+                key: 'x',
+                timestamp: 10,
+                domain: KeyedTimeDomain::ProcessingTime,
+                current_watermark: i64::MIN,
+                current_processing_time: 10,
+                state_count: 0,
+            },
+            10,
+        )]
+    );
+}
+
+struct ReRegisterEventTimer {
+    remaining_rearms: usize,
+}
+
+impl KeyedProcessFunction<char, (char, i64), (char, i64)> for ReRegisterEventTimer {
+    fn process_element(
+        &mut self,
+        value: &(char, i64),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        context.timer_service().register_event_time_timer(value.1);
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        if self.remaining_rearms > 0 {
+            self.remaining_rearms -= 1;
+            context.timer_service().register_event_time_timer(timestamp);
+        }
+        Ok(vec![(*context.current_key(), timestamp)])
+    }
+}
+
+#[test]
+fn event_time_timers_can_rearm_the_same_deadline_a_finite_number_of_times() {
+    let environment = ExecutionEnvironment::new();
+    let processed = environment
+        .from_collection([('x', 0)])
+        .key_by(|(key, _)| *key)
+        .process(|| ReRegisterEventTimer {
+            remaining_rearms: 2,
+        });
+    let node_id = processed.node_id();
+    let observed = processed.collect_records();
+
+    let report = environment.execute().unwrap();
+
+    assert_eq!(report.metrics_for(node_id).unwrap().records_out(), 3);
+    assert_eq!(
+        observed.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 0), 0),
+            StreamRecord::with_timestamp(('x', 0), 0),
+            StreamRecord::with_timestamp(('x', 0), 0),
+        ]
+    );
+}
+
+struct TimerFailureLifecycle {
+    lifecycle: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl KeyedProcessFunction<char, (char, i64), ()> for TimerFailureLifecycle {
+    fn open(&mut self) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("open");
+        Ok(())
+    }
+
+    fn process_element(
+        &mut self,
+        value: &(char, i64),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<()>, String> {
+        self.lifecycle.lock().unwrap().push("process");
+        context.timer_service().register_event_time_timer(value.1);
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        _timestamp: i64,
+        _context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<()>, String> {
+        self.lifecycle.lock().unwrap().push("timer");
+        Err("timer failed".to_owned())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.lifecycle.lock().unwrap().push("close");
+        Ok(())
+    }
+}
+
+#[test]
+fn keyed_process_closes_after_a_timer_callback_fails() {
+    let environment = ExecutionEnvironment::new();
+    let lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let function_lifecycle = Arc::clone(&lifecycle);
+    let processed = environment
+        .from_collection([('x', 0)])
+        .key_by(|(key, _)| *key)
+        .process(move || TimerFailureLifecycle {
+            lifecycle: Arc::clone(&function_lifecycle),
+        });
+    let node_id = processed.node_id();
+    processed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id: failed_node,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if failed_node == node_id && message == "timer failed"
+    ));
+    assert_eq!(
+        *lifecycle.lock().unwrap(),
+        vec!["open", "process", "timer", "close"]
     );
 }

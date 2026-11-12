@@ -39,8 +39,8 @@ mod trigger_context;
 mod window_timers;
 use self::keyed_state::KeyedProcessOperator;
 pub use self::keyed_state::{
-    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, ListState, ListStateDescriptor,
-    MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
+    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, KeyedTimeDomain, KeyedTimerService,
+    ListState, ListStateDescriptor, MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
 };
 use self::timer_index::*;
 use self::window_timers::*;
@@ -734,10 +734,10 @@ impl ExecutionEnvironment {
     /// Creates an environment that uses a custom processing-time clock.
     ///
     /// The provider returns processing-time timestamps in milliseconds.
-    /// Window operators sample it before and after each bounded input event
-    /// and once after input ends. They clamp observed values so time never
-    /// moves backward. With a polling source, timers also run during requested
-    /// idle waits on the supported window execution path.
+    /// Window and keyed process operators sample it as input advances and once
+    /// after bounded input ends. They clamp observed values so time never moves
+    /// backward. With a polling source, processing-time timers run during
+    /// requested idle waits.
     pub fn with_processing_time_provider(
         processing_time: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
@@ -2709,11 +2709,11 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
-    /// Processes keyed values with per-key value, list, and map state and zero or more outputs.
+    /// Processes keyed values with per-key state, timers, and zero or more outputs.
     ///
     /// The factory creates a fresh function and in-memory state store for each
-    /// local execution. State is scoped to this operator and key-group owner;
-    /// it is not serialized or included in checkpoints.
+    /// local execution. State and timers are scoped to this operator and
+    /// key-group owner; they are not serialized or included in checkpoints.
     pub fn process<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
     where
         U: Send + Sync + 'static,
@@ -2721,8 +2721,13 @@ where
         Function: KeyedProcessFunction<K, T, U>,
     {
         let factory = Arc::new(factory);
-        let process: IncrementalFactoryFn =
-            Arc::new(move || Box::new(KeyedProcessOperator::<K, T, U, Function>::new(factory())));
+        let processing_time = Arc::clone(&self.stream.environment.processing_time);
+        let process: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(KeyedProcessOperator::<K, T, U, Function>::new(
+                factory(),
+                Arc::clone(&processing_time),
+            ))
+        });
         let node_id = self
             .stream
             .environment

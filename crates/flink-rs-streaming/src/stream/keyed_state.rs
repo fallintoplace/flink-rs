@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Add execution-local keyed value state to process functions.
+//! Provide execution-local keyed state and timers to process functions.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -12,7 +12,7 @@ use crate::graph::{
     BatchError, IncrementalOperator, IncrementalOutput, RuntimeEvent, RuntimeRecord,
 };
 
-use super::{KeyedValue, rich_input, rich_output};
+use super::{KeyedValue, rich_input};
 
 /// Names one typed value held for each key by a [`KeyedProcessFunction`].
 ///
@@ -222,6 +222,150 @@ impl fmt::Display for KeyedStateError {
 
 impl std::error::Error for KeyedStateError {}
 
+/// Identifies the clock that caused a keyed process timer to fire.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum KeyedTimeDomain {
+    /// A timer fired after the current watermark reached its timestamp.
+    EventTime,
+    /// A timer fired after the processing-time clock reached its timestamp.
+    ProcessingTime,
+}
+
+type KeyedTimerOwner<K> = (usize, Option<usize>, K);
+
+struct KeyedTimerQueue<K> {
+    timers_by_timestamp: BTreeMap<i64, HashSet<KeyedTimerOwner<K>>>,
+}
+
+impl<K> Default for KeyedTimerQueue<K> {
+    fn default() -> Self {
+        Self {
+            timers_by_timestamp: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K> KeyedTimerQueue<K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn register(&mut self, timestamp: i64, owner: KeyedTimerOwner<K>) {
+        self.timers_by_timestamp
+            .entry(timestamp)
+            .or_default()
+            .insert(owner);
+    }
+
+    fn delete(&mut self, timestamp: i64, owner: &KeyedTimerOwner<K>) {
+        let remove_timestamp = self
+            .timers_by_timestamp
+            .get_mut(&timestamp)
+            .is_some_and(|owners| {
+                owners.remove(owner);
+                owners.is_empty()
+            });
+        if remove_timestamp {
+            self.timers_by_timestamp.remove(&timestamp);
+        }
+    }
+
+    fn pop_due(&mut self, due_through: i64) -> Option<(i64, HashSet<KeyedTimerOwner<K>>)> {
+        if self
+            .timers_by_timestamp
+            .first_key_value()
+            .is_none_or(|(timestamp, _)| *timestamp > due_through)
+        {
+            return None;
+        }
+
+        self.timers_by_timestamp.pop_first()
+    }
+
+    fn next_timestamp(&self) -> Option<i64> {
+        self.timers_by_timestamp
+            .first_key_value()
+            .map(|(timestamp, _)| *timestamp)
+    }
+}
+
+struct KeyedProcessTimers<K> {
+    event_time: KeyedTimerQueue<K>,
+    processing_time: KeyedTimerQueue<K>,
+}
+
+impl<K> Default for KeyedProcessTimers<K> {
+    fn default() -> Self {
+        Self {
+            event_time: KeyedTimerQueue::default(),
+            processing_time: KeyedTimerQueue::default(),
+        }
+    }
+}
+
+impl<K> KeyedProcessTimers<K> {
+    fn queue_mut(&mut self, time_domain: KeyedTimeDomain) -> &mut KeyedTimerQueue<K> {
+        match time_domain {
+            KeyedTimeDomain::EventTime => &mut self.event_time,
+            KeyedTimeDomain::ProcessingTime => &mut self.processing_time,
+        }
+    }
+}
+
+/// Registers and cancels timers for the key currently being processed.
+pub struct KeyedTimerService<'a, K> {
+    key: &'a K,
+    subtask: usize,
+    key_group: Option<usize>,
+    current_processing_time: i64,
+    current_watermark: i64,
+    timers: &'a mut KeyedProcessTimers<K>,
+}
+
+impl<K> KeyedTimerService<'_, K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn owner(&self) -> KeyedTimerOwner<K> {
+        (self.subtask, self.key_group, self.key.clone())
+    }
+
+    /// Returns the processing-time clock in milliseconds.
+    pub fn current_processing_time(&self) -> i64 {
+        self.current_processing_time
+    }
+
+    /// Returns the latest event-time watermark in milliseconds.
+    pub fn current_watermark(&self) -> i64 {
+        self.current_watermark
+    }
+
+    /// Registers one event-time timer for the current key.
+    ///
+    /// Registration is deduplicated for the same key and timestamp.
+    pub fn register_event_time_timer(&mut self, timestamp: i64) {
+        self.timers.event_time.register(timestamp, self.owner());
+    }
+
+    /// Deletes the event-time timer for the current key and timestamp.
+    pub fn delete_event_time_timer(&mut self, timestamp: i64) {
+        self.timers.event_time.delete(timestamp, &self.owner());
+    }
+
+    /// Registers one processing-time timer for the current key.
+    ///
+    /// Registration is deduplicated for the same key and timestamp.
+    pub fn register_processing_time_timer(&mut self, timestamp: i64) {
+        self.timers
+            .processing_time
+            .register(timestamp, self.owner());
+    }
+
+    /// Deletes the processing-time timer for the current key and timestamp.
+    pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
+        self.timers.processing_time.delete(timestamp, &self.owner());
+    }
+}
+
 #[derive(Default)]
 struct KeyedStateStore {
     values: HashMap<String, Box<dyn Any + Send + Sync>>,
@@ -343,19 +487,31 @@ impl KeyedStateStore {
 pub struct KeyedProcessContext<'a, K> {
     key: &'a K,
     timestamp: Option<i64>,
+    time_domain: Option<KeyedTimeDomain>,
     state: &'a mut KeyedStateStore,
     schema: &'a mut KeyedStateSchema,
+    timer_service: KeyedTimerService<'a, K>,
 }
 
-impl<K> KeyedProcessContext<'_, K> {
-    /// Returns the key for the record being processed.
+impl<'ctx, K> KeyedProcessContext<'ctx, K> {
+    /// Returns the key for the record or timer currently being processed.
     pub fn current_key(&self) -> &K {
         self.key
     }
 
-    /// Returns the record's optional event-time timestamp in milliseconds.
+    /// Returns the record timestamp, or the firing timer timestamp.
     pub fn timestamp(&self) -> Option<i64> {
         self.timestamp
+    }
+
+    /// Returns the timer's clock domain from `on_timer`, or `None` for records.
+    pub fn time_domain(&self) -> Option<KeyedTimeDomain> {
+        self.time_domain
+    }
+
+    /// Returns the timer service for the current key.
+    pub fn timer_service(&mut self) -> &mut KeyedTimerService<'ctx, K> {
+        &mut self.timer_service
     }
 
     /// Returns a handle to the current key's named value state.
@@ -396,11 +552,10 @@ impl<K> KeyedProcessContext<'_, K> {
     }
 }
 
-/// Processes keyed records with zero or more outputs and per-key value, list, or map state.
+/// Processes keyed records with per-key state and event-time or processing-time timers.
 ///
 /// A fresh function and state store are created for each local execution.
 /// State is held in memory and is not serialized or included in checkpoints.
-/// Timer callbacks and side-output collection are not part of this first API.
 pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
     /// Prepares this function before it receives records in one execution.
     fn open(&mut self) -> Result<(), String> {
@@ -414,6 +569,18 @@ pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
         context: &mut KeyedProcessContext<'_, K>,
     ) -> Result<Vec<U>, String>;
 
+    /// Handles a registered timer and returns zero or more output values.
+    ///
+    /// The default implementation ignores timers. Outputs receive the timer's
+    /// timestamp, and the context identifies the key and time domain.
+    fn on_timer(
+        &mut self,
+        _timestamp: i64,
+        _context: &mut KeyedProcessContext<'_, K>,
+    ) -> Result<Vec<U>, String> {
+        Ok(Vec::new())
+    }
+
     /// Releases resources after processing, including when processing fails.
     fn close(&mut self) -> Result<(), String> {
         Ok(())
@@ -424,19 +591,93 @@ pub(super) struct KeyedProcessOperator<K, T, U, F> {
     function: F,
     states: HashMap<(usize, Option<usize>, K), KeyedStateStore>,
     state_schema: KeyedStateSchema,
+    timers: KeyedProcessTimers<K>,
+    processing_time: Arc<dyn Fn() -> i64 + Send + Sync>,
+    current_processing_time: i64,
+    current_watermark: i64,
     record_index: usize,
     _types: PhantomData<fn(&T) -> U>,
 }
 
 impl<K, T, U, F> KeyedProcessOperator<K, T, U, F> {
-    pub(super) fn new(function: F) -> Self {
+    pub(super) fn new(function: F, processing_time: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         Self {
             function,
             states: HashMap::new(),
             state_schema: KeyedStateSchema::default(),
+            timers: KeyedProcessTimers::default(),
+            processing_time,
+            current_processing_time: i64::MIN,
+            current_watermark: i64::MIN,
             record_index: 0,
             _types: PhantomData,
         }
+    }
+}
+
+impl<K, T, U, F> KeyedProcessOperator<K, T, U, F>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: KeyedProcessFunction<K, T, U>,
+{
+    fn incremental_output(&self, events: Vec<RuntimeEvent>) -> IncrementalOutput {
+        IncrementalOutput {
+            output: crate::graph::OperatorOutput::main(events),
+            current_processing_time: self.current_processing_time,
+            next_processing_time_timer: self.timers.processing_time.next_timestamp(),
+        }
+    }
+
+    fn advance_processing_time(&mut self) {
+        self.current_processing_time = self.current_processing_time.max((self.processing_time)());
+    }
+
+    fn fire_due_timers(
+        &mut self,
+        time_domain: KeyedTimeDomain,
+        due_through: i64,
+        output: &mut Vec<RuntimeEvent>,
+    ) -> Result<(), BatchError> {
+        loop {
+            let due = self.timers.queue_mut(time_domain).pop_due(due_through);
+            let Some((timestamp, owners)) = due else {
+                break;
+            };
+
+            for (subtask, key_group, key) in owners {
+                let state_key = (subtask, key_group, key.clone());
+                let state = self.states.entry(state_key).or_default();
+                let mut context = KeyedProcessContext {
+                    key: &key,
+                    timestamp: Some(timestamp),
+                    time_domain: Some(time_domain),
+                    state,
+                    schema: &mut self.state_schema,
+                    timer_service: KeyedTimerService {
+                        key: &key,
+                        subtask,
+                        key_group,
+                        current_processing_time: self.current_processing_time,
+                        current_watermark: self.current_watermark,
+                        timers: &mut self.timers,
+                    },
+                };
+                let values =
+                    self.function
+                        .on_timer(timestamp, &mut context)
+                        .map_err(|message| BatchError {
+                            record_index: None,
+                            message,
+                        })?;
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), Some(timestamp)))
+                }));
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -452,17 +693,36 @@ where
     }
 
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
-        let output = match event {
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+        )?;
+
+        match event {
             RuntimeEvent::Record(record) => {
                 let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
-                let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                let subtask = keyed.subtask;
+                let key_group = keyed.key_group;
+                let state_key = (subtask, key_group, keyed.key.clone());
                 let states = self.states.entry(state_key).or_default();
                 let state_schema = &mut self.state_schema;
                 let mut context = KeyedProcessContext {
                     key: &keyed.key,
                     timestamp: record.timestamp,
+                    time_domain: None,
                     state: states,
                     schema: state_schema,
+                    timer_service: KeyedTimerService {
+                        key: &keyed.key,
+                        subtask,
+                        key_group,
+                        current_processing_time: self.current_processing_time,
+                        current_watermark: self.current_watermark,
+                        timers: &mut self.timers,
+                    },
                 };
                 let values = self
                     .function
@@ -472,24 +732,49 @@ where
                         message,
                     })?;
                 self.record_index += 1;
-                values
-                    .into_iter()
-                    .map(|value| {
-                        RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
-                    })
-                    .collect()
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+                }));
+
+                self.fire_due_timers(
+                    KeyedTimeDomain::ProcessingTime,
+                    self.current_processing_time,
+                    &mut output,
+                )?;
+                self.fire_due_timers(
+                    KeyedTimeDomain::EventTime,
+                    self.current_watermark,
+                    &mut output,
+                )?;
             }
-            event => vec![event.clone()],
-        };
-        Ok(rich_output(output))
+            RuntimeEvent::Watermark(watermark) => {
+                self.current_watermark = self.current_watermark.max(watermark.timestamp());
+                self.fire_due_timers(
+                    KeyedTimeDomain::EventTime,
+                    self.current_watermark,
+                    &mut output,
+                )?;
+                output.push(event.clone());
+            }
+            event => output.push(event.clone()),
+        }
+
+        Ok(self.incremental_output(output))
     }
 
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
-        Ok(rich_output(Vec::new()))
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+        )?;
+        Ok(self.incremental_output(output))
     }
 
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
-        Ok(rich_output(Vec::new()))
+        self.on_processing_time()
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -497,10 +782,10 @@ where
     }
 
     fn current_processing_time(&self) -> i64 {
-        i64::MIN
+        self.current_processing_time
     }
 
     fn next_processing_time_timer(&self) -> Option<i64> {
-        None
+        self.timers.processing_time.next_timestamp()
     }
 }

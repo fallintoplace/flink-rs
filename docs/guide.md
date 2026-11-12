@@ -63,7 +63,12 @@ local executor carries the selected owner into keyed and window state.
 `KeyedStream::process` provides named `ValueState`, `ListState`, and `MapState`
 handles that are isolated by key and key-group owner. The local executor keeps
 this state in memory for one execution. It does not serialize or checkpoint
-keyed state yet.
+keyed state yet. The process context also provides a timer service for
+registering and deleting event-time and processing-time timers. Timers are
+deduplicated per key and timestamp within each time domain. Event-time timers
+fire when a watermark reaches their timestamp; processing-time timers use the
+environment clock.
+Timer callbacks can read and update keyed state and return timestamped output.
 
 ## Event-time window example
 
