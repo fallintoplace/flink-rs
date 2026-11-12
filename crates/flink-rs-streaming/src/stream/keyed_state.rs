@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Provide execution-local keyed state, timers, and side outputs to process functions.
+//! Provide execution-local state, timers, and side outputs to process functions.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -927,6 +927,409 @@ where
             event => output.push(event.clone()),
         }
 
+        Ok(self.incremental_output(output, side_outputs))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        let mut side_outputs = HashMap::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+            &mut side_outputs,
+        )?;
+        Ok(self.incremental_output(output, side_outputs))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.on_processing_time()
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        self.current_processing_time
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        self.timers.processing_time.next_timestamp()
+    }
+}
+
+/// Timer service for an unkeyed connected process function.
+///
+/// Timers are scoped to the operator instance and deduplicated per timestamp
+/// within each time domain.
+pub struct CoProcessTimerService<'a> {
+    current_processing_time: i64,
+    current_watermark: i64,
+    timers: &'a mut KeyedProcessTimers<()>,
+}
+
+impl CoProcessTimerService<'_> {
+    fn owner() -> KeyedTimerOwner<()> {
+        (0, None, ())
+    }
+
+    /// Returns the processing-time clock in milliseconds.
+    pub fn current_processing_time(&self) -> i64 {
+        self.current_processing_time
+    }
+
+    /// Returns the latest combined event-time watermark in milliseconds.
+    pub fn current_watermark(&self) -> i64 {
+        self.current_watermark
+    }
+
+    /// Registers an event-time timer for this connected operator.
+    pub fn register_event_time_timer(&mut self, timestamp: i64) {
+        self.timers.event_time.register(timestamp, Self::owner());
+    }
+
+    /// Deletes an event-time timer for this connected operator.
+    pub fn delete_event_time_timer(&mut self, timestamp: i64) {
+        self.timers.event_time.delete(timestamp, &Self::owner());
+    }
+
+    /// Registers a processing-time timer for this connected operator.
+    pub fn register_processing_time_timer(&mut self, timestamp: i64) {
+        self.timers
+            .processing_time
+            .register(timestamp, Self::owner());
+    }
+
+    /// Deletes a processing-time timer for this connected operator.
+    pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
+        self.timers
+            .processing_time
+            .delete(timestamp, &Self::owner());
+    }
+}
+
+/// Context provided while an unkeyed connected process function handles a
+/// record or timer.
+pub struct CoProcessContext<'a> {
+    timestamp: Option<i64>,
+    time_domain: Option<KeyedTimeDomain>,
+    timer_service: CoProcessTimerService<'a>,
+    side_outputs: &'a mut HashMap<String, Vec<RuntimeEvent>>,
+}
+
+impl<'a> CoProcessContext<'a> {
+    /// Returns the record timestamp, or the firing timer timestamp.
+    pub fn timestamp(&self) -> Option<i64> {
+        self.timestamp
+    }
+
+    /// Returns the timer clock domain, or `None` when handling a record.
+    pub fn time_domain(&self) -> Option<KeyedTimeDomain> {
+        self.time_domain
+    }
+
+    /// Returns the operator-scoped timer service.
+    pub fn timer_service(&mut self) -> &mut CoProcessTimerService<'a> {
+        &mut self.timer_service
+    }
+
+    /// Emits `value` to the stream identified by `output_tag`.
+    ///
+    /// The side output keeps the optional record timestamp, or the firing
+    /// timer timestamp when called from `on_timer`.
+    pub fn output<T>(&mut self, output_tag: &OutputTag<T>, value: T)
+    where
+        T: Send + Sync + 'static,
+    {
+        self.side_outputs
+            .entry(output_tag.id().to_owned())
+            .or_default()
+            .push(RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::new(value),
+                self.timestamp,
+            )));
+    }
+}
+
+/// Processes records from two connected streams and can register timers.
+///
+/// The function receives separate callbacks for each input. Timers are scoped
+/// to the local operator instance; keyed state is available through
+/// [`KeyedCoProcessFunction`] after calling `key_by` instead.
+pub trait CoProcessFunction<T1, T2, U>: Send + 'static {
+    /// Prepares this function before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Processes a value from the first connected stream.
+    fn process_element1(
+        &mut self,
+        value: &T1,
+        context: &mut CoProcessContext<'_>,
+    ) -> Result<Vec<U>, String>;
+
+    /// Processes a value from the second connected stream.
+    fn process_element2(
+        &mut self,
+        value: &T2,
+        context: &mut CoProcessContext<'_>,
+    ) -> Result<Vec<U>, String>;
+
+    /// Handles a registered timer and returns zero or more output values.
+    ///
+    /// The default implementation ignores timers. Outputs receive the timer's
+    /// timestamp, and the context identifies the timer's clock domain.
+    fn on_timer(
+        &mut self,
+        _timestamp: i64,
+        _context: &mut CoProcessContext<'_>,
+    ) -> Result<Vec<U>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub(super) struct CoProcessOperator<T1, T2, U, F> {
+    function: F,
+    timers: KeyedProcessTimers<()>,
+    processing_time: Arc<dyn Fn() -> i64 + Send + Sync>,
+    current_processing_time: i64,
+    current_watermark: i64,
+    record_index: usize,
+    _types: PhantomData<fn(&T1, &T2) -> U>,
+}
+
+impl<T1, T2, U, F> CoProcessOperator<T1, T2, U, F> {
+    pub(super) fn new(function: F, processing_time: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Self {
+            function,
+            timers: KeyedProcessTimers::default(),
+            processing_time,
+            current_processing_time: i64::MIN,
+            current_watermark: i64::MIN,
+            record_index: 0,
+            _types: PhantomData,
+        }
+    }
+}
+
+impl<T1, T2, U, F> CoProcessOperator<T1, T2, U, F>
+where
+    T1: Send + Sync + 'static,
+    T2: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: CoProcessFunction<T1, T2, U>,
+{
+    fn incremental_output(
+        &self,
+        events: Vec<RuntimeEvent>,
+        side_outputs: HashMap<String, Vec<RuntimeEvent>>,
+    ) -> IncrementalOutput {
+        IncrementalOutput {
+            output: crate::graph::OperatorOutput {
+                main: events,
+                side_outputs,
+                late_records_dropped: 0,
+            },
+            current_processing_time: self.current_processing_time,
+            next_processing_time_timer: self.timers.processing_time.next_timestamp(),
+        }
+    }
+
+    fn advance_processing_time(&mut self) {
+        self.current_processing_time = self.current_processing_time.max((self.processing_time)());
+    }
+
+    fn process_value<V, Process>(
+        &mut self,
+        value: &V,
+        timestamp: Option<i64>,
+        side_outputs: &mut HashMap<String, Vec<RuntimeEvent>>,
+        process: Process,
+    ) -> Result<Vec<U>, BatchError>
+    where
+        V: Send + Sync + 'static,
+        Process: FnOnce(&mut F, &V, &mut CoProcessContext<'_>) -> Result<Vec<U>, String>,
+    {
+        let record_index = self.record_index;
+        let values = {
+            let mut context = CoProcessContext {
+                timestamp,
+                time_domain: None,
+                timer_service: CoProcessTimerService {
+                    current_processing_time: self.current_processing_time,
+                    current_watermark: self.current_watermark,
+                    timers: &mut self.timers,
+                },
+                side_outputs,
+            };
+            process(&mut self.function, value, &mut context).map_err(|message| BatchError {
+                record_index: Some(record_index),
+                message,
+            })?
+        };
+        self.record_index += 1;
+        Ok(values)
+    }
+
+    fn fire_due_timers(
+        &mut self,
+        time_domain: KeyedTimeDomain,
+        due_through: i64,
+        output: &mut Vec<RuntimeEvent>,
+        side_outputs: &mut HashMap<String, Vec<RuntimeEvent>>,
+    ) -> Result<(), BatchError> {
+        loop {
+            let due = self.timers.queue_mut(time_domain).pop_due(due_through);
+            let Some((timestamp, owners)) = due else {
+                break;
+            };
+
+            // An unkeyed connected operator has one timer owner.
+            for _ in owners {
+                let mut context = CoProcessContext {
+                    timestamp: Some(timestamp),
+                    time_domain: Some(time_domain),
+                    timer_service: CoProcessTimerService {
+                        current_processing_time: self.current_processing_time,
+                        current_watermark: self.current_watermark,
+                        timers: &mut self.timers,
+                    },
+                    side_outputs,
+                };
+                let values =
+                    self.function
+                        .on_timer(timestamp, &mut context)
+                        .map_err(|message| BatchError {
+                            record_index: None,
+                            message,
+                        })?;
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), Some(timestamp)))
+                }));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn process_control_event(
+        &mut self,
+        event: &RuntimeEvent,
+    ) -> Result<IncrementalOutput, BatchError> {
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        let mut side_outputs = HashMap::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+            &mut side_outputs,
+        )?;
+
+        match event {
+            RuntimeEvent::Watermark(watermark) => {
+                self.current_watermark = self.current_watermark.max(watermark.timestamp());
+                self.fire_due_timers(
+                    KeyedTimeDomain::EventTime,
+                    self.current_watermark,
+                    &mut output,
+                    &mut side_outputs,
+                )?;
+                output.push(event.clone());
+            }
+            event => output.push(event.clone()),
+        }
+
+        Ok(self.incremental_output(output, side_outputs))
+    }
+}
+
+impl<T1, T2, U, F> IncrementalOperator for CoProcessOperator<T1, T2, U, F>
+where
+    T1: Send + Sync + 'static,
+    T2: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: CoProcessFunction<T1, T2, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        if matches!(event, RuntimeEvent::Record(_)) {
+            return self.process_input(0, event);
+        }
+        self.process_control_event(event)
+    }
+
+    fn process_input(
+        &mut self,
+        input_index: usize,
+        event: &RuntimeEvent,
+    ) -> Result<IncrementalOutput, BatchError> {
+        let RuntimeEvent::Record(record) = event else {
+            return self.process_event(event);
+        };
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        let mut side_outputs = HashMap::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+            &mut side_outputs,
+        )?;
+
+        let values = match input_index {
+            0 => {
+                let value = rich_input::<T1>(record, self.record_index)?;
+                self.process_value(
+                    value,
+                    record.timestamp,
+                    &mut side_outputs,
+                    |function, value, context| function.process_element1(value, context),
+                )?
+            }
+            1 => {
+                let value = rich_input::<T2>(record, self.record_index)?;
+                self.process_value(
+                    value,
+                    record.timestamp,
+                    &mut side_outputs,
+                    |function, value, context| function.process_element2(value, context),
+                )?
+            }
+            _ => {
+                return Err(BatchError {
+                    record_index: Some(self.record_index),
+                    message: format!("co-process input index {input_index} is out of range"),
+                });
+            }
+        };
+        output.extend(values.into_iter().map(|value| {
+            RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+        }));
+
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+            &mut side_outputs,
+        )?;
+        self.fire_due_timers(
+            KeyedTimeDomain::EventTime,
+            self.current_watermark,
+            &mut output,
+            &mut side_outputs,
+        )?;
         Ok(self.incremental_output(output, side_outputs))
     }
 

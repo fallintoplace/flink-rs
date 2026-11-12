@@ -78,10 +78,12 @@ record or timer timestamp.
 `DataStream::connect` keeps two input types separate. `ConnectedStreams::map`
 and `flat_map` use one callback for each input and produce a common output
 type. They preserve record timestamps and combine input watermarks and backlog
-attributes. `ConnectedStreams::key_by` also accepts one selector per input, and
-`KeyedConnectedStreams::process` calls `process_element1` or
-`process_element2` for the matching input. Both keyed callbacks share per-key
-state, timers, and typed side outputs. Event-time timers wait for the combined
+attributes. `ConnectedStreams::process` also calls `process_element1` or
+`process_element2` for each record. Its context provides timestamps, typed side
+outputs, and operator-scoped event-time and processing-time timers.
+`ConnectedStreams::key_by` accepts one selector per input, and
+`KeyedConnectedStreams::process` calls the same input-specific callbacks with
+per-key state, timers, and typed side outputs. Timers wait for the combined
 watermark from the active inputs. Bounded local executions interleave available
 input events round-robin.
 

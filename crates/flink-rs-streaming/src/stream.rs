@@ -40,11 +40,11 @@ mod trigger_context;
 mod window_timers;
 pub use self::connected_streams::{ConnectedStreams, KeyedConnectedStreams};
 pub use self::keyed_state::{
-    KeyedCoProcessFunction, KeyedProcessContext, KeyedProcessFunction, KeyedStateError,
-    KeyedTimeDomain, KeyedTimerService, ListState, ListStateDescriptor, MapState,
-    MapStateDescriptor, ValueState, ValueStateDescriptor,
+    CoProcessContext, CoProcessFunction, CoProcessTimerService, KeyedCoProcessFunction,
+    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, KeyedTimeDomain, KeyedTimerService,
+    ListState, ListStateDescriptor, MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
 };
-use self::keyed_state::{KeyedCoProcessOperator, KeyedProcessOperator};
+use self::keyed_state::{CoProcessOperator, KeyedCoProcessOperator, KeyedProcessOperator};
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
@@ -2040,8 +2040,9 @@ where
 
     /// Connects this stream to another stream in the same environment.
     ///
-    /// The streams may have different value types. Call [`ConnectedStreams::key_by`]
-    /// to select a common key before processing both inputs together.
+    /// The streams may have different value types. Use `ConnectedStreams::map`,
+    /// `flat_map`, or `process` to handle both inputs, or call
+    /// [`ConnectedStreams::key_by`] to process them with shared per-key state.
     pub fn connect<U>(
         &self,
         other: &DataStream<U>,

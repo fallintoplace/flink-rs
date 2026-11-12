@@ -228,6 +228,7 @@ pub(crate) enum Operator {
     RichFilter(IncrementalFactoryFn),
     Reduce(IncrementalFactoryFn),
     KeyedProcess(IncrementalFactoryFn),
+    CoProcess(IncrementalFactoryFn),
     KeyedCoProcess(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
@@ -299,6 +300,8 @@ pub enum StreamNodeKind {
     Reduce,
     /// A per-key process function with keyed state.
     KeyedProcess,
+    /// A two-input process function with operator-scoped timers.
+    CoProcess,
     /// A two-input keyed process function with shared keyed state.
     KeyedCoProcess,
     /// A keyed event-time window reduction.
@@ -327,6 +330,7 @@ impl StreamNodeKind {
             Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Reduce => "KeyedReduce",
             Self::KeyedProcess => "KeyedProcess",
+            Self::CoProcess => "CoProcess",
             Self::KeyedCoProcess => "KeyedCoProcess",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
@@ -350,7 +354,9 @@ impl StreamNodeKind {
             | Self::WindowAggregate
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
-            Self::CoMap | Self::CoFlatMap | Self::KeyedCoProcess => InputArity::Exact(2),
+            Self::CoMap | Self::CoFlatMap | Self::CoProcess | Self::KeyedCoProcess => {
+                InputArity::Exact(2)
+            }
             Self::Union => InputArity::AtLeast(2),
         }
     }

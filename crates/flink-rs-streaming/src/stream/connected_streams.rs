@@ -164,6 +164,33 @@ where
         self.first.stream_for_node(node_id)
     }
 
+    /// Processes both input streams with operator-scoped timers and side outputs.
+    ///
+    /// The factory creates a fresh function and timer service for each local
+    /// execution. Event-time timers follow the combined input watermark. Use
+    /// [`Self::key_by`] first when timers and state should be scoped per key.
+    pub fn process<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: CoProcessFunction<T1, T2, U>,
+    {
+        let processing_time = Arc::clone(&self.first.environment.processing_time);
+        let factory = Arc::new(factory);
+        let process: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(CoProcessOperator::<T1, T2, U, Function>::new(
+                factory(),
+                Arc::clone(&processing_time),
+            ))
+        });
+        let node_id = self
+            .first
+            .environment
+            .lock_graph()
+            .add_co_process::<T1, T2, U>(self.first.node_id, self.second.node_id, process);
+        self.first.stream_for_node(node_id)
+    }
+
     /// Selects a common key independently from each input stream.
     ///
     /// Equal keys from either input share the same state and timer scope.

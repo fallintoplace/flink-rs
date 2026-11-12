@@ -58,7 +58,7 @@ fn run_connected_inputs(
     Ok(output)
 }
 
-fn run_keyed_co_process_inputs(
+fn run_two_input_process_inputs(
     node: &OperatorNode,
     inputs: &[(usize, &OperatorOutput)],
     operators: &mut IncrementalOperators,
@@ -74,7 +74,7 @@ fn run_keyed_co_process_inputs(
     let mut record_index = add_incremental_records_in(counters, node.descriptor.id, input_records)?;
     let operator = operators
         .get_mut(node.descriptor.id.index())
-        .expect("keyed co-process operator factory was initialized");
+        .expect("two-input process operator factory was initialized");
     let mut output = OperatorOutput::default();
     let mut positions = vec![0usize; inputs.len()];
 
@@ -151,11 +151,12 @@ pub(super) fn process_incremental_output(
             Operator::Union
             | Operator::CoMap { .. }
             | Operator::CoFlatMap { .. }
+            | Operator::CoProcess(_)
             | Operator::KeyedCoProcess(_) => Vec::new(),
             _ => parent_output.main.clone(),
         };
         let output = match &node.operator {
-            Operator::KeyedCoProcess(_) => run_keyed_co_process_inputs(
+            Operator::CoProcess(_) | Operator::KeyedCoProcess(_) => run_two_input_process_inputs(
                 node,
                 &parent_outputs,
                 operators,

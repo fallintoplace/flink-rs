@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Separate keyed partition and window operator construction from general graph metadata.
+//! Separate keyed, process, and window operator construction from graph metadata.
 
 use super::*;
 
@@ -123,6 +123,24 @@ impl GraphBuilder {
             input_types: vec![first_input_type_name, second_input_type_name],
             output_type: Some(type_name::<O>()),
             operator: Operator::KeyedCoProcess(process),
+        })
+    }
+
+    pub(crate) fn add_co_process<I1: 'static, I2: 'static, O: 'static>(
+        &mut self,
+        first_parent: StreamNodeId,
+        second_parent: StreamNodeId,
+        process: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "CoProcess".to_owned(),
+            kind: StreamNodeKind::CoProcess,
+            parents: vec![first_parent, second_parent],
+            input_type_ids: vec![TypeId::of::<I1>(), TypeId::of::<I2>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I1>(), type_name::<I2>()],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::CoProcess(process),
         })
     }
 

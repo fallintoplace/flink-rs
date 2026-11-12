@@ -300,6 +300,7 @@ pub(super) fn process_linear_incremental_output(
             Operator::Union
             | Operator::CoMap { .. }
             | Operator::CoFlatMap { .. }
+            | Operator::CoProcess(_)
             | Operator::Source(_)
             | Operator::IteratorSource(_)
             | Operator::PollingSource(_)
