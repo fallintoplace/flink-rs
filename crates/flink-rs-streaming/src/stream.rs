@@ -39,7 +39,6 @@ mod window_timers;
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
-use self::windowed_stream::*;
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 type WindowExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
