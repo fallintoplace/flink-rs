@@ -523,6 +523,17 @@ pub enum GraphValidationError {
         /// The type required by the target node.
         target_type: &'static str,
     },
+    /// A side-output tag is selected with an incompatible value type.
+    SideOutputTypeMismatch {
+        /// The side-output selection with the incompatible type.
+        node_id: StreamNodeId,
+        /// The tag shared by the incompatible declarations.
+        tag_id: String,
+        /// The emitted type, or the first selected type for an undeclared tag.
+        source_type: &'static str,
+        /// The value type requested by this selection.
+        target_type: &'static str,
+    },
     /// A node's operator kind does not match its runtime implementation.
     OperatorKindMismatch {
         /// The node with inconsistent operator metadata.
@@ -575,6 +586,15 @@ impl fmt::Display for GraphValidationError {
                     "runtime operator does not match node {node_id}'s kind"
                 )
             }
+            Self::SideOutputTypeMismatch {
+                node_id,
+                tag_id,
+                source_type,
+                target_type,
+            } => write!(
+                formatter,
+                "side output `{tag_id}` at node {node_id} expects {target_type}, but the tag is declared as {source_type}"
+            ),
             Self::Cycle => write!(formatter, "the active stream graph contains a cycle"),
         }
     }
@@ -589,11 +609,33 @@ pub(crate) struct ExecutableGraph {
 
 pub(crate) struct GraphBuilder {
     nodes: Vec<OperatorNode>,
+    side_output_types: HashMap<(StreamNodeId, String), (TypeId, &'static str)>,
 }
 
 impl GraphBuilder {
     pub(crate) fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            side_output_types: HashMap::new(),
+        }
+    }
+
+    // All source variants share the same output type metadata and no input edges.
+    fn add_typed_source<T: 'static>(
+        &mut self,
+        name: impl Into<String>,
+        operator: Operator,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: name.into(),
+            kind: StreamNodeKind::Source,
+            parents: Vec::new(),
+            input_type_ids: Vec::new(),
+            output_type_id: Some(TypeId::of::<T>()),
+            input_types: Vec::new(),
+            output_type: Some(type_name::<T>()),
+            operator,
+        })
     }
 
     pub(crate) fn add_source<T: 'static>(
@@ -601,16 +643,7 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: SourceFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::Source(source),
-        })
+        self.add_typed_source::<T>(name, Operator::Source(source))
     }
 
     pub(crate) fn add_iterator_source<T: 'static>(
@@ -618,16 +651,7 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: IteratorSourceFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::IteratorSource(source),
-        })
+        self.add_typed_source::<T>(name, Operator::IteratorSource(source))
     }
 
     pub(crate) fn add_polling_source<T: 'static>(
@@ -635,16 +659,7 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: PollingSourceFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::PollingSource(source),
-        })
+        self.add_typed_source::<T>(name, Operator::PollingSource(source))
     }
 
     pub(crate) fn add_rich_bounded_source<T: 'static>(
@@ -652,15 +667,26 @@ impl GraphBuilder {
         name: impl Into<String>,
         source: RichSourceFn,
     ) -> StreamNodeId {
+        self.add_typed_source::<T>(name, Operator::RichBoundedSource(source))
+    }
+
+    // Unary transformations all carry one typed input and one typed output.
+    fn add_typed_unary<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        name: &str,
+        kind: StreamNodeKind,
+        operator: Operator,
+    ) -> StreamNodeId {
         self.add_node(NodeSpec {
-            name: name.into(),
-            kind: StreamNodeKind::Source,
-            parents: Vec::new(),
-            input_type_ids: Vec::new(),
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: Vec::new(),
-            output_type: Some(type_name::<T>()),
-            operator: Operator::RichBoundedSource(source),
+            name: name.to_owned(),
+            kind,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(type_name::<O>()),
+            operator,
         })
     }
 
@@ -669,16 +695,7 @@ impl GraphBuilder {
         parent: StreamNodeId,
         map: MapFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "Map".to_owned(),
-            kind: StreamNodeKind::Map,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::Map(map),
-        })
+        self.add_typed_unary::<I, O>(parent, "Map", StreamNodeKind::Map, Operator::Map(map))
     }
 
     pub(crate) fn add_flat_map<I: 'static, O: 'static>(
@@ -686,16 +703,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         flat_map: FlatMapFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "FlatMap".to_owned(),
-            kind: StreamNodeKind::FlatMap,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::FlatMap(flat_map),
-        })
+        self.add_typed_unary::<I, O>(
+            parent,
+            "FlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::FlatMap(flat_map),
+        )
     }
 
     pub(crate) fn add_filter<T: 'static>(
@@ -703,16 +716,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         filter: FilterFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "Filter".to_owned(),
-            kind: StreamNodeKind::Filter,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
-            operator: Operator::Filter(filter),
-        })
+        self.add_typed_unary::<T, T>(
+            parent,
+            "Filter",
+            StreamNodeKind::Filter,
+            Operator::Filter(filter),
+        )
     }
 
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
@@ -720,16 +729,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "RichMap".to_owned(),
-            kind: StreamNodeKind::Map,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::RichMap(map),
-        })
+        self.add_typed_unary::<I, O>(
+            parent,
+            "RichMap",
+            StreamNodeKind::Map,
+            Operator::RichMap(map),
+        )
     }
 
     pub(crate) fn add_rich_flat_map<I: 'static, O: 'static>(
@@ -737,16 +742,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         flat_map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "RichFlatMap".to_owned(),
-            kind: StreamNodeKind::FlatMap,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::RichFlatMap(flat_map),
-        })
+        self.add_typed_unary::<I, O>(
+            parent,
+            "RichFlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::RichFlatMap(flat_map),
+        )
     }
 
     pub(crate) fn add_rich_filter<T: 'static>(
@@ -754,15 +755,31 @@ impl GraphBuilder {
         parent: StreamNodeId,
         filter: IncrementalFactoryFn,
     ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            "RichFilter",
+            StreamNodeKind::Filter,
+            Operator::RichFilter(filter),
+        )
+    }
+
+    fn add_key_routing<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        name: String,
+        kind: StreamNodeKind,
+        output_type_name: &'static str,
+        selector: MapFn,
+    ) -> StreamNodeId {
         self.add_node(NodeSpec {
-            name: "RichFilter".to_owned(),
-            kind: StreamNodeKind::Filter,
+            name,
+            kind,
             parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
-            operator: Operator::RichFilter(filter),
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(output_type_name),
+            operator: Operator::Map(selector),
         })
     }
 
@@ -772,16 +789,13 @@ impl GraphBuilder {
         output_type_name: &'static str,
         key_selector: MapFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "KeyBy".to_owned(),
-            kind: StreamNodeKind::KeyBy,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(output_type_name),
-            operator: Operator::Map(key_selector),
-        })
+        self.add_key_routing::<I, O>(
+            parent,
+            "KeyBy".to_owned(),
+            StreamNodeKind::KeyBy,
+            output_type_name,
+            key_selector,
+        )
     }
 
     pub(crate) fn add_key_group_partition<I: 'static, O: 'static>(
@@ -792,15 +806,32 @@ impl GraphBuilder {
         max_parallelism: usize,
         assign_subtask: MapFn,
     ) -> StreamNodeId {
+        self.add_key_routing::<I, O>(
+            parent,
+            format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
+            StreamNodeKind::KeyGroupPartition,
+            output_type_name,
+            assign_subtask,
+        )
+    }
+
+    fn add_stateful_unary<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        name: &str,
+        kind: StreamNodeKind,
+        input_type_name: &'static str,
+        operator: Operator,
+    ) -> StreamNodeId {
         self.add_node(NodeSpec {
-            name: format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
-            kind: StreamNodeKind::KeyGroupPartition,
+            name: name.to_owned(),
+            kind,
             parents: vec![parent],
             input_type_ids: vec![TypeId::of::<I>()],
             output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(output_type_name),
-            operator: Operator::Map(assign_subtask),
+            input_types: vec![input_type_name],
+            output_type: Some(type_name::<O>()),
+            operator,
         })
     }
 
@@ -810,16 +841,13 @@ impl GraphBuilder {
         input_type_name: &'static str,
         reducer: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "KeyedReduce".to_owned(),
-            kind: StreamNodeKind::Reduce,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![input_type_name],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::Reduce(reducer),
-        })
+        self.add_stateful_unary::<I, O>(
+            parent,
+            "KeyedReduce",
+            StreamNodeKind::Reduce,
+            input_type_name,
+            Operator::Reduce(reducer),
+        )
     }
 
     pub(crate) fn add_window_reduce<I: 'static, O: 'static>(
@@ -828,16 +856,13 @@ impl GraphBuilder {
         input_type_name: &'static str,
         reducer: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "WindowReduce".to_owned(),
-            kind: StreamNodeKind::WindowReduce,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![input_type_name],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::WindowReduce(reducer),
-        })
+        self.add_stateful_unary::<I, O>(
+            parent,
+            "WindowReduce",
+            StreamNodeKind::WindowReduce,
+            input_type_name,
+            Operator::WindowReduce(reducer),
+        )
     }
 
     pub(crate) fn add_window_aggregate<I: 'static, O: 'static>(
@@ -846,19 +871,25 @@ impl GraphBuilder {
         input_type_name: &'static str,
         aggregate: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "WindowAggregate".to_owned(),
-            kind: StreamNodeKind::WindowAggregate,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![input_type_name],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::WindowReduce(aggregate),
-        })
+        self.add_stateful_unary::<I, O>(
+            parent,
+            "WindowAggregate",
+            StreamNodeKind::WindowAggregate,
+            input_type_name,
+            Operator::WindowReduce(aggregate),
+        )
     }
 
-    pub(crate) fn add_side_output<T: 'static>(
+    pub(crate) fn register_side_output<T: 'static>(
+        &mut self,
+        producer: StreamNodeId,
+        tag_id: String,
+    ) {
+        self.side_output_types
+            .insert((producer, tag_id), (TypeId::of::<T>(), type_name::<T>()));
+    }
+
+    pub(crate) fn add_side_output<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
         tag_id: String,
@@ -867,10 +898,10 @@ impl GraphBuilder {
             name: format!("SideOutput({tag_id})"),
             kind: StreamNodeKind::SideOutput,
             parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(type_name::<O>()),
             operator: Operator::SideOutput(tag_id),
         })
     }
@@ -933,172 +964,5 @@ impl GraphBuilder {
         id
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn no_op_sink<T: 'static>(builder: &mut GraphBuilder, parent: StreamNodeId) -> StreamNodeId {
-        builder.add_sink::<T>(
-            parent,
-            Arc::new(|| Ok(())),
-            Arc::new(|_| Ok(())),
-            Arc::new(|| Ok(())),
-        )
-    }
-
-    fn validation_error(builder: &GraphBuilder) -> GraphValidationError {
-        match builder.executable_graph() {
-            Err(error) => error,
-            Ok(_) => panic!("expected the graph to be rejected"),
-        }
-    }
-
-    #[test]
-    fn graph_without_a_sink_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-
-        assert_eq!(validation_error(&builder), GraphValidationError::NoSinks);
-    }
-
-    #[test]
-    fn graph_without_a_source_on_the_sink_path_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let union = builder.add_union::<i32>(vec![source, source]);
-        no_op_sink::<i32>(&mut builder, union);
-        builder.nodes[union.index()].parents = vec![union, union];
-
-        assert_eq!(validation_error(&builder), GraphValidationError::NoSources);
-    }
-
-    #[test]
-    fn graph_with_a_cycle_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let union = builder.add_union::<i32>(vec![source, source]);
-        let map = builder.add_map::<i32, i32>(union, Arc::new(|_| Ok(Arc::new(0_i32))));
-        no_op_sink::<i32>(&mut builder, map);
-        builder.nodes[union.index()].parents[1] = map;
-
-        assert_eq!(validation_error(&builder), GraphValidationError::Cycle);
-    }
-
-    #[test]
-    fn graph_with_an_invalid_input_arity_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let map = builder.add_map::<i32, i64>(source, Arc::new(|_| Ok(Arc::new(0_i64))));
-        no_op_sink::<i64>(&mut builder, map);
-        builder.nodes[map.index()].parents.clear();
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::InvalidInputArity {
-                node_id: map,
-                kind: StreamNodeKind::Map,
-                expected: "exactly one input",
-                actual: 0,
-            }
-        );
-    }
-
-    #[test]
-    fn graph_with_a_missing_input_node_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let sink = no_op_sink::<i32>(&mut builder, source);
-        builder.nodes[sink.index()].parents[0] = StreamNodeId(usize::MAX);
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::InvalidNodeId {
-                node_id: StreamNodeId(usize::MAX),
-            }
-        );
-    }
-
-    #[test]
-    fn graph_with_a_mismatched_input_type_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
-        no_op_sink::<i32>(&mut builder, filter);
-        builder.nodes[filter.index()].input_type_ids[0] = TypeId::of::<String>();
-        builder.nodes[filter.index()].descriptor.input_types[0] = type_name::<String>();
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::InputTypeMismatch {
-                node_id: filter,
-                input_index: 0,
-                source_type: type_name::<i32>(),
-                target_type: type_name::<String>(),
-            }
-        );
-    }
-
-    #[test]
-    fn graph_with_inconsistent_type_metadata_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let sink = no_op_sink::<i32>(&mut builder, source);
-        builder.nodes[sink.index()].descriptor.input_types.clear();
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::InvalidTypeMetadata { node_id: sink }
-        );
-    }
-
-    #[test]
-    fn graph_with_an_inconsistent_type_name_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
-        no_op_sink::<i32>(&mut builder, filter);
-        builder.nodes[filter.index()].descriptor.input_types[0] = type_name::<String>();
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::InputTypeMismatch {
-                node_id: filter,
-                input_index: 0,
-                source_type: type_name::<i32>(),
-                target_type: type_name::<String>(),
-            }
-        );
-    }
-
-    #[test]
-    fn graph_with_a_node_id_mismatch_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
-        no_op_sink::<i32>(&mut builder, filter);
-        builder.nodes[filter.index()].descriptor.id = StreamNodeId(99);
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::NodeIdMismatch {
-                expected: filter,
-                actual: StreamNodeId(99),
-            }
-        );
-    }
-
-    #[test]
-    fn graph_with_a_mismatched_operator_implementation_is_rejected() {
-        let mut builder = GraphBuilder::new();
-        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-        let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
-        no_op_sink::<i32>(&mut builder, filter);
-        builder.nodes[filter.index()].operator = Operator::Map(Arc::new(|_| Ok(Arc::new(2_i32))));
-
-        assert_eq!(
-            validation_error(&builder),
-            GraphValidationError::OperatorKindMismatch { node_id: filter }
-        );
-    }
-}
+mod tests;

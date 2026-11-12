@@ -6,7 +6,36 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
 impl GraphBuilder {
-    pub(crate) fn executable_graph(&self) -> Result<ExecutableGraph, GraphValidationError> {
+    fn topological_sort(
+        active_ids: &[StreamNodeId],
+        mut indegree: Vec<usize>,
+        children: &[Vec<StreamNodeId>],
+    ) -> Result<Vec<StreamNodeId>, GraphValidationError> {
+        let mut ready = BinaryHeap::new();
+        for node_id in active_ids {
+            if indegree[node_id.0] == 0 {
+                ready.push(Reverse(node_id.0));
+            }
+        }
+        let mut topological_order = Vec::with_capacity(active_ids.len());
+        while let Some(Reverse(node_index)) = ready.pop() {
+            let node_id = StreamNodeId(node_index);
+            topological_order.push(node_id);
+            for child in &children[node_index] {
+                indegree[child.0] -= 1;
+                if indegree[child.0] == 0 {
+                    ready.push(Reverse(child.0));
+                }
+            }
+        }
+        if topological_order.len() != active_ids.len() {
+            return Err(GraphValidationError::Cycle);
+        }
+
+        Ok(topological_order)
+    }
+
+    fn sink_reachable_nodes(&self) -> Result<HashSet<StreamNodeId>, GraphValidationError> {
         let sinks = self
             .nodes
             .iter()
@@ -30,40 +59,46 @@ impl GraphBuilder {
             pending.extend(node.parents.iter().copied());
         }
 
+        Ok(active)
+    }
+
+    pub(crate) fn executable_graph(&self) -> Result<ExecutableGraph, GraphValidationError> {
+        let active = self.sink_reachable_nodes()?;
+
         let mut active_ids = active.iter().copied().collect::<Vec<_>>();
         active_ids.sort_unstable();
 
         let mut source_count = 0;
+        let mut selected_side_output_types = HashMap::new();
         let mut indegree = vec![0usize; self.nodes.len()];
         let mut children = vec![Vec::new(); self.nodes.len()];
         for node_id in &active_ids {
             let node = &self.nodes[node_id.0];
-            if node.descriptor.id != *node_id {
-                return Err(GraphValidationError::NodeIdMismatch {
-                    expected: *node_id,
-                    actual: node.descriptor.id,
-                });
-            }
-            let input_arity = node.descriptor.kind.input_arity();
-            if !input_arity.accepts(node.parents.len()) {
-                return Err(GraphValidationError::InvalidInputArity {
-                    node_id: *node_id,
-                    kind: node.descriptor.kind,
-                    expected: input_arity.description(),
-                    actual: node.parents.len(),
-                });
-            }
-            if !operator_matches_kind(node.descriptor.kind, &node.operator) {
-                return Err(GraphValidationError::OperatorKindMismatch { node_id: *node_id });
-            }
-            if node.input_types_len() != node.parents.len()
-                || node.input_type_ids.len() != node.parents.len()
-                || node.output_type_id.is_some() != node.descriptor.output_type.is_some()
-            {
-                return Err(GraphValidationError::InvalidTypeMetadata { node_id: *node_id });
-            }
+            validate_node_descriptor(*node_id, node)?;
             if node.descriptor.kind == StreamNodeKind::Source {
                 source_count += 1;
+            }
+            if let Operator::SideOutput(tag_id) = &node.operator {
+                let Some(output_type) = node.output_type_id else {
+                    return Err(GraphValidationError::InvalidTypeMetadata { node_id: *node_id });
+                };
+                let output_name = node.descriptor.output_type.unwrap_or("unknown");
+                let selected = selected_side_output_types
+                    .entry((node.parents[0], tag_id.as_str()))
+                    .or_insert_with(|| {
+                        self.side_output_types
+                            .get(&(node.parents[0], tag_id.clone()))
+                            .copied()
+                            .unwrap_or((output_type, output_name))
+                    });
+                if *selected != (output_type, output_name) {
+                    return Err(GraphValidationError::SideOutputTypeMismatch {
+                        node_id: *node_id,
+                        tag_id: tag_id.clone(),
+                        source_type: selected.1,
+                        target_type: output_name,
+                    });
+                }
             }
 
             for (input_index, parent_id) in node.parents.iter().copied().enumerate() {
@@ -111,26 +146,7 @@ impl GraphBuilder {
             return Err(GraphValidationError::NoSources);
         }
 
-        let mut ready = BinaryHeap::new();
-        for node_id in &active_ids {
-            if indegree[node_id.0] == 0 {
-                ready.push(Reverse(node_id.0));
-            }
-        }
-        let mut topological_order = Vec::with_capacity(active.len());
-        while let Some(Reverse(node_index)) = ready.pop() {
-            let node_id = StreamNodeId(node_index);
-            topological_order.push(node_id);
-            for child in &children[node_index] {
-                indegree[child.0] -= 1;
-                if indegree[child.0] == 0 {
-                    ready.push(Reverse(child.0));
-                }
-            }
-        }
-        if topological_order.len() != active.len() {
-            return Err(GraphValidationError::Cycle);
-        }
+        let topological_order = Self::topological_sort(&active_ids, indegree, &children)?;
 
         let graph_nodes = active_ids
             .iter()
@@ -165,6 +181,37 @@ impl GraphBuilder {
             .collect();
         Ok(ExecutableGraph { plan, nodes })
     }
+}
+
+fn validate_node_descriptor(
+    node_id: StreamNodeId,
+    node: &OperatorNode,
+) -> Result<(), GraphValidationError> {
+    if node.descriptor.id != node_id {
+        return Err(GraphValidationError::NodeIdMismatch {
+            expected: node_id,
+            actual: node.descriptor.id,
+        });
+    }
+    let input_arity = node.descriptor.kind.input_arity();
+    if !input_arity.accepts(node.parents.len()) {
+        return Err(GraphValidationError::InvalidInputArity {
+            node_id,
+            kind: node.descriptor.kind,
+            expected: input_arity.description(),
+            actual: node.parents.len(),
+        });
+    }
+    if !operator_matches_kind(node.descriptor.kind, &node.operator) {
+        return Err(GraphValidationError::OperatorKindMismatch { node_id });
+    }
+    if node.input_types_len() != node.parents.len()
+        || node.input_type_ids.len() != node.parents.len()
+        || node.output_type_id.is_some() != node.descriptor.output_type.is_some()
+    {
+        return Err(GraphValidationError::InvalidTypeMetadata { node_id });
+    }
+    Ok(())
 }
 
 impl OperatorNode {
