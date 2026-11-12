@@ -53,8 +53,8 @@ behavior, not just a similarly named API.
 - [x] Rich per-key reductions and per-window reductions and aggregations with
       per-execution lifecycle hooks
 - [x] Local keyed process functions with per-key value/list/map state,
-      event-time and processing-time timers, and lifecycle hooks; state and
-      timers are scoped to one execution and are not checkpointed
+      event-time and processing-time timers, typed side outputs, and lifecycle
+      hooks; state and timers are scoped to one execution and are not checkpointed
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
 - [x] Window `min_by`/`max_by` selection with first/last tie policies,

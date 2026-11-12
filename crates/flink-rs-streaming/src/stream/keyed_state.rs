@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Provide execution-local keyed state and timers to process functions.
+//! Provide execution-local keyed state, timers, and side outputs to process functions.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -12,7 +12,7 @@ use crate::graph::{
     BatchError, IncrementalOperator, IncrementalOutput, RuntimeEvent, RuntimeRecord,
 };
 
-use super::{KeyedValue, rich_input};
+use super::{KeyedValue, OutputTag, rich_input};
 
 /// Names one typed value held for each key by a [`KeyedProcessFunction`].
 ///
@@ -601,7 +601,7 @@ where
     }
 }
 
-/// Context provided while a keyed process function handles one record.
+/// Context provided while a keyed process function handles a record or timer.
 pub struct KeyedProcessContext<'a, K> {
     key: &'a K,
     timestamp: Option<i64>,
@@ -609,6 +609,7 @@ pub struct KeyedProcessContext<'a, K> {
     state: &'a mut KeyedStateStore,
     schema: &'a mut KeyedStateSchema,
     timer_service: KeyedTimerService<'a, K>,
+    side_outputs: &'a mut HashMap<String, Vec<RuntimeEvent>>,
 }
 
 impl<'ctx, K> KeyedProcessContext<'ctx, K> {
@@ -630,6 +631,23 @@ impl<'ctx, K> KeyedProcessContext<'ctx, K> {
     /// Returns the timer service for the current key.
     pub fn timer_service(&mut self) -> &mut KeyedTimerService<'ctx, K> {
         &mut self.timer_service
+    }
+
+    /// Emits `value` to the stream identified by `output_tag`.
+    ///
+    /// The side output keeps the optional record timestamp, or the firing
+    /// timer timestamp when called from `on_timer`.
+    pub fn output<T>(&mut self, output_tag: &OutputTag<T>, value: T)
+    where
+        T: Send + Sync + 'static,
+    {
+        self.side_outputs
+            .entry(output_tag.id().to_owned())
+            .or_default()
+            .push(RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::new(value),
+                self.timestamp,
+            )));
     }
 
     /// Returns a handle to the current key's named value state.
@@ -670,7 +688,8 @@ impl<'ctx, K> KeyedProcessContext<'ctx, K> {
     }
 }
 
-/// Processes keyed records with per-key state and event-time or processing-time timers.
+/// Processes keyed records with per-key state, event-time and processing-time
+/// timers, and typed side outputs.
 ///
 /// A fresh function and state store are created for each local execution.
 /// State is held in memory and is not serialized or included in checkpoints.
@@ -741,9 +760,17 @@ where
     U: Send + Sync + 'static,
     F: KeyedProcessFunction<K, T, U>,
 {
-    fn incremental_output(&self, events: Vec<RuntimeEvent>) -> IncrementalOutput {
+    fn incremental_output(
+        &self,
+        events: Vec<RuntimeEvent>,
+        side_outputs: HashMap<String, Vec<RuntimeEvent>>,
+    ) -> IncrementalOutput {
         IncrementalOutput {
-            output: crate::graph::OperatorOutput::main(events),
+            output: crate::graph::OperatorOutput {
+                main: events,
+                side_outputs,
+                late_records_dropped: 0,
+            },
             current_processing_time: self.current_processing_time,
             next_processing_time_timer: self.timers.processing_time.next_timestamp(),
         }
@@ -758,6 +785,7 @@ where
         time_domain: KeyedTimeDomain,
         due_through: i64,
         output: &mut Vec<RuntimeEvent>,
+        side_outputs: &mut HashMap<String, Vec<RuntimeEvent>>,
     ) -> Result<(), BatchError> {
         loop {
             let due = self.timers.queue_mut(time_domain).pop_due(due_through);
@@ -787,6 +815,7 @@ where
                         current_watermark: self.current_watermark,
                         timers: &mut self.timers,
                     },
+                    side_outputs,
                 };
                 let values =
                     self.function
@@ -823,10 +852,12 @@ where
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
         self.advance_processing_time();
         let mut output = Vec::new();
+        let mut side_outputs = HashMap::new();
         self.fire_due_timers(
             KeyedTimeDomain::ProcessingTime,
             self.current_processing_time,
             &mut output,
+            &mut side_outputs,
         )?;
 
         match event {
@@ -856,6 +887,7 @@ where
                         current_watermark: self.current_watermark,
                         timers: &mut self.timers,
                     },
+                    side_outputs: &mut side_outputs,
                 };
                 let values = self
                     .function
@@ -873,11 +905,13 @@ where
                     KeyedTimeDomain::ProcessingTime,
                     self.current_processing_time,
                     &mut output,
+                    &mut side_outputs,
                 )?;
                 self.fire_due_timers(
                     KeyedTimeDomain::EventTime,
                     self.current_watermark,
                     &mut output,
+                    &mut side_outputs,
                 )?;
             }
             RuntimeEvent::Watermark(watermark) => {
@@ -886,24 +920,27 @@ where
                     KeyedTimeDomain::EventTime,
                     self.current_watermark,
                     &mut output,
+                    &mut side_outputs,
                 )?;
                 output.push(event.clone());
             }
             event => output.push(event.clone()),
         }
 
-        Ok(self.incremental_output(output))
+        Ok(self.incremental_output(output, side_outputs))
     }
 
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
         self.advance_processing_time();
         let mut output = Vec::new();
+        let mut side_outputs = HashMap::new();
         self.fire_due_timers(
             KeyedTimeDomain::ProcessingTime,
             self.current_processing_time,
             &mut output,
+            &mut side_outputs,
         )?;
-        Ok(self.incremental_output(output))
+        Ok(self.incremental_output(output, side_outputs))
     }
 
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
