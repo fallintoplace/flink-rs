@@ -4,7 +4,7 @@
 use super::*;
 
 impl GraphBuilder {
-    pub(crate) fn add_side_output<T: 'static>(
+    pub(crate) fn add_side_output<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
         tag_id: String,
@@ -13,10 +13,10 @@ impl GraphBuilder {
             name: format!("SideOutput({tag_id})"),
             kind: StreamNodeKind::SideOutput,
             parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(type_name::<O>()),
             operator: Operator::SideOutput(tag_id),
         })
     }
@@ -58,4 +58,5 @@ impl GraphBuilder {
             },
         })
     }
+
 }
