@@ -799,7 +799,7 @@ fn execute_incremental_graph_with_dispatch(
 }
 
 fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> Vec<NodeMetrics> {
-    let metrics = order
+    order
         .iter()
         .map(|node_id| {
             let counters = counters.get(node_id).copied().unwrap_or_default();
