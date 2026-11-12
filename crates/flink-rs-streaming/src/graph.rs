@@ -762,22 +762,39 @@ impl GraphBuilder {
         )
     }
 
+    fn add_key_routing<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        name: String,
+        kind: StreamNodeKind,
+        output_type_name: &'static str,
+        selector: MapFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name,
+            kind,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(output_type_name),
+            operator: Operator::Map(selector),
+        })
+    }
+
     pub(crate) fn add_key_by<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
         output_type_name: &'static str,
         key_selector: MapFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "KeyBy".to_owned(),
-            kind: StreamNodeKind::KeyBy,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(output_type_name),
-            operator: Operator::Map(key_selector),
-        })
+        self.add_key_routing::<I, O>(
+            parent,
+            "KeyBy".to_owned(),
+            StreamNodeKind::KeyBy,
+            output_type_name,
+            key_selector,
+        )
     }
 
     pub(crate) fn add_key_group_partition<I: 'static, O: 'static>(
@@ -788,16 +805,13 @@ impl GraphBuilder {
         max_parallelism: usize,
         assign_subtask: MapFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
-            kind: StreamNodeKind::KeyGroupPartition,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(output_type_name),
-            operator: Operator::Map(assign_subtask),
-        })
+        self.add_key_routing::<I, O>(
+            parent,
+            format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
+            StreamNodeKind::KeyGroupPartition,
+            output_type_name,
+            assign_subtask,
+        )
     }
 
     fn add_stateful_unary<I: 'static, O: 'static>(
