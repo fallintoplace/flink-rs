@@ -32,7 +32,7 @@ pub(super) fn process_incremental_output(
         }
         let parent_output = parent_outputs[0].1;
         let events = match &node.operator {
-            Operator::SideOutput(tag_id) => side_output_events(parent_output, tag_id),
+            Operator::SideOutput(tag_id) => side_output_events(node, parent_output, tag_id)?,
             Operator::Union => Vec::new(),
             _ => parent_output.main.clone(),
         };
