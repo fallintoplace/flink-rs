@@ -322,6 +322,36 @@ struct PollingTimerSnapshot {
 
 type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
 
+fn build_incremental_source(
+    node: &OperatorNode,
+) -> Result<Option<IncrementalSource>, ExecutionError> {
+    let source = match &node.operator {
+        Operator::Source(factory) => Some(IncrementalSource::Bounded {
+            events: run_source(node, factory)?,
+            next_event: 0,
+        }),
+        Operator::IteratorSource(factory) => {
+            let events = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            Some(IncrementalSource::Iterator {
+                events,
+                emitted_final_watermark: false,
+            })
+        }
+        Operator::PollingSource(factory) => {
+            let factory = Arc::clone(factory);
+            let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            Some(IncrementalSource::Polling(source))
+        }
+        Operator::RichBoundedSource(factory) => {
+            let factory = Arc::clone(factory);
+            let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+            Some(IncrementalSource::RichBounded(source))
+        }
+        _ => None,
+    };
+    Ok(source)
+}
+
 /// Runs bounded and polling inputs through the event-at-a-time executor.
 fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
     execute_incremental_graph_with_dispatch(graph, true)
@@ -358,30 +388,7 @@ fn execute_incremental_graph_with_dispatch(
     let setup = (|| {
         for (order_index, node_id) in order.iter().enumerate() {
             let node = graph.nodes.get(node_id).expect("validated graph node");
-            let source = match &node.operator {
-                Operator::Source(factory) => Some(IncrementalSource::Bounded {
-                    events: run_source(node, factory)?,
-                    next_event: 0,
-                }),
-                Operator::IteratorSource(factory) => {
-                    let events = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::Iterator {
-                        events,
-                        emitted_final_watermark: false,
-                    })
-                }
-                Operator::PollingSource(factory) => {
-                    let factory = Arc::clone(factory);
-                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::Polling(source))
-                }
-                Operator::RichBoundedSource(factory) => {
-                    let factory = Arc::clone(factory);
-                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::RichBounded(source))
-                }
-                _ => None,
-            };
+            let source = build_incremental_source(node)?;
             if let Some(source) = source {
                 sources.push(IncrementalSourceState {
                     node_id: *node_id,
