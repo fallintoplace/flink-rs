@@ -1999,6 +1999,31 @@ where
         }
     }
 
+    /// Assigns every input record to an event-time or global window.
+    ///
+    /// All values share one key, so each window contains records from the full
+    /// stream. Use this when a window should not be split by a selected key.
+    pub fn window_all<A, W: Window>(&self, assigner: A) -> WindowedStream<(), T, A, W>
+    where
+        A: EventTimeWindowAssigner<T, W>,
+    {
+        self.key_by(|_| ()).window::<A, W>(assigner)
+    }
+
+    /// Assigns every input record to a processing-time window.
+    ///
+    /// All values share one key, so each window contains records from the full
+    /// stream. Use this when a window should not be split by a selected key.
+    pub fn processing_time_window_all<A, W: Window>(
+        &self,
+        assigner: A,
+    ) -> WindowedStream<(), T, A, W>
+    where
+        A: ProcessingTimeWindowAssigner<T, W>,
+    {
+        self.key_by(|_| ()).processing_time_window::<A, W>(assigner)
+    }
+
     /// Merges this stream with streams from the same environment.
     ///
     /// The bounded runtime merges input events in deterministic round-robin
