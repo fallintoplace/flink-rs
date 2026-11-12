@@ -124,6 +124,8 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::RichBoundedSource(_)
         | Operator::Map(_)
         | Operator::FlatMap(_)
+        | Operator::CoMap { .. }
+        | Operator::CoFlatMap { .. }
         | Operator::Filter(_)
         | Operator::RichMap(_)
         | Operator::RichFlatMap(_)
@@ -199,7 +201,9 @@ fn dispatch_bounded_operator(
         Operator::SideOutput(tag_id) => {
             OperatorOutput::main(side_output_events(node, input_outputs[0], tag_id)?)
         }
-        Operator::KeyedCoProcess(_) => return Err(unsupported_incremental_graph()),
+        Operator::CoMap { .. } | Operator::CoFlatMap { .. } | Operator::KeyedCoProcess(_) => {
+            return Err(unsupported_incremental_graph());
+        }
         Operator::Union => OperatorOutput::main(run_union(node, input_outputs)?),
         Operator::Sink {
             open,
@@ -454,7 +458,9 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             | Operator::KeyedProcess(_)
             | Operator::WindowReduce(_)
             | Operator::SideOutput(_) => node.parents.len() == 1,
-            Operator::KeyedCoProcess(_) => node.parents.len() == 2,
+            Operator::CoMap { .. } | Operator::CoFlatMap { .. } | Operator::KeyedCoProcess(_) => {
+                node.parents.len() == 2
+            }
             Operator::Union => node.parents.len() >= 2,
             Operator::Sink { .. } => {
                 sink_count += 1;

@@ -214,6 +214,14 @@ pub(crate) enum Operator {
     RichBoundedSource(RichSourceFn),
     Map(MapFn),
     FlatMap(FlatMapFn),
+    CoMap {
+        first: MapFn,
+        second: MapFn,
+    },
+    CoFlatMap {
+        first: FlatMapFn,
+        second: FlatMapFn,
+    },
     Filter(FilterFn),
     RichMap(IncrementalFactoryFn),
     RichFlatMap(IncrementalFactoryFn),
@@ -277,6 +285,10 @@ pub enum StreamNodeKind {
     Map,
     /// A one-to-zero-or-more value transformation.
     FlatMap,
+    /// A two-input transformation with one output for each input record.
+    CoMap,
+    /// A two-input transformation with zero or more outputs for each input record.
+    CoFlatMap,
     /// A predicate that keeps or drops each input record.
     Filter,
     /// A key selector used to create a keyed stream.
@@ -308,6 +320,8 @@ impl StreamNodeKind {
             Self::Source => "Source",
             Self::Map => "Map",
             Self::FlatMap => "FlatMap",
+            Self::CoMap => "CoMap",
+            Self::CoFlatMap => "CoFlatMap",
             Self::Filter => "Filter",
             Self::KeyBy => "KeyBy",
             Self::KeyGroupPartition => "KeyGroupPartition",
@@ -336,7 +350,7 @@ impl StreamNodeKind {
             | Self::WindowAggregate
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
-            Self::KeyedCoProcess => InputArity::Exact(2),
+            Self::CoMap | Self::CoFlatMap | Self::KeyedCoProcess => InputArity::Exact(2),
             Self::Union => InputArity::AtLeast(2),
         }
     }

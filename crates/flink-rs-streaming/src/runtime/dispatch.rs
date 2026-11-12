@@ -3,6 +3,61 @@
 
 use super::*;
 
+fn run_connected_inputs(
+    node: &OperatorNode,
+    inputs: &[(usize, &OperatorOutput)],
+    union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
+    counters: &mut ExecutionCounters,
+    mut process_record: impl FnMut(
+        usize,
+        &RuntimeRecord,
+        usize,
+    ) -> Result<Vec<RuntimeEvent>, ExecutionError>,
+) -> Result<OperatorOutput, ExecutionError> {
+    let input_records = inputs.iter().try_fold(0usize, |total, (_, input)| {
+        total.checked_add(record_count(&input.main))
+    });
+    let input_records = input_records.ok_or(ExecutionError::RecordCountOverflow {
+        node_id: node.descriptor.id,
+    })?;
+    let mut record_index = add_incremental_records_in(counters, node.descriptor.id, input_records)?;
+    let mut output = OperatorOutput::default();
+    let mut positions = vec![0usize; inputs.len()];
+
+    loop {
+        let mut advanced = false;
+        for (input_position, (channel, input)) in inputs.iter().enumerate() {
+            let Some(event) = input.main.get(positions[input_position]) else {
+                continue;
+            };
+            positions[input_position] += 1;
+            advanced = true;
+
+            if let RuntimeEvent::Record(record) = event {
+                output
+                    .main
+                    .extend(process_record(*channel, record, record_index)?);
+                record_index += 1;
+                continue;
+            }
+
+            let state = union_states
+                .get_mut(&node.descriptor.id)
+                .expect("connected operator watermark state was initialized");
+            let one_event = OperatorOutput::main(vec![event.clone()]);
+            output
+                .main
+                .extend(run_union_inputs(node, &[(*channel, &one_event)], state)?);
+        }
+
+        if !advanced {
+            break;
+        }
+    }
+
+    Ok(output)
+}
+
 fn run_keyed_co_process_inputs(
     node: &OperatorNode,
     inputs: &[(usize, &OperatorOutput)],
@@ -93,7 +148,10 @@ pub(super) fn process_incremental_output(
         let parent_output = parent_outputs[0].1;
         let events = match &node.operator {
             Operator::SideOutput(tag_id) => side_output_events(node, parent_output, tag_id)?,
-            Operator::Union | Operator::KeyedCoProcess(_) => Vec::new(),
+            Operator::Union
+            | Operator::CoMap { .. }
+            | Operator::CoFlatMap { .. }
+            | Operator::KeyedCoProcess(_) => Vec::new(),
             _ => parent_output.main.clone(),
         };
         let output = match &node.operator {
@@ -103,6 +161,41 @@ pub(super) fn process_incremental_output(
                 operators,
                 union_states,
                 counters,
+            )?,
+            Operator::CoMap { first, second } => run_connected_inputs(
+                node,
+                &parent_outputs,
+                union_states,
+                counters,
+                |channel, record, record_index| {
+                    let mapper = if channel == 0 { first } else { second };
+                    let value = callback(node, OperatorStage::Process, Some(record_index), || {
+                        mapper(record)
+                    })?;
+                    Ok(vec![RuntimeEvent::Record(RuntimeRecord::new(
+                        value,
+                        record.timestamp,
+                    ))])
+                },
+            )?,
+            Operator::CoFlatMap { first, second } => run_connected_inputs(
+                node,
+                &parent_outputs,
+                union_states,
+                counters,
+                |channel, record, record_index| {
+                    let mapper = if channel == 0 { first } else { second };
+                    let values =
+                        callback(node, OperatorStage::Process, Some(record_index), || {
+                            mapper(record)
+                        })?;
+                    Ok(values
+                        .into_iter()
+                        .map(|value| {
+                            RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
+                        })
+                        .collect())
+                },
             )?,
             Operator::Map(mapper) => run_incremental_map(node, &events, mapper, counters)?,
             Operator::FlatMap(mapper) => run_incremental_flat_map(node, &events, mapper, counters)?,

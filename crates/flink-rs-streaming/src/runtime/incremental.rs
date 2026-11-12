@@ -52,7 +52,13 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     closed: false,
                 });
             }
-            if matches!(node.operator, Operator::Union | Operator::KeyedCoProcess(_)) {
+            if matches!(
+                node.operator,
+                Operator::Union
+                    | Operator::CoMap { .. }
+                    | Operator::CoFlatMap { .. }
+                    | Operator::KeyedCoProcess(_)
+            ) {
                 union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
             }
             let factory = match &node.operator {

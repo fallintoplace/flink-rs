@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Build keyed operators that consume two typed stream inputs.
+//! Build operators that consume two typed stream inputs.
 
 use super::*;
 
@@ -16,6 +16,152 @@ where
 {
     pub(super) fn new(first: DataStream<T1>, second: DataStream<T2>) -> Self {
         Self { first, second }
+    }
+
+    /// Maps records from either input to one output value.
+    ///
+    /// Each input has its own callback because the input types can differ.
+    /// Record timestamps and merged input watermarks are preserved.
+    pub fn map<U, F1, F2>(self, first_mapper: F1, second_mapper: F2) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F1: Fn(&T1) -> U + Send + Sync + 'static,
+        F2: Fn(&T2) -> U + Send + Sync + 'static,
+    {
+        let first: MapFn = Arc::new(move |record| {
+            let value = typed_value::<T1>(record)?;
+            Ok(Arc::new(first_mapper(value)) as SharedValue)
+        });
+        let second: MapFn = Arc::new(move |record| {
+            let value = typed_value::<T2>(record)?;
+            Ok(Arc::new(second_mapper(value)) as SharedValue)
+        });
+        self.add_co_map(first, second)
+    }
+
+    /// Maps records from either input to one output, with fallible callbacks.
+    ///
+    /// A callback error stops execution and reports the connected operator's
+    /// input record index. Record timestamps and merged input watermarks are
+    /// preserved.
+    pub fn try_map<U, F1, F2, E1, E2>(self, first_mapper: F1, second_mapper: F2) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F1: Fn(&T1) -> Result<U, E1> + Send + Sync + 'static,
+        F2: Fn(&T2) -> Result<U, E2> + Send + Sync + 'static,
+        E1: fmt::Display,
+        E2: fmt::Display,
+    {
+        let first: MapFn = Arc::new(move |record| {
+            let value = typed_value::<T1>(record)?;
+            first_mapper(value)
+                .map(|value| Arc::new(value) as SharedValue)
+                .map_err(|error| error.to_string())
+        });
+        let second: MapFn = Arc::new(move |record| {
+            let value = typed_value::<T2>(record)?;
+            second_mapper(value)
+                .map(|value| Arc::new(value) as SharedValue)
+                .map_err(|error| error.to_string())
+        });
+        self.add_co_map(first, second)
+    }
+
+    /// Maps records from either input to zero or more output values.
+    ///
+    /// Each input has its own callback because the input types can differ.
+    /// Every emitted record keeps its input timestamp.
+    pub fn flat_map<U, F1, F2, I1, I2>(self, first_mapper: F1, second_mapper: F2) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F1: Fn(&T1) -> I1 + Send + Sync + 'static,
+        F2: Fn(&T2) -> I2 + Send + Sync + 'static,
+        I1: IntoIterator<Item = U>,
+        I2: IntoIterator<Item = U>,
+    {
+        let first: FlatMapFn = Arc::new(move |record| {
+            let value = typed_value::<T1>(record)?;
+            Ok(first_mapper(value)
+                .into_iter()
+                .map(|value| Arc::new(value) as SharedValue)
+                .collect())
+        });
+        let second: FlatMapFn = Arc::new(move |record| {
+            let value = typed_value::<T2>(record)?;
+            Ok(second_mapper(value)
+                .into_iter()
+                .map(|value| Arc::new(value) as SharedValue)
+                .collect())
+        });
+        self.add_co_flat_map(first, second)
+    }
+
+    /// Maps records from either input to zero or more outputs, with fallible callbacks.
+    ///
+    /// A callback error stops execution and reports the connected operator's
+    /// input record index. Every emitted record keeps its input timestamp.
+    pub fn try_flat_map<U, F1, F2, I1, I2, E1, E2>(
+        self,
+        first_mapper: F1,
+        second_mapper: F2,
+    ) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        F1: Fn(&T1) -> Result<I1, E1> + Send + Sync + 'static,
+        F2: Fn(&T2) -> Result<I2, E2> + Send + Sync + 'static,
+        I1: IntoIterator<Item = U>,
+        I2: IntoIterator<Item = U>,
+        E1: fmt::Display,
+        E2: fmt::Display,
+    {
+        let first: FlatMapFn = Arc::new(move |record| {
+            let value = typed_value::<T1>(record)?;
+            first_mapper(value)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|value| Arc::new(value) as SharedValue)
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        });
+        let second: FlatMapFn = Arc::new(move |record| {
+            let value = typed_value::<T2>(record)?;
+            second_mapper(value)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|value| Arc::new(value) as SharedValue)
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        });
+        self.add_co_flat_map(first, second)
+    }
+
+    fn add_co_map<U>(&self, first: MapFn, second: MapFn) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+    {
+        let node_id = self.first.environment.lock_graph().add_co_map::<T1, T2, U>(
+            self.first.node_id,
+            self.second.node_id,
+            first,
+            second,
+        );
+        self.first.stream_for_node(node_id)
+    }
+
+    fn add_co_flat_map<U>(&self, first: FlatMapFn, second: FlatMapFn) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+    {
+        let node_id = self
+            .first
+            .environment
+            .lock_graph()
+            .add_co_flat_map::<T1, T2, U>(self.first.node_id, self.second.node_id, first, second);
+        self.first.stream_for_node(node_id)
     }
 
     /// Selects a common key independently from each input stream.

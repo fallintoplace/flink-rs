@@ -298,6 +298,8 @@ pub(super) fn process_linear_incremental_output(
                 OperatorOutput::default()
             }
             Operator::Union
+            | Operator::CoMap { .. }
+            | Operator::CoFlatMap { .. }
             | Operator::Source(_)
             | Operator::IteratorSource(_)
             | Operator::PollingSource(_)
