@@ -277,13 +277,12 @@ fn dispatch_bounded_operator(
     let output = match &node.operator {
         Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
         Operator::IteratorSource(source) => {
-            let events =
-                callback(
-                    node,
-                    OperatorStage::Process,
-                    None,
-                    || Ok(source().collect()),
-                )?;
+            let events = callback(
+                node,
+                OperatorStage::Process,
+                None,
+                || Ok(source().collect()),
+            )?;
             OperatorOutput::main(finish_bounded_source(events))
         }
         Operator::RichBoundedSource(source) => {
