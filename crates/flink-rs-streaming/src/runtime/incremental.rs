@@ -116,38 +116,31 @@ pub(super) fn execute_incremental_graph_with_dispatch(
         && order.len() == 3
         && matches!(&ordered_nodes[1].operator, Operator::Map(_))
         && matches!(&ordered_nodes[2].operator, Operator::Sink { .. });
+    let loop_config = IncrementalSourceLoopConfig {
+        graph: &graph,
+        order: &order,
+        ordered_nodes: &ordered_nodes,
+        linear_dispatch,
+        single_event_dispatch,
+        has_polling_sources,
+    };
     let (execution, loop_operators) = if direct_iterator_map_sink_dispatch {
         execute_incremental_source_loop::<DirectIteratorMapSinkDispatch>(
-            &graph,
-            &order,
-            &ordered_nodes,
-            linear_dispatch,
-            single_event_dispatch,
-            has_polling_sources,
+            loop_config,
             &mut sources,
             operators,
             &mut union_states,
         )
     } else if direct_iterator_dispatch {
         execute_incremental_source_loop::<DirectIteratorEventDispatch>(
-            &graph,
-            &order,
-            &ordered_nodes,
-            linear_dispatch,
-            single_event_dispatch,
-            has_polling_sources,
+            loop_config,
             &mut sources,
             operators,
             &mut union_states,
         )
     } else {
         execute_incremental_source_loop::<SourceStatusEventDispatch>(
-            &graph,
-            &order,
-            &ordered_nodes,
-            linear_dispatch,
-            single_event_dispatch,
-            has_polling_sources,
+            loop_config,
             &mut sources,
             operators,
             &mut union_states,
@@ -185,6 +178,17 @@ trait SingleEventSourceDispatch {
         counters: &mut ExecutionCounters,
     ) -> Result<(), ExecutionError>;
 }
+
+#[derive(Clone, Copy)]
+struct IncrementalSourceLoopConfig<'a> {
+    graph: &'a ExecutableGraph,
+    order: &'a [StreamNodeId],
+    ordered_nodes: &'a [&'a OperatorNode],
+    linear_dispatch: bool,
+    single_event_dispatch: bool,
+    has_polling_sources: bool,
+}
+
 struct SourceStatusEventDispatch;
 impl SingleEventSourceDispatch for SourceStatusEventDispatch {
     const DIRECT_ITERATOR: bool = false;
@@ -244,12 +248,7 @@ impl SingleEventSourceDispatch for DirectIteratorMapSinkDispatch {
 }
 
 fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
-    graph: &ExecutableGraph,
-    order: &[StreamNodeId],
-    ordered_nodes: &[&OperatorNode],
-    linear_dispatch: bool,
-    single_event_dispatch: bool,
-    has_polling_sources: bool,
+    config: IncrementalSourceLoopConfig<'_>,
     sources: &mut [IncrementalSourceState],
     mut operators: IncrementalOperators,
     union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
@@ -257,6 +256,14 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
     Result<ExecutionCounters, ExecutionError>,
     IncrementalOperators,
 ) {
+    let IncrementalSourceLoopConfig {
+        graph,
+        order,
+        ordered_nodes,
+        linear_dispatch,
+        single_event_dispatch,
+        has_polling_sources,
+    } = config;
     let execution = (|| {
         run_rich_bounded_sources(sources, &graph.nodes)?;
         let mut counters = ExecutionCounters::default();
@@ -264,7 +271,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
         loop {
             let (max_wait, timer_snapshots) = if has_polling_sources {
                 prepare_polling_source_wait(
-                    &order,
+                    order,
                     &graph.nodes,
                     &mut operators,
                     union_states,
@@ -292,7 +299,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                 process_polling_source_wait(
                     Duration::ZERO,
                     &timer_snapshots,
-                    &order,
+                    order,
                     &graph.nodes,
                     &mut operators,
                     union_states,
@@ -301,23 +308,13 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
             }
             match result {
                 RuntimeSourcePoll::Event(event) => {
-                    if D::DIRECT_ITERATOR {
+                    if D::DIRECT_ITERATOR || single_event_dispatch {
                         D::process_single_event(
                             event,
                             &mut sources[source_index].status,
                             source_order_index,
-                            &order,
-                            &ordered_nodes,
-                            &mut operators,
-                            &mut counters,
-                        )?;
-                    } else if single_event_dispatch {
-                        D::process_single_event(
-                            event,
-                            &mut sources[source_index].status,
-                            source_order_index,
-                            &order,
-                            &ordered_nodes,
+                            order,
+                            ordered_nodes,
                             &mut operators,
                             &mut counters,
                         )?;
@@ -332,8 +329,8 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                                 process_linear_incremental_output(
                                     output,
                                     source_order_index,
-                                    &order,
-                                    &ordered_nodes,
+                                    order,
+                                    ordered_nodes,
                                     &mut operators,
                                     &mut counters,
                                 )?;
@@ -341,7 +338,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                                 process_incremental_output(
                                     output,
                                     source_order_index,
-                                    &order,
+                                    order,
                                     &graph.nodes,
                                     &mut operators,
                                     union_states,
@@ -366,7 +363,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                     process_polling_source_wait(
                         waited,
                         &timer_snapshots,
-                        &order,
+                        order,
                         &graph.nodes,
                         &mut operators,
                         union_states,
@@ -382,7 +379,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                                 WatermarkStatus::Active,
                             )]),
                             source_order_index,
-                            &order,
+                            order,
                             &graph.nodes,
                             &mut operators,
                             union_states,
@@ -395,7 +392,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                                 flink_rs_core::Watermark::MAX,
                             )]),
                             source_order_index,
-                            &order,
+                            order,
                             &graph.nodes,
                             &mut operators,
                             union_states,
@@ -416,7 +413,7 @@ fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
                         emit_incremental_output(
                             output,
                             index,
-                            &order,
+                            order,
                             &graph.nodes,
                             &mut operators,
                             union_states,
