@@ -15,12 +15,7 @@ pub(super) fn poll_multi_source(
             continue;
         }
         let source = &mut sources[source_index];
-        let node = nodes
-            .get(&source.node_id)
-            .expect("validated incremental source node");
-        let result = callback(node, OperatorStage::Process, None, || {
-            source.source.poll_next(Some(Duration::ZERO))
-        })?;
+        let result = poll_incremental_source(source, nodes, Some(Duration::ZERO))?;
         if matches!(result, RuntimeSourcePoll::Pending) {
             continue;
         }
@@ -36,14 +31,13 @@ pub(super) fn poll_multi_source(
         .unwrap_or(MULTI_SOURCE_POLL_INTERVAL)
         .min(MULTI_SOURCE_POLL_INTERVAL);
     let source = &mut sources[source_index];
-    let node = nodes
-        .get(&source.node_id)
-        .expect("validated incremental source node");
-    let result = callback(node, OperatorStage::Process, None, || {
-        source.source.poll_next(Some(wait))
-    })?;
+    let result = poll_incremental_source(source, nodes, Some(wait))?;
     *next_source_index = (source_index + 1) % sources.len();
     Ok((source_index, result, Some(wait)))
+}
+
+fn repeats_due_processing_timer(previous: Option<i64>, next: Option<i64>, now: i64) -> bool {
+    previous.is_some_and(|deadline| deadline <= now) && next.is_some_and(|deadline| deadline <= now)
 }
 
 pub(super) fn prepare_polling_source_wait(
@@ -76,9 +70,7 @@ pub(super) fn prepare_polling_source_wait(
         let operator = operators.get(node_id).expect("stateful graph node");
         let current_time = operator.current_processing_time();
         let next_deadline = operator.next_processing_time_timer();
-        if previous_deadline.is_some_and(|deadline| deadline <= current_time)
-            && next_deadline.is_some_and(|deadline| deadline <= current_time)
-        {
+        if repeats_due_processing_timer(previous_deadline, next_deadline, current_time) {
             return Err(operator_failure(
                 node,
                 None,
@@ -141,11 +133,7 @@ pub(super) fn process_polling_source_wait(
                     "processing-time clock did not advance during the requested source wait",
                 ));
             }
-            if snapshot
-                .next_deadline
-                .is_some_and(|deadline| deadline <= current_time)
-                && next_deadline.is_some_and(|deadline| deadline <= current_time)
-            {
+            if repeats_due_processing_timer(snapshot.next_deadline, next_deadline, current_time) {
                 return Err(operator_failure(
                     node,
                     None,

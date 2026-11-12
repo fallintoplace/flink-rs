@@ -317,6 +317,31 @@ fn sliding_windows_handle_negative_timestamps_and_size_smaller_than_slide() {
 }
 
 #[test]
+fn sliding_window_assignment_reuses_and_clears_the_output_buffer() {
+    let assigner = SlidingEventTimeWindows::new(10, 5, 0).unwrap();
+    let mut windows = Vec::with_capacity(4);
+    windows.push(window(100, 110));
+    let allocation = windows.as_ptr();
+
+    assigner.assign_windows_into(Some(0), &mut windows).unwrap();
+
+    assert_eq!(windows, vec![window(0, 10), window(-5, 5)]);
+    assert_eq!(windows.as_ptr(), allocation);
+
+    assert_eq!(
+        assigner.assign_windows_into(None, &mut windows),
+        Err(WindowError::MissingTimestamp)
+    );
+    assert!(windows.is_empty());
+
+    assert_eq!(
+        assigner.assign_windows_into(Some(i64::MAX - 1), &mut windows),
+        Err(WindowError::ArithmeticOverflow)
+    );
+    assert!(windows.is_empty());
+}
+
+#[test]
 fn sliding_windows_reject_missing_timestamps_and_invalid_parameters() {
     let assigner = SlidingEventTimeWindows::new(10, 5, 0).unwrap();
     assert_eq!(
