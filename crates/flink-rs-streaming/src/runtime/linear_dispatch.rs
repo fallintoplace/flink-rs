@@ -90,7 +90,7 @@ pub(super) fn process_linear_source_event(
     producer_index: usize,
     order: &[StreamNodeId],
     nodes: &[&OperatorNode],
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
     match event {
@@ -129,7 +129,7 @@ pub(super) fn process_linear_single_event(
     producer_index: usize,
     order: &[StreamNodeId],
     nodes: &[&OperatorNode],
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
     add_incremental_single_event_output(order[producer_index], &event, counters)?;
@@ -176,7 +176,7 @@ pub(super) fn process_linear_single_event(
             | Operator::RichFlatMap(_)
             | Operator::RichFilter(_) => {
                 let operator = operators
-                    .get_mut(node_id)
+                    .get_mut(node_id.index())
                     .expect("stateful graph node was initialized");
                 let next = run_incremental_call_with_record_index(node, record_index, || {
                     operator.process_event(&event)
@@ -230,7 +230,7 @@ pub(super) fn process_linear_incremental_output(
     producer_index: usize,
     order: &[StreamNodeId],
     ordered_nodes: &[&OperatorNode],
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
     let producer_id = order[producer_index];
@@ -256,7 +256,7 @@ pub(super) fn process_linear_incremental_output(
                 let mut record_index =
                     add_incremental_records_in(counters, *node_id, input_records)?;
                 let operator = operators
-                    .get_mut(node_id)
+                    .get_mut(node_id.index())
                     .expect("stateful graph node was initialized");
                 let mut output = OperatorOutput::default();
                 for event in &input.main {

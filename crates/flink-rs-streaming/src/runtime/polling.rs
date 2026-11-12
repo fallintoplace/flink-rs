@@ -43,7 +43,7 @@ fn repeats_due_processing_timer(previous: Option<i64>, next: Option<i64>, now: i
 pub(super) fn prepare_polling_source_wait(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut ExecutionCounters,
 ) -> Result<(Option<Duration>, PollingTimerSnapshots), ExecutionError> {
@@ -51,7 +51,7 @@ pub(super) fn prepare_polling_source_wait(
     let mut timer_snapshots = HashMap::new();
 
     for (index, node_id) in order.iter().enumerate() {
-        let Some(operator) = operators.get_mut(node_id) else {
+        let Some(operator) = operators.get_mut(node_id.index()) else {
             continue;
         };
         let node = nodes.get(node_id).expect("validated graph node");
@@ -67,7 +67,7 @@ pub(super) fn prepare_polling_source_wait(
             counters,
         )?;
 
-        let operator = operators.get(node_id).expect("stateful graph node");
+        let operator = operators.get(node_id.index()).expect("stateful graph node");
         let current_time = operator.current_processing_time();
         let next_deadline = operator.next_processing_time_timer();
         if repeats_due_processing_timer(previous_deadline, next_deadline, current_time) {
@@ -98,12 +98,12 @@ pub(super) fn process_polling_source_wait(
     timer_snapshots: &PollingTimerSnapshots,
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
     for (index, node_id) in order.iter().enumerate() {
-        let Some(operator) = operators.get_mut(node_id) else {
+        let Some(operator) = operators.get_mut(node_id.index()) else {
             continue;
         };
         let node = nodes.get(node_id).expect("validated graph node");
@@ -118,7 +118,7 @@ pub(super) fn process_polling_source_wait(
             counters,
         )?;
 
-        let operator = operators.get(node_id).expect("stateful graph node");
+        let operator = operators.get(node_id.index()).expect("stateful graph node");
         let current_time = operator.current_processing_time();
         let next_deadline = operator.next_processing_time_timer();
         if let Some(snapshot) = timer_snapshots.get(node_id).copied() {
