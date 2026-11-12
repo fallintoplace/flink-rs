@@ -35,7 +35,9 @@ mod assigner_impls;
 mod environment_sources;
 mod timer_index;
 mod trigger_context;
+mod window_timers;
 use self::timer_index::*;
+use self::window_timers::*;
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 type WindowExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
