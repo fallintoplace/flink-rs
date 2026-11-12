@@ -2,7 +2,7 @@
 //! Provide execution-local keyed state and timers to process functions.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -232,9 +232,10 @@ pub enum KeyedTimeDomain {
 }
 
 type KeyedTimerOwner<K> = (usize, Option<usize>, K);
+type KeyedTimerOwners<K> = hashbrown::HashMap<KeyedTimerOwner<K>, (), ahash::RandomState>;
 
 struct KeyedTimerQueue<K> {
-    timers_by_timestamp: BTreeMap<i64, HashSet<KeyedTimerOwner<K>>>,
+    timers_by_timestamp: BTreeMap<i64, KeyedTimerOwners<K>>,
 }
 
 impl<K> Default for KeyedTimerQueue<K> {
@@ -249,19 +250,42 @@ impl<K> KeyedTimerQueue<K>
 where
     K: Clone + Eq + Hash,
 {
-    fn register(&mut self, timestamp: i64, owner: KeyedTimerOwner<K>) {
-        self.timers_by_timestamp
+    fn register(&mut self, timestamp: i64, subtask: usize, key_group: Option<usize>, key: &K) {
+        let owners = self
+            .timers_by_timestamp
             .entry(timestamp)
-            .or_default()
-            .insert(owner);
+            .or_insert_with(|| KeyedTimerOwners::with_hasher(ahash::RandomState::new()));
+        // Check the borrowed key first so duplicate timers do not clone it.
+        let hash = owners.hasher().hash_one((subtask, key_group, key));
+        match owners.raw_entry_mut().from_hash(
+            hash,
+            |(owner_subtask, owner_key_group, owner_key)| {
+                *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key
+            },
+        ) {
+            hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
+            hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+                entry.insert_hashed_nocheck(hash, (subtask, key_group, key.clone()), ());
+            }
+        }
     }
 
-    fn delete(&mut self, timestamp: i64, owner: &KeyedTimerOwner<K>) {
+    fn delete(&mut self, timestamp: i64, subtask: usize, key_group: Option<usize>, key: &K) {
         let remove_timestamp = self
             .timers_by_timestamp
             .get_mut(&timestamp)
             .is_some_and(|owners| {
-                owners.remove(owner);
+                let hash = owners.hasher().hash_one((subtask, key_group, key));
+                if let hashbrown::hash_map::RawEntryMut::Occupied(entry) = owners
+                    .raw_entry_mut()
+                    .from_hash(hash, |(owner_subtask, owner_key_group, owner_key)| {
+                        *owner_subtask == subtask
+                            && *owner_key_group == key_group
+                            && owner_key == key
+                    })
+                {
+                    entry.remove_entry();
+                }
                 owners.is_empty()
             });
         if remove_timestamp {
@@ -269,7 +293,7 @@ where
         }
     }
 
-    fn pop_due(&mut self, due_through: i64) -> Option<(i64, HashSet<KeyedTimerOwner<K>>)> {
+    fn pop_due(&mut self, due_through: i64) -> Option<(i64, KeyedTimerOwners<K>)> {
         if self
             .timers_by_timestamp
             .first_key_value()
@@ -325,10 +349,6 @@ impl<K> KeyedTimerService<'_, K>
 where
     K: Clone + Eq + Hash,
 {
-    fn owner(&self) -> KeyedTimerOwner<K> {
-        (self.subtask, self.key_group, self.key.clone())
-    }
-
     /// Returns the processing-time clock in milliseconds.
     pub fn current_processing_time(&self) -> i64 {
         self.current_processing_time
@@ -343,12 +363,16 @@ where
     ///
     /// Registration is deduplicated for the same key and timestamp.
     pub fn register_event_time_timer(&mut self, timestamp: i64) {
-        self.timers.event_time.register(timestamp, self.owner());
+        self.timers
+            .event_time
+            .register(timestamp, self.subtask, self.key_group, self.key);
     }
 
     /// Deletes the event-time timer for the current key and timestamp.
     pub fn delete_event_time_timer(&mut self, timestamp: i64) {
-        self.timers.event_time.delete(timestamp, &self.owner());
+        self.timers
+            .event_time
+            .delete(timestamp, self.subtask, self.key_group, self.key);
     }
 
     /// Registers one processing-time timer for the current key.
@@ -357,12 +381,14 @@ where
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
         self.timers
             .processing_time
-            .register(timestamp, self.owner());
+            .register(timestamp, self.subtask, self.key_group, self.key);
     }
 
     /// Deletes the processing-time timer for the current key and timestamp.
     pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
-        self.timers.processing_time.delete(timestamp, &self.owner());
+        self.timers
+            .processing_time
+            .delete(timestamp, self.subtask, self.key_group, self.key);
     }
 }
 
@@ -646,7 +672,7 @@ where
                 break;
             };
 
-            for (subtask, key_group, key) in owners {
+            for ((subtask, key_group, key), ()) in owners {
                 let state_key = (subtask, key_group, key.clone());
                 let state = self.states.entry(state_key).or_default();
                 let mut context = KeyedProcessContext {

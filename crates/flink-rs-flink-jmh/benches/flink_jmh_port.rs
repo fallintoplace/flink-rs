@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Criterion harness for selected Apache Flink JMH workload ports.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use flink_rs_flink_jmh::{FlinkJmhWorkload, run_benchmark_workload, run_workload};
+use flink_rs_streaming::{ExecutionEnvironment, KeyedProcessContext, KeyedProcessFunction};
 
 fn workloads(c: &mut Criterion) {
     let window_records = record_count("FLINK_RS_JMH_RECORDS", 100_000);
@@ -71,5 +73,77 @@ fn record_count(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-criterion_group!(benches, workloads);
+fn keyed_timer_registration(c: &mut Criterion) {
+    let records = record_count("FLINK_RS_TIMER_BENCH_RECORDS", 20_000);
+    let attempts = record_count("FLINK_RS_TIMER_BENCH_ATTEMPTS", 16);
+    let key_bytes = record_count("FLINK_RS_TIMER_BENCH_KEY_BYTES", 128);
+    let filter = std::env::var("FLINK_RS_JMH_FILTER").unwrap_or_default();
+    if !filter.is_empty() && !"keyedTimerDedup".contains(&filter) {
+        return;
+    }
+
+    let mut group = c.benchmark_group("keyed_process_timer_registration");
+    group.sample_size(30);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(6));
+    group.throughput(Throughput::Elements((records * attempts) as u64));
+    group.bench_with_input(
+        BenchmarkId::new(
+            "keyedTimerDedup",
+            format!("{records}x{attempts}x{key_bytes}"),
+        ),
+        &(records, attempts, key_bytes),
+        |b, &(records, attempts, key_bytes)| {
+            run_keyed_timer_registration(records, attempts, key_bytes);
+            b.iter(|| {
+                black_box(run_keyed_timer_registration(records, attempts, key_bytes));
+            });
+        },
+    );
+    group.finish();
+}
+
+fn run_keyed_timer_registration(records: usize, attempts: usize, key_bytes: usize) -> usize {
+    let value = Arc::<str>::from("x".repeat(key_bytes));
+    let environment = ExecutionEnvironment::new();
+    let output = environment
+        .from_collection(std::iter::repeat_n(Arc::clone(&value), records))
+        .key_by(|value| value.to_string())
+        .process(move || RegisterRepeatedTimer {
+            registrations_per_record: attempts,
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+    let output = output.values().unwrap();
+    assert_eq!(output.len(), 1);
+    output.len()
+}
+
+struct RegisterRepeatedTimer {
+    registrations_per_record: usize,
+}
+
+impl KeyedProcessFunction<String, Arc<str>, i64> for RegisterRepeatedTimer {
+    fn process_element(
+        &mut self,
+        _value: &Arc<str>,
+        context: &mut KeyedProcessContext<'_, String>,
+    ) -> Result<Vec<i64>, String> {
+        for _ in 0..self.registrations_per_record {
+            context.timer_service().register_event_time_timer(17);
+        }
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        _context: &mut KeyedProcessContext<'_, String>,
+    ) -> Result<Vec<i64>, String> {
+        Ok(vec![timestamp])
+    }
+}
+
+criterion_group!(benches, workloads, keyed_timer_registration);
 criterion_main!(benches);

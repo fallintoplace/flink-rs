@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -777,6 +778,109 @@ impl KeyedProcessFunction<char, (char, i64), TimerObservation> for EventTimerPro
             state_count,
         }])
     }
+}
+
+struct CloneCountingKey {
+    value: String,
+    clone_count: Arc<AtomicUsize>,
+}
+
+impl CloneCountingKey {
+    fn new(value: &str, clone_count: Arc<AtomicUsize>) -> Self {
+        Self {
+            value: value.to_owned(),
+            clone_count,
+        }
+    }
+}
+
+impl Clone for CloneCountingKey {
+    fn clone(&self) -> Self {
+        self.clone_count.fetch_add(1, Ordering::SeqCst);
+        Self {
+            value: self.value.clone(),
+            clone_count: Arc::clone(&self.clone_count),
+        }
+    }
+}
+
+impl PartialEq for CloneCountingKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Eq for CloneCountingKey {}
+
+impl Hash for CloneCountingKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0_u8.hash(state);
+    }
+}
+
+struct DuplicateTimersInBothDomains;
+
+impl KeyedProcessFunction<CloneCountingKey, (CloneCountingKey, i64), KeyedTimeDomain>
+    for DuplicateTimersInBothDomains
+{
+    fn process_element(
+        &mut self,
+        value: &(CloneCountingKey, i64),
+        context: &mut KeyedProcessContext<'_, CloneCountingKey>,
+    ) -> Result<Vec<KeyedTimeDomain>, String> {
+        for _ in 0..2 {
+            context.timer_service().register_event_time_timer(value.1);
+            context
+                .timer_service()
+                .register_processing_time_timer(value.1);
+        }
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, CloneCountingKey>,
+    ) -> Result<Vec<KeyedTimeDomain>, String> {
+        assert_eq!(context.timestamp(), Some(timestamp));
+        Ok(vec![
+            context.time_domain().expect("timer callback has a domain"),
+        ])
+    }
+}
+
+#[test]
+fn duplicate_keyed_timers_clone_the_key_only_when_first_registered_per_domain() {
+    let clone_count = Arc::new(AtomicUsize::new(0));
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 10);
+    let observed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::new((
+                CloneCountingKey::new("same-key", Arc::clone(&clone_count)),
+                10,
+            ))),
+            StreamElement::Record(StreamRecord::new((
+                CloneCountingKey::new("other-key", Arc::clone(&clone_count)),
+                10,
+            ))),
+            StreamElement::Watermark(Watermark::new(10)),
+        ])
+        .key_by(|(key, _)| key.clone())
+        .process(|| DuplicateTimersInBothDomains)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        observed.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(KeyedTimeDomain::ProcessingTime, 10),
+            StreamRecord::with_timestamp(KeyedTimeDomain::ProcessingTime, 10),
+            StreamRecord::with_timestamp(KeyedTimeDomain::EventTime, 10),
+            StreamRecord::with_timestamp(KeyedTimeDomain::EventTime, 10),
+        ]
+    );
+    assert_eq!(clone_count.load(Ordering::SeqCst), 12);
 }
 
 #[test]
