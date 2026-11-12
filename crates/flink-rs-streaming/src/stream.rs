@@ -39,7 +39,8 @@ mod trigger_context;
 mod window_timers;
 use self::keyed_state::KeyedProcessOperator;
 pub use self::keyed_state::{
-    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, ValueState, ValueStateDescriptor,
+    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, ListState, ListStateDescriptor,
+    MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
 };
 use self::timer_index::*;
 use self::window_timers::*;
@@ -2708,7 +2709,7 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
-    /// Processes keyed values with per-key value state and zero or more outputs.
+    /// Processes keyed values with per-key value, list, and map state and zero or more outputs.
     ///
     /// The factory creates a fresh function and in-memory state store for each
     /// local execution. State is scoped to this operator and key-group owner;

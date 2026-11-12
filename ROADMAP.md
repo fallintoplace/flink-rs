@@ -52,7 +52,7 @@ behavior, not just a similarly named API.
 - [x] Rich bounded sources with per-execution open, run, and close hooks
 - [x] Rich per-key reductions and per-window reductions and aggregations with
       per-execution lifecycle hooks
-- [x] Local keyed process functions with per-key value state and lifecycle
+- [x] Local keyed process functions with per-key value/list/map state and lifecycle
       hooks; state is scoped to one execution and is not checkpointed
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
