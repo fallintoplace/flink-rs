@@ -2022,6 +2022,19 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    fn register_sink(
+        &self,
+        open: SinkOpenFn,
+        invoke: SinkFn,
+        close: SinkCloseFn,
+    ) -> DataStreamSink {
+        let node_id =
+            self.environment
+                .lock_graph()
+                .add_sink::<T>(self.node_id, open, invoke, close);
+        DataStreamSink { node_id }
+    }
+
     /// Adds a terminal sink that runs once for each input value.
     pub fn sink<F, E>(&self, sink: F) -> DataStreamSink
     where
@@ -2033,11 +2046,7 @@ where
             sink(typed_value::<T>(record)?).map_err(|error| error.to_string())
         });
         let close: SinkCloseFn = Arc::new(|| Ok(()));
-        let node_id =
-            self.environment
-                .lock_graph()
-                .add_sink::<T>(self.node_id, open, invoke, close);
-        DataStreamSink { node_id }
+        self.register_sink(open, invoke, close)
     }
 
     /// Adds a terminal sink that receives each value with its event-time
@@ -2052,11 +2061,7 @@ where
             sink(typed_value::<T>(record)?, record.timestamp).map_err(|error| error.to_string())
         });
         let close: SinkCloseFn = Arc::new(|| Ok(()));
-        let node_id =
-            self.environment
-                .lock_graph()
-                .add_sink::<T>(self.node_id, open, invoke, close);
-        DataStreamSink { node_id }
+        self.register_sink(open, invoke, close)
     }
 
     /// Adds a stateful sink with `open`, per-record `invoke`, and `close`
@@ -2073,11 +2078,7 @@ where
             Arc::new(move |record| invoke_sink.invoke(typed_value::<T>(record)?, record.timestamp));
         let close_sink = Arc::clone(&sink);
         let close: SinkCloseFn = Arc::new(move || close_sink.close());
-        let node_id =
-            self.environment
-                .lock_graph()
-                .add_sink::<T>(self.node_id, open, invoke, close);
-        DataStreamSink { node_id }
+        self.register_sink(open, invoke, close)
     }
 
     /// Adds a terminal sink for a callback that cannot return an error.
