@@ -171,13 +171,13 @@ impl WindowAssigner<(char, i32)> for BackdatingProcessingTimeMergingAssigner {
 
 impl ProcessingTimeWindowAssigner<(char, i32)> for BackdatingProcessingTimeMergingAssigner {}
 
-impl WindowTrigger<(char, i32)> for EveryTwoElements {
+impl<W: flink_rs_core::Window> WindowTrigger<(char, i32), W> for EveryTwoElements {
     fn on_element(
         &self,
         _value: &(char, i32),
         _timestamp: Option<i64>,
-        _window: flink_rs_core::TimeWindow,
-        context: &mut TriggerContext<'_>,
+        _window: W,
+        context: &mut TriggerContext<'_, W>,
     ) -> Result<TriggerResult, String> {
         let count = context
             .state::<usize>("count")
@@ -193,8 +193,8 @@ impl WindowTrigger<(char, i32)> for EveryTwoElements {
     fn on_event_time(
         &self,
         _timestamp: i64,
-        _window: flink_rs_core::TimeWindow,
-        _context: &mut TriggerContext<'_>,
+        _window: W,
+        _context: &mut TriggerContext<'_, W>,
     ) -> Result<TriggerResult, String> {
         Ok(TriggerResult::Continue)
     }
@@ -8590,7 +8590,7 @@ fn processing_time_fire_and_purge_clears_the_window_before_later_records() {
 }
 
 #[test]
-fn event_time_cleanup_removes_pending_processing_time_timers() {
+fn event_time_cleanup_keeps_uncancelled_timers_without_window_contents() {
     let clock = Arc::new(AtomicI64::new(100));
     let clock_calls = Arc::clone(&clock);
     let environment = ExecutionEnvironment::with_processing_time_provider(move || {
@@ -8621,7 +8621,7 @@ fn event_time_cleanup_removes_pending_processing_time_timers() {
     environment.execute().unwrap();
 
     assert!(collected.values().unwrap().is_empty());
-    assert_eq!(fire_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fire_calls.load(Ordering::Relaxed), 1);
     assert_eq!(clear_calls.load(Ordering::Relaxed), 1);
 }
 

@@ -122,22 +122,6 @@ pub struct StatusWatermarkValve {
 }
 
 impl StatusWatermarkValve {
-    fn from_channels(
-        input_channels: Vec<InputChannel>,
-        subpartitions: Vec<SubpartitionStatus>,
-        has_shared_input_channel: bool,
-    ) -> Self {
-        let aligned_subpartitions = (0..subpartitions.len()).collect();
-        Self {
-            input_channels,
-            subpartitions,
-            has_shared_input_channel,
-            aligned_subpartitions,
-            last_output_watermark: Watermark::MIN,
-            last_output_status: WatermarkStatus::Active,
-        }
-    }
-
     /// Creates a valve for `input_channels` channels.
     ///
     /// Every channel has one subpartition with index `0`, which starts active,
@@ -214,6 +198,22 @@ impl StatusWatermarkValve {
             subpartitions,
             has_shared_input_channel,
         ))
+    }
+
+    fn from_channels(
+        input_channels: Vec<InputChannel>,
+        subpartitions: Vec<SubpartitionStatus>,
+        has_shared_input_channel: bool,
+    ) -> Self {
+        let aligned_subpartitions = (0..subpartitions.len()).collect();
+        Self {
+            input_channels,
+            subpartitions,
+            has_shared_input_channel,
+            aligned_subpartitions,
+            last_output_watermark: Watermark::MIN,
+            last_output_status: WatermarkStatus::Active,
+        }
     }
 
     /// Returns the number of input channels tracked by this valve.
@@ -333,45 +333,57 @@ impl StatusWatermarkValve {
         }
 
         match status {
-            WatermarkStatus::Idle => {
-                let subpartition = &mut self.subpartitions[status_index];
-                let was_aligned = subpartition.heap_index.is_some();
-                subpartition.status = WatermarkStatus::Idle;
-
-                if was_aligned {
-                    self.remove_aligned_subpartition(status_index);
-                }
-
-                if self
-                    .subpartitions
-                    .iter()
-                    .all(|subpartition| subpartition.status.is_idle())
-                {
-                    self.emit_max_watermark(output);
-                    self.last_output_status = WatermarkStatus::Idle;
-                    output.emit_watermark_status(WatermarkStatus::Idle);
-                } else {
-                    self.emit_new_min_watermark(output);
-                }
-            }
-            WatermarkStatus::Active => {
-                let watermark = self.subpartitions[status_index].watermark;
-                let caught_up = watermark >= self.last_output_watermark;
-                self.subpartitions[status_index].status = WatermarkStatus::Active;
-                if caught_up {
-                    self.insert_aligned_subpartition(status_index);
-                }
-
-                if self.last_output_status.is_idle() {
-                    self.last_output_status = WatermarkStatus::Active;
-                    output.emit_watermark_status(WatermarkStatus::Active);
-                }
-
-                self.emit_new_min_watermark(output);
-            }
+            WatermarkStatus::Idle => self.mark_subpartition_idle(status_index, output),
+            WatermarkStatus::Active => self.mark_subpartition_active(status_index, output),
         }
 
         Ok(())
+    }
+
+    fn mark_subpartition_idle(
+        &mut self,
+        status_index: usize,
+        output: &mut impl WatermarkValveOutput,
+    ) {
+        let subpartition = &mut self.subpartitions[status_index];
+        let was_aligned = subpartition.heap_index.is_some();
+        subpartition.status = WatermarkStatus::Idle;
+
+        if was_aligned {
+            self.remove_aligned_subpartition(status_index);
+        }
+
+        if self
+            .subpartitions
+            .iter()
+            .all(|subpartition| subpartition.status.is_idle())
+        {
+            self.emit_max_watermark(output);
+            self.last_output_status = WatermarkStatus::Idle;
+            output.emit_watermark_status(WatermarkStatus::Idle);
+        } else {
+            self.emit_new_min_watermark(output);
+        }
+    }
+
+    fn mark_subpartition_active(
+        &mut self,
+        status_index: usize,
+        output: &mut impl WatermarkValveOutput,
+    ) {
+        let watermark = self.subpartitions[status_index].watermark;
+        let caught_up = watermark >= self.last_output_watermark;
+        self.subpartitions[status_index].status = WatermarkStatus::Active;
+        if caught_up {
+            self.insert_aligned_subpartition(status_index);
+        }
+
+        if self.last_output_status.is_idle() {
+            self.last_output_status = WatermarkStatus::Active;
+            output.emit_watermark_status(WatermarkStatus::Active);
+        }
+
+        self.emit_new_min_watermark(output);
     }
 
     fn input_channel(&self, index: usize) -> Result<&InputChannel, WatermarkValveError> {
@@ -532,56 +544,5 @@ impl StatusWatermarkValve {
     }
 }
 
-#[derive(Clone, Debug)]
-enum InputChannel {
-    Single {
-        subpartition_index: usize,
-        status_index: usize,
-    },
-    Shared {
-        status_indexes: HashMap<usize, usize>,
-    },
-}
-
-impl InputChannel {
-    fn subpartition_count(&self) -> usize {
-        match self {
-            Self::Single { .. } => 1,
-            Self::Shared { status_indexes } => status_indexes.len(),
-        }
-    }
-
-    fn single_status_index(&self) -> Option<usize> {
-        match self {
-            Self::Single { status_index, .. } => Some(*status_index),
-            Self::Shared { .. } => None,
-        }
-    }
-
-    fn status_index(&self, subpartition_index: usize) -> Option<usize> {
-        match self {
-            Self::Single {
-                subpartition_index: configured_index,
-                status_index,
-            } => (*configured_index == subpartition_index).then_some(*status_index),
-            Self::Shared { status_indexes } => status_indexes.get(&subpartition_index).copied(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SubpartitionStatus {
-    watermark: Watermark,
-    status: WatermarkStatus,
-    heap_index: Option<usize>,
-}
-
-impl SubpartitionStatus {
-    const fn new(index: usize) -> Self {
-        Self {
-            watermark: Watermark::MIN,
-            status: WatermarkStatus::Active,
-            heap_index: Some(index),
-        }
-    }
-}
+mod channel;
+use channel::{InputChannel, SubpartitionStatus};
