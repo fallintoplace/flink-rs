@@ -1957,7 +1957,6 @@ impl UnionEventMerger {
         output.append(&mut valve_output.0);
         Ok(())
     }
-
 }
 
 fn run_union(
@@ -1991,7 +1990,6 @@ fn run_union_inputs(
             positions[input_index] += 1;
             advanced = true;
             merger.forward_event(node, *channel, event, &mut output, &mut valve_output)?;
-
         }
         if !advanced {
             break;
