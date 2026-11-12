@@ -1,17 +1,67 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Time windows and their assignment rules.
+//! Window identities and time-based assignment rules.
 
 use std::error::Error;
 use std::fmt;
+use std::hash::Hash;
 
 /// Maximum `size / slide` ratio accepted by Apache Flink's sliding assigner.
 pub const MAX_WINDOW_NUM: i64 = 10_000_000;
 
+/// Identity and result timestamp of a window kept by an operator.
+///
+/// Ordering makes window merges deterministic. Windows with equal identity
+/// share accumulator, trigger state, and timers for one key.
+pub trait Window: Clone + fmt::Debug + Eq + Hash + Ord + Send + Sync + 'static {
+    /// Returns the timestamp attached to results emitted for this window.
+    fn max_timestamp(&self) -> i64;
+
+    /// Returns the default merge result, or `None` if these windows stay separate.
+    ///
+    /// Assigners can override this policy. The runtime only applies it when
+    /// the assigner opts into merging.
+    fn merge(&self, _other: &Self) -> Option<Self> {
+        None
+    }
+}
+
+/// A single window containing every record for a key, without a time boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GlobalWindow;
+
+impl GlobalWindow {
+    /// Returns the global window identity.
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Returns Flink's end-of-stream result timestamp.
+    pub const fn max_timestamp(self) -> i64 {
+        i64::MAX
+    }
+}
+
+impl Window for GlobalWindow {
+    fn max_timestamp(&self) -> i64 {
+        GlobalWindow::max_timestamp(*self)
+    }
+}
+
 /// A half-open time interval: `start <= timestamp < end`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimeWindow {
     start: i64,
     end: i64,
+}
+
+impl Window for TimeWindow {
+    fn max_timestamp(&self) -> i64 {
+        TimeWindow::max_timestamp(*self)
+    }
+
+    fn merge(&self, other: &Self) -> Option<Self> {
+        self.intersects(*other).then(|| self.cover(*other))
+    }
 }
 
 impl TimeWindow {
@@ -343,6 +393,17 @@ impl SlidingEventTimeWindows {
         let timestamp = require_event_timestamp(timestamp)?;
         assign_sliding_windows(timestamp, self.size, self.slide, self.offset)
     }
+
+    /// Replaces `windows` with the assignment, reusing its allocation when possible.
+    pub fn assign_windows_into(
+        self,
+        timestamp: Option<i64>,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        windows.clear();
+        let timestamp = require_event_timestamp(timestamp)?;
+        assign_sliding_windows_into(timestamp, self.size, self.slide, self.offset, windows)
+    }
 }
 
 /// Assigns processing-time timestamps to every overlapping sliding window.
@@ -386,85 +447,25 @@ impl SlidingProcessingTimeWindows {
     ) -> Result<Vec<TimeWindow>, WindowError> {
         assign_sliding_windows(current_processing_time, self.size, self.slide, self.offset)
     }
-}
 
-fn assign_tumbling_window(
-    timestamp: i64,
-    size: i64,
-    base_offset: i64,
-    stagger_offset: i64,
-) -> Result<TimeWindow, WindowError> {
-    let offset = if stagger_offset == 0 {
-        base_offset.rem_euclid(size)
-    } else {
-        (i128::from(base_offset) + i128::from(stagger_offset)).rem_euclid(i128::from(size)) as i64
-    };
-    let start = window_start_with_offset(timestamp, offset, size)?;
-    let end = i64::try_from(i128::from(start) + i128::from(size))
-        .map_err(|_| WindowError::ArithmeticOverflow)?;
-    TimeWindow::new(start, end)
-}
-
-fn assign_sliding_windows(
-    timestamp: i64,
-    size: i64,
-    slide: i64,
-    offset: i64,
-) -> Result<Vec<TimeWindow>, WindowError> {
-    let last_start = window_start_with_offset(timestamp, offset, slide)?;
-    let lower_bound = i128::from(timestamp) - i128::from(size);
-    let expected_count = ((size - 1) / slide + 1) as usize;
-    let mut windows = Vec::with_capacity(expected_count);
-    let mut start = i128::from(last_start);
-
-    while start > lower_bound {
-        let start_i64 = i64::try_from(start).map_err(|_| WindowError::ArithmeticOverflow)?;
-        let end_i64 =
-            i64::try_from(start + i128::from(size)).map_err(|_| WindowError::ArithmeticOverflow)?;
-        windows.push(TimeWindow::new(start_i64, end_i64)?);
-        start -= i128::from(slide);
-    }
-
-    Ok(windows)
-}
-
-fn validate_sliding_window(size: i64, slide: i64, offset: i64) -> Result<(), WindowError> {
-    if size <= 0 {
-        return Err(WindowError::InvalidSize { size });
-    }
-    if slide <= 0 {
-        return Err(WindowError::InvalidSlide { slide });
-    }
-    validate_offset(offset, slide)?;
-
-    let ratio = size / slide;
-    if ratio > MAX_WINDOW_NUM {
-        return Err(WindowError::TooManyWindows {
-            ratio,
-            max: MAX_WINDOW_NUM,
-        });
-    }
-
-    Ok(())
-}
-
-fn validate_size_and_offset(size: i64, offset: i64) -> Result<(), WindowError> {
-    if size <= 0 {
-        return Err(WindowError::InvalidSize { size });
-    }
-    validate_offset(offset, size)
-}
-
-fn validate_offset(offset: i64, interval: i64) -> Result<(), WindowError> {
-    if i128::from(offset).abs() >= i128::from(interval) {
-        return Err(WindowError::InvalidOffset { offset, interval });
-    }
-    Ok(())
-}
-
-fn require_event_timestamp(timestamp: Option<i64>) -> Result<i64, WindowError> {
-    match timestamp {
-        Some(timestamp) if timestamp != i64::MIN => Ok(timestamp),
-        Some(_) | None => Err(WindowError::MissingTimestamp),
+    /// Replaces `windows` with the assignment, reusing its allocation when possible.
+    pub fn assign_windows_into(
+        self,
+        current_processing_time: i64,
+        windows: &mut Vec<TimeWindow>,
+    ) -> Result<(), WindowError> {
+        assign_sliding_windows_into(
+            current_processing_time,
+            self.size,
+            self.slide,
+            self.offset,
+            windows,
+        )
     }
 }
+
+mod assignment;
+use assignment::{
+    assign_sliding_windows, assign_sliding_windows_into, assign_tumbling_window,
+    require_event_timestamp, validate_size_and_offset, validate_sliding_window,
+};
