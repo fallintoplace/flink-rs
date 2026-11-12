@@ -461,13 +461,10 @@ where
                                         {
                                             // Hash the borrowed tuple so occupied windows do not
                                             // clone their key; misses use the same nested tuple.
-                                            let mut hasher = active.hasher().build_hasher();
-                                            (
+                                            let hash = active.hasher().hash_one((
                                                 (&keyed.subtask, &keyed.key_group, &keyed.key),
                                                 &window,
-                                            )
-                                                .hash(&mut hasher);
-                                            let hash = hasher.finish();
+                                            ));
                                             match active.raw_entry_mut().from_hash(
                                                 hash,
                                                 |(
