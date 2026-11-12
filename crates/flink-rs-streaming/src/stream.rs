@@ -2148,10 +2148,10 @@ where
             Ok(())
         });
         let close: SinkCloseFn = Arc::new(|| Ok(()));
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_sink::<T>(self.node_id, open, invoke, close);
+        let node_id =
+            self.environment
+                .lock_graph()
+                .add_sink::<T>(self.node_id, open, invoke, close);
         CollectionHandle { values, node_id }
     }
 
