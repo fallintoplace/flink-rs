@@ -11,9 +11,9 @@ use flink_rs_core::{LatencyMarker, RecordAttributes, Watermark, WatermarkStatus}
 
 mod keyed;
 mod sources;
+mod terminals;
 mod transforms;
 mod validation;
-mod terminals;
 
 pub(crate) type SharedValue = Arc<dyn Any + Send + Sync>;
 
