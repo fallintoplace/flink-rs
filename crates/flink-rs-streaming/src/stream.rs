@@ -1248,8 +1248,9 @@ mod window_timer_tests {
         ProcessingTimeTimerIndex, ReduceWindowOperation, ReducerFn, TriggerContext, TriggerResult,
         WindowAccumulator, WindowCleanupConfig, WindowMergeContext, WindowNamespaces,
         WindowOperation, WindowReducer, WindowTimeDomain, WindowTimerContext, WindowTimerSet,
-        WindowTrigger, WindowTriggerState, fire_due_processing_time_timers_with_index,
-        fire_due_window_timers, fire_due_window_timers_with_index, merge_trigger_states,
+        WindowTrigger, WindowTriggerState, WindowsByKey,
+        fire_due_processing_time_timers_with_index, fire_due_window_timers,
+        fire_due_window_timers_with_index, merge_trigger_states,
     };
     use crate::graph::RuntimeEvent;
     use flink_rs_core::{TimeWindow, Window};
@@ -1373,12 +1374,13 @@ mod window_timer_tests {
                     (Arc::clone(&key), window.clone()),
                     entry,
                 )]));
-                let mut windows_by_key = HashMap::new();
+                let mut windows_by_key =
+                    WindowsByKey::<Arc<u8>, OwnedWindow>::with_hasher(ahash::RandomState::new());
                 if is_merging {
-                    windows_by_key.insert(
-                        Arc::clone(&key),
-                        std::collections::HashSet::from([window.clone()]),
-                    );
+                    windows_by_key
+                        .entry(Arc::clone(&key))
+                        .or_default()
+                        .insert(window.clone());
                 }
                 let mut context = WindowTimerContext {
                     is_merging,
@@ -4700,6 +4702,9 @@ struct WindowNamespaces<K, W, A> {
     retired: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
 }
 
+// The merge index is touched per record, so use the same fast randomized hasher as window state.
+type WindowsByKey<K, W> = HashMap<K, HashSet<W, ahash::RandomState>, ahash::RandomState>;
+
 impl<K, W, A> Default for WindowNamespaces<K, W, A> {
     fn default() -> Self {
         Self {
@@ -4982,7 +4987,7 @@ where
 
 fn fire_due_window_timers_with_index<K, T, ACC, OUT, W: Window>(
     state: &mut WindowNamespaces<K, W, ACC>,
-    mut windows_by_key: Option<&mut HashMap<K, HashSet<W>>>,
+    mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
     cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
@@ -5090,7 +5095,7 @@ where
 }
 
 fn remove_window_from_index<K: Eq + Hash, W: Window>(
-    windows_by_key: &mut HashMap<K, HashSet<W>>,
+    windows_by_key: &mut WindowsByKey<K, W>,
     key: &K,
     window: &W,
 ) {
@@ -5105,7 +5110,7 @@ fn remove_window_from_index<K: Eq + Hash, W: Window>(
 
 fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT, W: Window>(
     state: &mut WindowNamespaces<K, W, ACC>,
-    mut windows_by_key: Option<&mut HashMap<K, HashSet<W>>>,
+    mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
     timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
@@ -5630,7 +5635,9 @@ where
             let late_output_tag = late_output_tag.clone();
             let merging_assigner = assigner.is_merging();
             let mut state = WindowNamespaces::<(usize, Option<usize>, K), W, ACC>::default();
-            let mut windows_by_key = HashMap::<(usize, Option<usize>, K), HashSet<W>>::new();
+            let mut windows_by_key = WindowsByKey::<(usize, Option<usize>, K), W>::with_hasher(
+                ahash::RandomState::new(),
+            );
             let mut output = Vec::new();
             let mut late_output = Vec::new();
             let mut late_records_dropped = 0usize;
