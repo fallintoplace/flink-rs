@@ -75,6 +75,7 @@ pub(super) fn is_single_event_linear_chain(
             (_, Operator::Map(_) | Operator::Filter(_))
             | (_, Operator::Reduce(_))
             | (_, Operator::KeyedProcess(_))
+            | (_, Operator::Process(_))
             | (_, Operator::WindowReduce(_))
             | (_, Operator::RichMap(_) | Operator::RichFlatMap(_) | Operator::RichFilter(_)) => {
                 index != 0
@@ -173,6 +174,7 @@ pub(super) fn process_linear_single_event(
             }
             Operator::Reduce(_)
             | Operator::KeyedProcess(_)
+            | Operator::Process(_)
             | Operator::KeyedCoProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
@@ -252,6 +254,7 @@ pub(super) fn process_linear_incremental_output(
             }
             Operator::Reduce(_)
             | Operator::KeyedProcess(_)
+            | Operator::Process(_)
             | Operator::KeyedCoProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)

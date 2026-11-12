@@ -226,6 +226,7 @@ pub(crate) enum Operator {
     RichMap(IncrementalFactoryFn),
     RichFlatMap(IncrementalFactoryFn),
     RichFilter(IncrementalFactoryFn),
+    Process(IncrementalFactoryFn),
     Reduce(IncrementalFactoryFn),
     KeyedProcess(IncrementalFactoryFn),
     CoProcess(IncrementalFactoryFn),
@@ -292,6 +293,8 @@ pub enum StreamNodeKind {
     CoFlatMap,
     /// A predicate that keeps or drops each input record.
     Filter,
+    /// An unkeyed per-record process function.
+    Process,
     /// A key selector used to create a keyed stream.
     KeyBy,
     /// A key-group partition assignment for a keyed stream.
@@ -326,6 +329,7 @@ impl StreamNodeKind {
             Self::CoMap => "CoMap",
             Self::CoFlatMap => "CoFlatMap",
             Self::Filter => "Filter",
+            Self::Process => "Process",
             Self::KeyBy => "KeyBy",
             Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Reduce => "KeyedReduce",
@@ -346,6 +350,7 @@ impl StreamNodeKind {
             Self::Map
             | Self::FlatMap
             | Self::Filter
+            | Self::Process
             | Self::KeyBy
             | Self::KeyGroupPartition
             | Self::Reduce

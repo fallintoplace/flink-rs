@@ -49,6 +49,8 @@ behavior, not just a similarly named API.
       backlog combination; keyed windows, session merging, and tagged side outputs
 - [x] Stateful rich map, flat-map, and filter transforms with per-execution
       open and close lifecycle hooks on ordinary and keyed streams
+- [x] Unkeyed single-input process functions with record timestamps, typed side
+      outputs, and per-execution lifecycle hooks
 - [x] Rich bounded sources with per-execution open, run, and close hooks
 - [x] Rich per-key reductions and per-window reductions and aggregations with
       per-execution lifecycle hooks

@@ -45,6 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   unions, and sinks.
 - **Keyed streams:** per-key reductions and rich user functions with lifecycle
   hooks.
+- **Process functions:** timestamped callbacks and typed side outputs on
+  unkeyed streams, with state and timers on keyed streams.
 - **Time-based processing:** event-time and processing-time windows, sessions,
   triggers, allowed lateness, and late-data side outputs.
 - **Local execution:** bounded and polling sources with watermarks, timers, and

@@ -65,6 +65,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
             let factory = match &node.operator {
                 Operator::Reduce(factory)
                 | Operator::KeyedProcess(factory)
+                | Operator::Process(factory)
                 | Operator::CoProcess(factory)
                 | Operator::KeyedCoProcess(factory)
                 | Operator::WindowReduce(factory)
