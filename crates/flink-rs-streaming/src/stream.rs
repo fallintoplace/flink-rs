@@ -32,16 +32,19 @@ use crate::partitioning::KeyGroupPartitioning;
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
+mod connected_streams;
 mod environment_sources;
 mod keyed_state;
 mod timer_index;
 mod trigger_context;
 mod window_timers;
-use self::keyed_state::KeyedProcessOperator;
+pub use self::connected_streams::{ConnectedStreams, KeyedConnectedStreams};
 pub use self::keyed_state::{
-    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, KeyedTimeDomain, KeyedTimerService,
-    ListState, ListStateDescriptor, MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
+    KeyedCoProcessFunction, KeyedProcessContext, KeyedProcessFunction, KeyedStateError,
+    KeyedTimeDomain, KeyedTimerService, ListState, ListStateDescriptor, MapState,
+    MapStateDescriptor, ValueState, ValueStateDescriptor,
 };
+use self::keyed_state::{KeyedCoProcessOperator, KeyedProcessOperator};
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
@@ -2033,6 +2036,23 @@ where
         parents.extend(others.into_iter().map(|stream| stream.node_id));
         let node_id = self.environment.lock_graph().add_union::<T>(parents);
         Ok(self.stream_for_node(node_id))
+    }
+
+    /// Connects this stream to another stream in the same environment.
+    ///
+    /// The streams may have different value types. Call [`ConnectedStreams::key_by`]
+    /// to select a common key before processing both inputs together.
+    pub fn connect<U>(
+        &self,
+        other: &DataStream<U>,
+    ) -> Result<ConnectedStreams<T, U>, StreamBuildError>
+    where
+        U: Send + Sync + 'static,
+    {
+        if !Arc::ptr_eq(&self.environment.graph, &other.environment.graph) {
+            return Err(StreamBuildError::DifferentEnvironments);
+        }
+        Ok(ConnectedStreams::new(self.clone(), other.clone()))
     }
 
     fn register_sink(

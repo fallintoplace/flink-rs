@@ -74,6 +74,14 @@ Timer callbacks can read and update keyed state and return timestamped output.
 Both record and timer callbacks can emit typed side outputs with the current
 record or timer timestamp.
 
+`DataStream::connect` keeps two input types separate until a downstream keyed
+operator. `ConnectedStreams::key_by` accepts one selector per input, and
+`KeyedConnectedStreams::process` calls `process_element1` or
+`process_element2` for the matching input. Both callbacks share per-key state,
+timers, and typed side outputs. Event-time timers wait for the combined
+watermark from the active inputs. Bounded local executions interleave available
+input events round-robin.
+
 ## Event-time window example
 
 This pipeline sums two timestamped shop records into one tumbling window:

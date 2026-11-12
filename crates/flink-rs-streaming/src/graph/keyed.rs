@@ -106,6 +106,26 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_keyed_co_process<I1: 'static, I2: 'static, O: 'static>(
+        &mut self,
+        first_parent: StreamNodeId,
+        second_parent: StreamNodeId,
+        first_input_type_name: &'static str,
+        second_input_type_name: &'static str,
+        process: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "KeyedCoProcess".to_owned(),
+            kind: StreamNodeKind::KeyedCoProcess,
+            parents: vec![first_parent, second_parent],
+            input_type_ids: vec![TypeId::of::<I1>(), TypeId::of::<I2>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![first_input_type_name, second_input_type_name],
+            output_type: Some(type_name::<O>()),
+            operator: Operator::KeyedCoProcess(process),
+        })
+    }
+
     pub(crate) fn add_window_reduce<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

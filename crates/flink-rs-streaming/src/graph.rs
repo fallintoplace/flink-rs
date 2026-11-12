@@ -102,6 +102,13 @@ pub(crate) trait IncrementalOperator: Send {
         Ok(())
     }
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError>;
+    fn process_input(
+        &mut self,
+        _input_index: usize,
+        event: &RuntimeEvent,
+    ) -> Result<IncrementalOutput, BatchError> {
+        self.process_event(event)
+    }
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError>;
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError>;
     fn close(&mut self) -> Result<(), String> {
@@ -213,6 +220,7 @@ pub(crate) enum Operator {
     RichFilter(IncrementalFactoryFn),
     Reduce(IncrementalFactoryFn),
     KeyedProcess(IncrementalFactoryFn),
+    KeyedCoProcess(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
     Union,
@@ -279,6 +287,8 @@ pub enum StreamNodeKind {
     Reduce,
     /// A per-key process function with keyed state.
     KeyedProcess,
+    /// A two-input keyed process function with shared keyed state.
+    KeyedCoProcess,
     /// A keyed event-time window reduction.
     WindowReduce,
     /// A keyed window aggregation with a separate accumulator and result type.
@@ -303,6 +313,7 @@ impl StreamNodeKind {
             Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Reduce => "KeyedReduce",
             Self::KeyedProcess => "KeyedProcess",
+            Self::KeyedCoProcess => "KeyedCoProcess",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
             Self::SideOutput => "SideOutput",
@@ -325,6 +336,7 @@ impl StreamNodeKind {
             | Self::WindowAggregate
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
+            Self::KeyedCoProcess => InputArity::Exact(2),
             Self::Union => InputArity::AtLeast(2),
         }
     }
