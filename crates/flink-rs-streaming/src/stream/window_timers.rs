@@ -142,6 +142,18 @@ pub(super) fn remove_window_from_index<K: Eq + Hash, W: Window>(
     }
 }
 
+pub(super) fn remove_window_from_index_retaining_empty<K: Eq + Hash, W: Window>(
+    windows_by_key: &mut WindowsByKey<K, W>,
+    key: &K,
+    window: &W,
+) {
+    // The replacement window is inserted later in the same event, so keep the
+    // per-key set and its capacity available for reuse.
+    if let Some(windows) = windows_by_key.get_mut(key) {
+        windows.remove(window);
+    }
+}
+
 pub(super) fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT, W: Window>(
     state: &mut WindowNamespaces<K, W, ACC>,
     mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
