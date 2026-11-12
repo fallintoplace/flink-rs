@@ -305,29 +305,3 @@ fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> 
         })
         .collect()
 }
-
-fn close_sources(
-    sources: &mut [IncrementalSourceState],
-    nodes: &HashMap<StreamNodeId, OperatorNode>,
-) -> Vec<ExecutionError> {
-    let mut errors = Vec::new();
-    for source in sources {
-        if let Err(error) = close_source(source, nodes) {
-            errors.push(error);
-        }
-    }
-    errors
-}
-
-fn open_sources(
-    sources: &mut [IncrementalSourceState],
-    nodes: &HashMap<StreamNodeId, OperatorNode>,
-) -> Result<(), ExecutionError> {
-    for source in sources {
-        let node = nodes
-            .get(&source.node_id)
-            .expect("validated incremental source node");
-        callback(node, OperatorStage::Open, None, || source.source.open())?;
-    }
-    Ok(())
-}
