@@ -3090,6 +3090,14 @@ pub trait EventTimeWindowAssigner<T, W: Window = TimeWindow>: Send + Sync + 'sta
         Ok(())
     }
 
+    /// Returns whether one input can be assigned to multiple windows.
+    ///
+    /// Multi-window assigners can override this capability to let the runtime
+    /// use a lookup path that avoids cloning keys for each assigned window.
+    fn assigns_multiple_windows(&self) -> bool {
+        false
+    }
+
     /// Assigns one window directly when this assigner always produces one.
     fn assign_single_window(
         &self,
@@ -3299,6 +3307,14 @@ pub trait WindowAssigner<T, W: Window = TimeWindow>: Send + Sync + 'static {
             random_sample,
         )?);
         Ok(())
+    }
+
+    /// Returns whether one input can be assigned to multiple windows.
+    ///
+    /// Multi-window assigners can override this capability to let the runtime
+    /// use a lookup path that avoids cloning keys for each assigned window.
+    fn assigns_multiple_windows(&self) -> bool {
+        false
     }
 
     /// Assigns one window without allocating a vector when possible.
@@ -4058,6 +4074,7 @@ impl<A> WindowAccumulator<A> {
 
 struct WindowNamespaces<K, W, A> {
     active: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
+    fast_active: Option<hashbrown::HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>>,
     // Cleanup can leave trigger state or timers behind. Keep these namespaces
     // outside the active panes without adding metadata to every hot entry.
     retired: HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
@@ -4070,6 +4087,7 @@ impl<K, W, A> Default for WindowNamespaces<K, W, A> {
     fn default() -> Self {
         Self {
             active: HashMap::with_hasher(ahash::RandomState::new()),
+            fast_active: None,
             retired: HashMap::with_hasher(ahash::RandomState::new()),
         }
     }
@@ -4086,16 +4104,36 @@ impl<K: Eq + Hash, W: Window, A> From<HashMap<(K, W), WindowAccumulator<A>>>
 }
 
 impl<K: Eq + Hash, W: Window, A> WindowNamespaces<K, W, A> {
+    fn with_fast_active(use_fast_active: bool) -> Self {
+        let mut state = Self::default();
+        if use_fast_active {
+            state.fast_active = Some(hashbrown::HashMap::with_hasher(ahash::RandomState::new()));
+        }
+        state
+    }
+
     fn iter(&self) -> impl Iterator<Item = (&(K, W), &WindowAccumulator<A>)> {
-        self.active.iter().chain(self.retired.iter())
+        self.active
+            .iter()
+            .chain(self.fast_active.iter().flat_map(|active| active.iter()))
+            .chain(self.retired.iter())
     }
 
     fn get(&self, key: &(K, W)) -> Option<&WindowAccumulator<A>> {
-        self.active.get(key).or_else(|| self.retired.get(key))
+        self.active
+            .get(key)
+            .or_else(|| self.fast_active.as_ref().and_then(|active| active.get(key)))
+            .or_else(|| self.retired.get(key))
     }
 
     fn get_mut(&mut self, key: &(K, W)) -> Option<(&mut WindowAccumulator<A>, bool)> {
         if let Some(accumulator) = self.active.get_mut(key) {
+            Some((accumulator, true))
+        } else if let Some(accumulator) = self
+            .fast_active
+            .as_mut()
+            .and_then(|active| active.get_mut(key))
+        {
             Some((accumulator, true))
         } else {
             self.retired
@@ -4106,7 +4144,12 @@ impl<K: Eq + Hash, W: Window, A> WindowNamespaces<K, W, A> {
 
     fn finish_timer(&mut self, key: (K, W), was_active: bool, is_cleanup: bool, is_empty: bool) {
         if was_active && is_cleanup {
-            if let Some(accumulator) = self.active.remove(&key) {
+            let accumulator = self.active.remove(&key).or_else(|| {
+                self.fast_active
+                    .as_mut()
+                    .and_then(|active| active.remove(&key))
+            });
+            if let Some(accumulator) = accumulator {
                 if !is_empty {
                     self.retired.insert(key, accumulator);
                 }
@@ -4118,12 +4161,19 @@ impl<K: Eq + Hash, W: Window, A> WindowNamespaces<K, W, A> {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.retired.is_empty()
+        self.active.is_empty()
+            && self
+                .fast_active
+                .as_ref()
+                .is_none_or(|active| active.is_empty())
+            && self.retired.is_empty()
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.active.len() + self.retired.len()
+        self.active.len()
+            + self.fast_active.as_ref().map_or(0, |active| active.len())
+            + self.retired.len()
     }
 }
 

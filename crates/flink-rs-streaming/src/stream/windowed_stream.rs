@@ -3,6 +3,36 @@
 
 use super::*;
 
+fn new_window_accumulator<K, W, A>(
+    retired: &mut HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
+    key: &(K, W),
+    insertion_order: &mut usize,
+    record_index: usize,
+) -> Result<WindowAccumulator<A>, BatchError>
+where
+    K: Eq + Hash,
+    W: Window,
+{
+    if !retired.is_empty() {
+        if let Some(accumulator) = retired.remove(key) {
+            return Ok(accumulator);
+        }
+    }
+
+    let insertion_order_for_window = *insertion_order;
+    *insertion_order = (*insertion_order)
+        .checked_add(1)
+        .ok_or_else(|| BatchError {
+            record_index: Some(record_index),
+            message: "window insertion order overflowed".to_owned(),
+        })?;
+    Ok(WindowAccumulator {
+        value: None,
+        insertion_order: insertion_order_for_window,
+        trigger_state: WindowTriggerState::default(),
+    })
+}
+
 impl<K, T> WindowedStream<K, T, TumblingEventTimeWindows> {
     /// Sets how tumbling event-time windows shift their alignment.
     ///
@@ -314,7 +344,9 @@ where
             let close_operation = Arc::clone(&operation);
             let late_output_tag = late_output_tag.clone();
             let merging_assigner = assigner.is_merging();
-            let mut state = WindowNamespaces::<(usize, Option<usize>, K), W, ACC>::default();
+            let mut state = WindowNamespaces::<(usize, Option<usize>, K), W, ACC>::with_fast_active(
+                !merging_assigner && assigner.assigns_multiple_windows(),
+            );
             let mut windows_by_key = WindowsByKey::<(usize, Option<usize>, K), W>::with_hasher(
                 ahash::RandomState::new(),
             );
@@ -407,7 +439,6 @@ where
                                         AssignedWindowIter::Many(assigned_windows.drain(..))
                                     }
                                 };
-                                let keyed_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
                                 let mut is_skipped_element = true;
                                 for window in windows {
                                     if !merging_assigner {
@@ -425,36 +456,76 @@ where
                                         }
                                         is_skipped_element = false;
 
-                                        let key = (keyed_key.clone(), window.clone());
-                                        let accumulator = match state.active.entry(key) {
-                                            std::collections::hash_map::Entry::Occupied(entry) => {
-                                                entry.into_mut()
-                                            }
-                                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                                let retired = if state.retired.is_empty() {
-                                                    None
-                                                } else {
-                                                    state.retired.remove(entry.key())
-                                                };
-                                                if let Some(accumulator) = retired {
-                                                    entry.insert(accumulator)
-                                                } else {
-                                                    let insertion_order_for_window =
-                                                        insertion_order;
-                                                    insertion_order = insertion_order
-                                                        .checked_add(1)
-                                                        .ok_or_else(|| BatchError {
-                                                            record_index: Some(record_index),
-                                                            message:
-                                                                "window insertion order overflowed"
-                                                                    .to_owned(),
-                                                        })?;
-                                                    entry.insert(WindowAccumulator {
-                                                        value: None,
-                                                        insertion_order: insertion_order_for_window,
-                                                        trigger_state: WindowTriggerState::default(
+                                        let accumulator = if let Some(active) =
+                                            state.fast_active.as_mut()
+                                        {
+                                            // Hash the borrowed tuple so occupied windows do not
+                                            // clone their key; misses use the same nested tuple.
+                                            let mut hasher = active.hasher().build_hasher();
+                                            (
+                                                (&keyed.subtask, &keyed.key_group, &keyed.key),
+                                                &window,
+                                            )
+                                                .hash(&mut hasher);
+                                            let hash = hasher.finish();
+                                            match active.raw_entry_mut().from_hash(
+                                                hash,
+                                                |(
+                                                    (active_subtask, active_key_group, active_key),
+                                                    active_window,
+                                                )| {
+                                                    active_subtask == &keyed.subtask
+                                                        && active_key_group == &keyed.key_group
+                                                        && active_key == &keyed.key
+                                                        && active_window == &window
+                                                },
+                                            ) {
+                                                hashbrown::hash_map::RawEntryMut::Occupied(
+                                                    entry,
+                                                ) => entry.into_mut(),
+                                                hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+                                                    let key = (
+                                                        (
+                                                            keyed.subtask,
+                                                            keyed.key_group,
+                                                            keyed.key.clone(),
                                                         ),
-                                                    })
+                                                        window.clone(),
+                                                    );
+                                                    let accumulator = new_window_accumulator(
+                                                        &mut state.retired,
+                                                        &key,
+                                                        &mut insertion_order,
+                                                        record_index,
+                                                    )?;
+                                                    entry
+                                                        .insert_hashed_nocheck(
+                                                            hash,
+                                                            key,
+                                                            accumulator,
+                                                        )
+                                                        .1
+                                                }
+                                            }
+                                        } else {
+                                            let key = (
+                                                (keyed.subtask, keyed.key_group, keyed.key.clone()),
+                                                window.clone(),
+                                            );
+                                            match state.active.entry(key) {
+                                                std::collections::hash_map::Entry::Occupied(
+                                                    entry,
+                                                ) => entry.into_mut(),
+                                                std::collections::hash_map::Entry::Vacant(
+                                                    entry,
+                                                ) => {
+                                                    let accumulator = new_window_accumulator(
+                                                        &mut state.retired,
+                                                        entry.key(),
+                                                        &mut insertion_order,
+                                                        record_index,
+                                                    )?;
+                                                    entry.insert(accumulator)
                                                 }
                                             }
                                         };
@@ -509,6 +580,8 @@ where
                                         continue;
                                     }
 
+                                    let keyed_key =
+                                        (keyed.subtask, keyed.key_group, keyed.key.clone());
                                     let mut merged_windows = Vec::new();
                                     let mut merged_window = window.clone();
                                     if merging_assigner {

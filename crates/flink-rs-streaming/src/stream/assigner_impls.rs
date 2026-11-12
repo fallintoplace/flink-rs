@@ -81,6 +81,10 @@ where
         }
     }
 
+    fn assigns_multiple_windows(&self) -> bool {
+        EventTimeWindowAssigner::assigns_multiple_windows(&self.0)
+    }
+
     fn is_merging(&self) -> bool {
         EventTimeWindowAssigner::is_merging(&self.0)
     }
@@ -135,6 +139,10 @@ impl<T> ProcessingTimeWindowAssigner<T> for TumblingProcessingTimeWindows {}
 impl<T> WindowAssigner<T> for SlidingProcessingTimeWindows {
     fn time_domain(&self) -> WindowTimeDomain {
         WindowTimeDomain::ProcessingTime
+    }
+
+    fn assigns_multiple_windows(&self) -> bool {
+        true
     }
 
     fn assign_windows_at(
@@ -196,6 +204,10 @@ impl<T> EventTimeWindowAssigner<T> for TumblingEventTimeWindows {
 }
 
 impl<T> EventTimeWindowAssigner<T> for SlidingEventTimeWindows {
+    fn assigns_multiple_windows(&self) -> bool {
+        true
+    }
+
     fn assign_windows(
         &self,
         _value: &T,
