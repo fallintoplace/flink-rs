@@ -4,7 +4,7 @@
 use std::any::{Any, type_name};
 use std::cmp::Reverse;
 use std::collections::hash_map::{Entry, RandomState};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -33,6 +33,8 @@ use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
 mod environment_sources;
+mod timer_index;
+use self::timer_index::*;
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 type WindowExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
@@ -3695,33 +3697,6 @@ impl WindowTriggerState {
         self.event_time_timers.is_empty()
             && self.processing_time_timers.is_empty()
             && self.user_state.is_empty()
-    }
-}
-
-#[derive(Default)]
-struct ProcessingTimeTimerIndex {
-    timers_by_timestamp: BTreeMap<i64, usize>,
-}
-
-impl ProcessingTimeTimerIndex {
-    fn register(&mut self, timestamp: i64) {
-        *self.timers_by_timestamp.entry(timestamp).or_default() += 1;
-    }
-
-    fn delete(&mut self, timestamp: i64) {
-        let Some(count) = self.timers_by_timestamp.get_mut(&timestamp) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.timers_by_timestamp.remove(&timestamp);
-        }
-    }
-
-    fn next_timestamp(&self) -> Option<i64> {
-        self.timers_by_timestamp
-            .first_key_value()
-            .map(|(key, _)| *key)
     }
 }
 
