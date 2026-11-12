@@ -977,30 +977,7 @@ impl GraphBuilder {
         let mut children = vec![Vec::new(); self.nodes.len()];
         for node_id in &active_ids {
             let node = &self.nodes[node_id.0];
-            if node.descriptor.id != *node_id {
-                return Err(GraphValidationError::NodeIdMismatch {
-                    expected: *node_id,
-                    actual: node.descriptor.id,
-                });
-            }
-            let input_arity = node.descriptor.kind.input_arity();
-            if !input_arity.accepts(node.parents.len()) {
-                return Err(GraphValidationError::InvalidInputArity {
-                    node_id: *node_id,
-                    kind: node.descriptor.kind,
-                    expected: input_arity.description(),
-                    actual: node.parents.len(),
-                });
-            }
-            if !operator_matches_kind(node.descriptor.kind, &node.operator) {
-                return Err(GraphValidationError::OperatorKindMismatch { node_id: *node_id });
-            }
-            if node.input_types_len() != node.parents.len()
-                || node.input_type_ids.len() != node.parents.len()
-                || node.output_type_id.is_some() != node.descriptor.output_type.is_some()
-            {
-                return Err(GraphValidationError::InvalidTypeMetadata { node_id: *node_id });
-            }
+            validate_node_descriptor(*node_id, node)?;
             if node.descriptor.kind == StreamNodeKind::Source {
                 source_count += 1;
             }
@@ -1126,6 +1103,37 @@ impl GraphBuilder {
             .collect();
         Ok(ExecutableGraph { plan, nodes })
     }
+}
+
+fn validate_node_descriptor(
+    node_id: StreamNodeId,
+    node: &OperatorNode,
+) -> Result<(), GraphValidationError> {
+    if node.descriptor.id != node_id {
+        return Err(GraphValidationError::NodeIdMismatch {
+            expected: node_id,
+            actual: node.descriptor.id,
+        });
+    }
+    let input_arity = node.descriptor.kind.input_arity();
+    if !input_arity.accepts(node.parents.len()) {
+        return Err(GraphValidationError::InvalidInputArity {
+            node_id,
+            kind: node.descriptor.kind,
+            expected: input_arity.description(),
+            actual: node.parents.len(),
+        });
+    }
+    if !operator_matches_kind(node.descriptor.kind, &node.operator) {
+        return Err(GraphValidationError::OperatorKindMismatch { node_id });
+    }
+    if node.input_types_len() != node.parents.len()
+        || node.input_type_ids.len() != node.parents.len()
+        || node.output_type_id.is_some() != node.descriptor.output_type.is_some()
+    {
+        return Err(GraphValidationError::InvalidTypeMetadata { node_id });
+    }
+    Ok(())
 }
 
 impl OperatorNode {
