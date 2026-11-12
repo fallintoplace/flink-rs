@@ -109,6 +109,24 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
     })
 }
 
+fn bounded_records_in(
+    node: &OperatorNode,
+    inputs: &[&OperatorOutput],
+) -> Result<usize, ExecutionError> {
+    if let Operator::SideOutput(tag_id) = &node.operator {
+        Ok(record_count(&side_output_events(node, inputs[0], tag_id)?))
+    } else {
+        inputs
+            .iter()
+            .try_fold(0usize, |total, output| {
+                total.checked_add(record_count(&output.main))
+            })
+            .ok_or(ExecutionError::RecordCountOverflow {
+                node_id: node.descriptor.id,
+            })
+    }
+}
+
 fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
     let ExecutableGraph { plan, nodes } = graph;
     let mut outputs = HashMap::<StreamNodeId, OperatorOutput>::with_capacity(nodes.len());
@@ -128,16 +146,7 @@ fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionE
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let records_in = if let Operator::SideOutput(tag_id) = &node.operator {
-            record_count(&side_output_events(node, input_outputs[0], tag_id)?)
-        } else {
-            input_outputs
-                .iter()
-                .try_fold(0usize, |total, output| {
-                    total.checked_add(record_count(&output.main))
-                })
-                .ok_or(ExecutionError::RecordCountOverflow { node_id: *node_id })?
-        };
+        let records_in = bounded_records_in(node, &input_outputs)?;
 
         let output = match &node.operator {
             Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
