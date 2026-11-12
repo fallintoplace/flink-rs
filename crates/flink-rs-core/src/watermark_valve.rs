@@ -138,15 +138,7 @@ impl StatusWatermarkValve {
             subpartitions.push(SubpartitionStatus::new(status_index));
         }
 
-        let aligned_subpartitions = (0..subpartitions.len()).collect();
-        Self {
-            input_channels: channels,
-            subpartitions,
-            has_shared_input_channel: false,
-            aligned_subpartitions,
-            last_output_watermark: Watermark::MIN,
-            last_output_status: WatermarkStatus::Active,
-        }
+        Self::from_channels(channels, subpartitions, false)
     }
 
     /// Creates a valve with the configured subpartition indexes for each input channel.
@@ -201,16 +193,27 @@ impl StatusWatermarkValve {
             input_channels.push(InputChannel::Shared { status_indexes });
         }
 
-        let aligned_subpartitions = (0..subpartitions.len()).collect();
+        Ok(Self::from_channels(
+            input_channels,
+            subpartitions,
+            has_shared_input_channel,
+        ))
+    }
 
-        Ok(Self {
+    fn from_channels(
+        input_channels: Vec<InputChannel>,
+        subpartitions: Vec<SubpartitionStatus>,
+        has_shared_input_channel: bool,
+    ) -> Self {
+        let aligned_subpartitions = (0..subpartitions.len()).collect();
+        Self {
             input_channels,
             subpartitions,
             has_shared_input_channel,
             aligned_subpartitions,
             last_output_watermark: Watermark::MIN,
             last_output_status: WatermarkStatus::Active,
-        })
+        }
     }
 
     /// Returns the number of input channels tracked by this valve.
@@ -541,56 +544,5 @@ impl StatusWatermarkValve {
     }
 }
 
-#[derive(Clone, Debug)]
-enum InputChannel {
-    Single {
-        subpartition_index: usize,
-        status_index: usize,
-    },
-    Shared {
-        status_indexes: HashMap<usize, usize>,
-    },
-}
-
-impl InputChannel {
-    fn subpartition_count(&self) -> usize {
-        match self {
-            Self::Single { .. } => 1,
-            Self::Shared { status_indexes } => status_indexes.len(),
-        }
-    }
-
-    fn single_status_index(&self) -> Option<usize> {
-        match self {
-            Self::Single { status_index, .. } => Some(*status_index),
-            Self::Shared { .. } => None,
-        }
-    }
-
-    fn status_index(&self, subpartition_index: usize) -> Option<usize> {
-        match self {
-            Self::Single {
-                subpartition_index: configured_index,
-                status_index,
-            } => (*configured_index == subpartition_index).then_some(*status_index),
-            Self::Shared { status_indexes } => status_indexes.get(&subpartition_index).copied(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SubpartitionStatus {
-    watermark: Watermark,
-    status: WatermarkStatus,
-    heap_index: Option<usize>,
-}
-
-impl SubpartitionStatus {
-    const fn new(index: usize) -> Self {
-        Self {
-            watermark: Watermark::MIN,
-            status: WatermarkStatus::Active,
-            heap_index: Some(index),
-        }
-    }
-}
+mod channel;
+use channel::{InputChannel, SubpartitionStatus};
