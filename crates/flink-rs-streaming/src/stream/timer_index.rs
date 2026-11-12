@@ -29,4 +29,3 @@ impl ProcessingTimeTimerIndex {
             .map(|(key, _)| *key)
     }
 }
-
