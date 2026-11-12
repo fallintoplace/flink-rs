@@ -25,6 +25,9 @@ mod errors;
 mod batch_ops;
 use self::batch_ops::*;
 
+mod transforms;
+use self::transforms::*;
+
 mod polling;
 use self::polling::*;
 
@@ -864,85 +867,6 @@ fn add_incremental_output_metrics(
         .late_records_dropped
         .saturating_add(output.late_records_dropped);
     Ok(())
-}
-
-fn run_incremental_map(
-    node: &OperatorNode,
-    events: &[RuntimeEvent],
-    mapper: &crate::graph::MapFn,
-    counters: &mut ExecutionCounters,
-) -> Result<OperatorOutput, ExecutionError> {
-    let mut record_index =
-        add_incremental_records_in(counters, node.descriptor.id, record_count(events))?;
-    let mut output = Vec::with_capacity(events.len());
-    for event in events {
-        match event {
-            RuntimeEvent::Record(record) => {
-                let value = callback(node, OperatorStage::Process, Some(record_index), || {
-                    mapper(record)
-                })?;
-                output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                    value,
-                    record.timestamp,
-                )));
-                record_index += 1;
-            }
-            event => output.push(event.clone()),
-        }
-    }
-    Ok(OperatorOutput::main(output))
-}
-
-fn run_incremental_flat_map(
-    node: &OperatorNode,
-    events: &[RuntimeEvent],
-    mapper: &crate::graph::FlatMapFn,
-    counters: &mut ExecutionCounters,
-) -> Result<OperatorOutput, ExecutionError> {
-    let mut record_index =
-        add_incremental_records_in(counters, node.descriptor.id, record_count(events))?;
-    let mut output = Vec::new();
-    for event in events {
-        match event {
-            RuntimeEvent::Record(record) => {
-                let values = callback(node, OperatorStage::Process, Some(record_index), || {
-                    mapper(record)
-                })?;
-                output.extend(values.into_iter().map(|value| {
-                    RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
-                }));
-                record_index += 1;
-            }
-            event => output.push(event.clone()),
-        }
-    }
-    Ok(OperatorOutput::main(output))
-}
-
-fn run_incremental_filter(
-    node: &OperatorNode,
-    events: &[RuntimeEvent],
-    predicate: &crate::graph::FilterFn,
-    counters: &mut ExecutionCounters,
-) -> Result<OperatorOutput, ExecutionError> {
-    let mut record_index =
-        add_incremental_records_in(counters, node.descriptor.id, record_count(events))?;
-    let mut output = Vec::with_capacity(events.len());
-    for event in events {
-        match event {
-            RuntimeEvent::Record(record) => {
-                let keep = callback(node, OperatorStage::Process, Some(record_index), || {
-                    predicate(record)
-                })?;
-                if keep {
-                    output.push(event.clone());
-                }
-                record_index += 1;
-            }
-            event => output.push(event.clone()),
-        }
-    }
-    Ok(OperatorOutput::main(output))
 }
 
 fn add_incremental_records_in(
