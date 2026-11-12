@@ -8,7 +8,7 @@ pub(super) fn process_incremental_output(
     producer_index: usize,
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
@@ -51,7 +51,7 @@ pub(super) fn process_incremental_output(
                 let mut record_index =
                     add_incremental_records_in(counters, *node_id, input_records)?;
                 let operator = operators
-                    .get_mut(node_id)
+                    .get_mut(node_id.index())
                     .expect("stateful operator factory was initialized");
                 let mut output = OperatorOutput::default();
                 for event in &events {

@@ -62,12 +62,12 @@ pub(super) fn run_rich_bounded_sources(
 
 pub(super) fn open_incremental_operators(
     order: &[StreamNodeId],
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     nodes: &HashMap<StreamNodeId, OperatorNode>,
 ) -> Result<Vec<StreamNodeId>, ExecutionError> {
     let mut opened = Vec::new();
     for node_id in order {
-        let Some(operator) = operators.get_mut(node_id) else {
+        let Some(operator) = operators.get_mut(node_id.index()) else {
             continue;
         };
         let node = nodes
@@ -87,7 +87,7 @@ pub(super) fn open_incremental_operators(
 
 pub(super) fn close_incremental_operators(
     opened: &[StreamNodeId],
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     nodes: &HashMap<StreamNodeId, OperatorNode>,
 ) -> Vec<ExecutionError> {
     let mut errors = Vec::new();
@@ -96,7 +96,7 @@ pub(super) fn close_incremental_operators(
             .get(node_id)
             .expect("validated stateful operator node");
         let operator = operators
-            .get_mut(node_id)
+            .get_mut(node_id.index())
             .expect("opened stateful operator is still initialized");
         if let Err(error) = callback(node, OperatorStage::Close, None, || operator.close()) {
             errors.push(error);

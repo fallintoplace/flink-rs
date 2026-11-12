@@ -218,6 +218,67 @@ struct NodeCounters {
 
 type ExecutionCounters =
     HashMap<StreamNodeId, NodeCounters, BuildHasherDefault<ExecutionCounterHasher>>;
+type IncrementalOperators = NodeTable<Box<dyn IncrementalOperator>>;
+
+struct NodeTable<T> {
+    slots: NodeTableSlots<T>,
+}
+
+enum NodeTableSlots<T> {
+    Dense(Vec<Option<T>>),
+    Sparse(HashMap<usize, T>),
+}
+
+impl<T> NodeTable<T> {
+    fn for_order(order: &[StreamNodeId]) -> Self {
+        let max_index = order.iter().map(|node_id| node_id.index()).max();
+        Self::for_layout(order.len(), max_index)
+    }
+
+    fn for_layout(node_count: usize, max_index: Option<usize>) -> Self {
+        let dense_len = match max_index {
+            Some(index) => index.checked_add(1),
+            None => Some(0),
+        };
+        if let Some(len) = dense_len {
+            // Keep widely spaced graph ids from allocating oversized vectors.
+            if len <= node_count.saturating_mul(2) {
+                let mut slots = Vec::with_capacity(len);
+                slots.resize_with(len, || None);
+                return Self {
+                    slots: NodeTableSlots::Dense(slots),
+                };
+            }
+        }
+        Self {
+            slots: NodeTableSlots::Sparse(HashMap::new()),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&T> {
+        match &self.slots {
+            NodeTableSlots::Dense(slots) => slots.get(index).and_then(Option::as_ref),
+            NodeTableSlots::Sparse(slots) => slots.get(&index),
+        }
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        match &mut self.slots {
+            NodeTableSlots::Dense(slots) => slots.get_mut(index).and_then(Option::as_mut),
+            NodeTableSlots::Sparse(slots) => slots.get_mut(&index),
+        }
+    }
+
+    fn insert(&mut self, index: usize, value: T) -> Option<T> {
+        match &mut self.slots {
+            NodeTableSlots::Dense(slots) => slots
+                .get_mut(index)
+                .expect("node id from execution order fits the dense node table")
+                .replace(value),
+            NodeTableSlots::Sparse(slots) => slots.insert(index, value),
+        }
+    }
+}
 
 #[derive(Default)]
 struct ExecutionCounterHasher(u64);
@@ -483,7 +544,7 @@ fn emit_incremental_output(
     producer_index: usize,
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
-    operators: &mut HashMap<StreamNodeId, Box<dyn IncrementalOperator>>,
+    operators: &mut IncrementalOperators,
     union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {

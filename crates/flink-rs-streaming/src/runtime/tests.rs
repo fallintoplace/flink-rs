@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::{
-    ExecutionError, OperatorStage, RecordAttributesCombiner,
+    ExecutionError, NodeTable, NodeTableSlots, OperatorStage, RecordAttributesCombiner,
     execute_incremental_graph_with_dispatch, incremental_graph_order,
     is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
     side_output_events,
@@ -329,4 +329,41 @@ fn union_forwards_latency_markers_and_combines_backlog_attributes() {
     assert_eq!(*second.value.downcast_ref::<i32>().unwrap(), 2);
     assert!(matches!(&output[3], RuntimeEvent::LatencyMarker(value) if *value == marker));
     assert!(matches!(&output[4], RuntimeEvent::RecordAttributes(value) if !value.is_backlog()));
+}
+
+#[test]
+fn node_table_uses_dense_slots_for_compact_node_ids() {
+    let (graph, _) = side_output_graph();
+    let order = incremental_graph_order(&graph).unwrap();
+    let mut table = NodeTable::<usize>::for_order(&order);
+
+    assert!(matches!(&table.slots, NodeTableSlots::Dense(slots) if slots.len() == order.len()));
+    assert_eq!(table.insert(order[1].index(), 12), None);
+    assert_eq!(table.get(order[1].index()), Some(&12));
+    assert_eq!(table.get(order[0].index()), None);
+    assert_eq!(table.insert(order[1].index(), 18), Some(12));
+    *table.get_mut(order[1].index()).unwrap() += 1;
+    assert_eq!(table.get(order[1].index()), Some(&19));
+}
+
+#[test]
+fn node_table_uses_sparse_slots_when_node_ids_are_spread_out() {
+    let mut table = NodeTable::<usize>::for_layout(2, Some(4));
+
+    assert!(matches!(&table.slots, NodeTableSlots::Sparse(_)));
+    assert_eq!(table.insert(4, 12), None);
+    assert_eq!(table.get(4), Some(&12));
+    assert_eq!(table.get(0), None);
+    assert_eq!(table.insert(4, 18), Some(12));
+    *table.get_mut(4).unwrap() += 1;
+    assert_eq!(table.get(4), Some(&19));
+}
+
+#[test]
+fn node_table_uses_sparse_slots_when_the_dense_length_would_overflow() {
+    let mut table = NodeTable::<usize>::for_layout(1, Some(usize::MAX));
+
+    assert!(matches!(&table.slots, NodeTableSlots::Sparse(_)));
+    assert_eq!(table.insert(usize::MAX, 42), None);
+    assert_eq!(table.get(usize::MAX), Some(&42));
 }

@@ -36,7 +36,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
         })
         .collect::<Vec<_>>();
     let mut sources = Vec::new();
-    let mut operators = HashMap::<StreamNodeId, Box<dyn IncrementalOperator>>::new();
+    let mut operators = IncrementalOperators::for_order(&order);
     let mut union_states = HashMap::<StreamNodeId, UnionEventMerger>::new();
     let setup = (|| {
         for (order_index, node_id) in order.iter().enumerate() {
@@ -65,7 +65,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
             };
             if let Some(factory) = factory {
                 let operator = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                operators.insert(*node_id, operator);
+                operators.insert(node_id.index(), operator);
             }
         }
         Ok::<(), ExecutionError>(())
@@ -253,7 +253,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     }
 
                     for (index, node_id) in order.iter().enumerate() {
-                        let Some(operator) = operators.get_mut(node_id) else {
+                        let Some(operator) = operators.get_mut(node_id.index()) else {
                             continue;
                         };
                         let node = graph.nodes.get(node_id).expect("validated graph node");
