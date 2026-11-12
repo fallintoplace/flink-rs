@@ -22,6 +22,9 @@ use crate::{ExecutionPlan, GraphValidationError};
 
 mod errors;
 
+mod bounded;
+use self::bounded::*;
+
 mod union;
 use self::union::*;
 pub use errors::{ExecutionError, OperatorStage};
@@ -183,44 +186,6 @@ fn dispatch_bounded_operator(
         }
     };
     Ok(output)
-}
-
-fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
-    let ExecutableGraph { plan, nodes } = graph;
-    let mut outputs = HashMap::<StreamNodeId, OperatorOutput>::with_capacity(nodes.len());
-    let mut metrics = Vec::with_capacity(plan.topological_order().len());
-
-    for node_id in plan.topological_order() {
-        let node = nodes
-            .get(node_id)
-            .expect("validated execution plans only reference present nodes");
-        let input_outputs = node
-            .parents
-            .iter()
-            .map(|input_id| {
-                outputs.get(input_id).ok_or(ExecutionError::MissingInput {
-                    node_id: *node_id,
-                    input_id: *input_id,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let records_in = bounded_records_in(node, &input_outputs)?;
-
-        let output = dispatch_bounded_operator(node, &input_outputs)?;
-
-        metrics.push(NodeMetrics {
-            node_id: *node_id,
-            records_in,
-            records_out: record_count(&output.main),
-            late_records_dropped: output.late_records_dropped,
-        });
-        outputs.insert(*node_id, output);
-    }
-
-    Ok(ExecutionReport {
-        plan,
-        node_metrics: metrics,
-    })
 }
 
 #[derive(Clone, Copy, Default)]
