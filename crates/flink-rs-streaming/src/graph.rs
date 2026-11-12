@@ -669,21 +669,32 @@ impl GraphBuilder {
         self.add_typed_source::<T>(name, Operator::RichBoundedSource(source))
     }
 
-    pub(crate) fn add_map<I: 'static, O: 'static>(
+    // Unary transformations all carry one typed input and one typed output.
+    fn add_typed_unary<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
-        map: MapFn,
+        name: &str,
+        kind: StreamNodeKind,
+        operator: Operator,
     ) -> StreamNodeId {
         self.add_node(NodeSpec {
-            name: "Map".to_owned(),
-            kind: StreamNodeKind::Map,
+            name: name.to_owned(),
+            kind,
             parents: vec![parent],
             input_type_ids: vec![TypeId::of::<I>()],
             output_type_id: Some(TypeId::of::<O>()),
             input_types: vec![type_name::<I>()],
             output_type: Some(type_name::<O>()),
-            operator: Operator::Map(map),
+            operator,
         })
+    }
+
+    pub(crate) fn add_map<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        map: MapFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<I, O>(parent, "Map", StreamNodeKind::Map, Operator::Map(map))
     }
 
     pub(crate) fn add_flat_map<I: 'static, O: 'static>(
@@ -691,16 +702,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         flat_map: FlatMapFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "FlatMap".to_owned(),
-            kind: StreamNodeKind::FlatMap,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::FlatMap(flat_map),
-        })
+        self.add_typed_unary::<I, O>(
+            parent,
+            "FlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::FlatMap(flat_map),
+        )
     }
 
     pub(crate) fn add_filter<T: 'static>(
@@ -708,16 +715,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         filter: FilterFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "Filter".to_owned(),
-            kind: StreamNodeKind::Filter,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
-            operator: Operator::Filter(filter),
-        })
+        self.add_typed_unary::<T, T>(
+            parent,
+            "Filter",
+            StreamNodeKind::Filter,
+            Operator::Filter(filter),
+        )
     }
 
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
@@ -725,16 +728,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "RichMap".to_owned(),
-            kind: StreamNodeKind::Map,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::RichMap(map),
-        })
+        self.add_typed_unary::<I, O>(
+            parent,
+            "RichMap",
+            StreamNodeKind::Map,
+            Operator::RichMap(map),
+        )
     }
 
     pub(crate) fn add_rich_flat_map<I: 'static, O: 'static>(
@@ -742,16 +741,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         flat_map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "RichFlatMap".to_owned(),
-            kind: StreamNodeKind::FlatMap,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<I>()],
-            output_type_id: Some(TypeId::of::<O>()),
-            input_types: vec![type_name::<I>()],
-            output_type: Some(type_name::<O>()),
-            operator: Operator::RichFlatMap(flat_map),
-        })
+        self.add_typed_unary::<I, O>(
+            parent,
+            "RichFlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::RichFlatMap(flat_map),
+        )
     }
 
     pub(crate) fn add_rich_filter<T: 'static>(
@@ -759,16 +754,12 @@ impl GraphBuilder {
         parent: StreamNodeId,
         filter: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_node(NodeSpec {
-            name: "RichFilter".to_owned(),
-            kind: StreamNodeKind::Filter,
-            parents: vec![parent],
-            input_type_ids: vec![TypeId::of::<T>()],
-            output_type_id: Some(TypeId::of::<T>()),
-            input_types: vec![type_name::<T>()],
-            output_type: Some(type_name::<T>()),
-            operator: Operator::RichFilter(filter),
-        })
+        self.add_typed_unary::<T, T>(
+            parent,
+            "RichFilter",
+            StreamNodeKind::Filter,
+            Operator::RichFilter(filter),
+        )
     }
 
     pub(crate) fn add_key_by<I: 'static, O: 'static>(
