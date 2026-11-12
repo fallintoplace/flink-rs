@@ -45,6 +45,11 @@ processing-time timers, and return fire or purge results. Merging session
 triggers can combine state and re-register timers in `on_merge`. Custom window
 assigners can define pairwise merge policies.
 
+`CountTrigger::of(n)` fires every `n` records for each key and window, keeping
+the window contents between firings. `PurgingTrigger::of(trigger)` clears the
+window contents after each firing; trigger state follows the wrapped trigger's
+own rules. Count-trigger counts combine when session windows merge.
+
 Window cleanup removes the contents before calling the trigger's `clear` hook.
 Custom triggers remove their own named state and cancel their own timers there.
 Undeleted state stays in its original namespace. Later timers can still invoke
@@ -130,6 +135,37 @@ Custom global triggers implement `WindowTrigger<T, GlobalWindow>` and receive
 the default type. Custom window identities can own data, implement `Window`,
 and use the same assigner, trigger, and timer APIs. `context.window_ref()`
 borrows an identity; `context.window()` returns a clone.
+
+Use a count trigger to emit cumulative results every three records. Wrap it in
+`PurgingTrigger` when each result should contain only the records since the
+previous firing:
+
+```rust
+use flink_rs_streaming::{
+    CountTrigger, ExecutionEnvironment, GlobalWindows, PurgingTrigger, StreamRecord,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([1, 2, 3, 4, 5, 6])
+        .key_by(|_| ())
+        .window(GlobalWindows::new())
+        .trigger(PurgingTrigger::of(CountTrigger::of(3)))?
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute()?;
+    assert_eq!(
+        result.values()?,
+        vec![
+            StreamRecord::with_timestamp(6, i64::MAX),
+            StreamRecord::with_timestamp(15, i64::MAX),
+        ]
+    );
+    Ok(())
+}
+```
 
 When explicitly specifying method type arguments, use `.window::<Assigner, _>`
 or `.processing_time_window::<Assigner, _>` so the window type can be inferred.

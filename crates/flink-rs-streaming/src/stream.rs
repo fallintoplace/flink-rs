@@ -35,8 +35,10 @@ mod assigner_impls;
 mod environment_sources;
 mod timer_index;
 mod trigger_context;
+mod triggers;
 mod window_timers;
 use self::timer_index::*;
+pub use self::triggers::{CountTrigger, PurgingTrigger};
 use self::window_timers::*;
 mod windowed_stream;
 
