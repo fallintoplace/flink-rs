@@ -3,7 +3,10 @@
 
 use super::*;
 
-pub(super) fn execute_incremental_graph(graph: ExecutableGraph) -> Result<ExecutionReport, ExecutionError> {
+/// Runs bounded and polling inputs through the event-at-a-time executor.
+pub(super) fn execute_incremental_graph(
+    graph: ExecutableGraph,
+) -> Result<ExecutionReport, ExecutionError> {
     execute_incremental_graph_with_dispatch(graph, true)
 }
 
@@ -38,30 +41,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
     let setup = (|| {
         for (order_index, node_id) in order.iter().enumerate() {
             let node = graph.nodes.get(node_id).expect("validated graph node");
-            let source = match &node.operator {
-                Operator::Source(factory) => Some(IncrementalSource::Bounded {
-                    events: run_source(node, factory)?,
-                    next_event: 0,
-                }),
-                Operator::IteratorSource(factory) => {
-                    let events = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::Iterator {
-                        events,
-                        emitted_final_watermark: false,
-                    })
-                }
-                Operator::PollingSource(factory) => {
-                    let factory = Arc::clone(factory);
-                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::Polling(source))
-                }
-                Operator::RichBoundedSource(factory) => {
-                    let factory = Arc::clone(factory);
-                    let source = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
-                    Some(IncrementalSource::RichBounded(source))
-                }
-                _ => None,
-            };
+            let source = build_incremental_source(node)?;
             if let Some(source) = source {
                 sources.push(IncrementalSourceState {
                     node_id: *node_id,
@@ -147,13 +127,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
             };
             let (source_index, result, waited) = if sources.len() == 1 {
                 let source = &mut sources[0];
-                let node = graph
-                    .nodes
-                    .get(&source.node_id)
-                    .expect("validated incremental source node");
-                let result = callback(node, OperatorStage::Process, None, || {
-                    source.source.poll_next(max_wait)
-                })?;
+                let result = poll_incremental_source(source, &graph.nodes, max_wait)?;
                 (0, result, max_wait)
             } else {
                 poll_multi_source(&mut sources, &graph.nodes, max_wait, &mut next_source_index)?
@@ -309,7 +283,16 @@ pub(super) fn execute_incremental_graph_with_dispatch(
         close_incremental_operators(&opened_operators, &mut operators, &graph.nodes),
     );
     let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
-    let metrics = order
+    let metrics = incremental_metrics(&order, &counters);
+
+    Ok(ExecutionReport {
+        plan: graph.plan,
+        node_metrics: metrics,
+    })
+}
+
+fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> Vec<NodeMetrics> {
+    order
         .iter()
         .map(|node_id| {
             let counters = counters.get(node_id).copied().unwrap_or_default();
@@ -320,10 +303,31 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                 late_records_dropped: counters.late_records_dropped,
             }
         })
-        .collect();
+        .collect()
+}
 
-    Ok(ExecutionReport {
-        plan: graph.plan,
-        node_metrics: metrics,
-    })
+fn close_sources(
+    sources: &mut [IncrementalSourceState],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Vec<ExecutionError> {
+    let mut errors = Vec::new();
+    for source in sources {
+        if let Err(error) = close_source(source, nodes) {
+            errors.push(error);
+        }
+    }
+    errors
+}
+
+fn open_sources(
+    sources: &mut [IncrementalSourceState],
+    nodes: &HashMap<StreamNodeId, OperatorNode>,
+) -> Result<(), ExecutionError> {
+    for source in sources {
+        let node = nodes
+            .get(&source.node_id)
+            .expect("validated incremental source node");
+        callback(node, OperatorStage::Open, None, || source.source.open())?;
+    }
+    Ok(())
 }
