@@ -43,6 +43,7 @@ pub(super) fn process_incremental_output(
                 run_incremental_filter(node, &events, predicate, counters)?
             }
             Operator::Reduce(_)
+            | Operator::KeyedProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
             | Operator::RichFlatMap(_)

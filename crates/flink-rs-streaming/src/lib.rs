@@ -26,10 +26,12 @@ pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
     AggregateFunction, CollectionError, CollectionHandle, DataStream, DataStreamSink,
     DynamicEventTimeSessionWindows, DynamicProcessingTimeSessionWindows, EventTimeSessionWindows,
-    EventTimeWindowAssigner, ExecutionEnvironment, GlobalWindows, KeyedStream, OutputTag,
-    PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
+    EventTimeWindowAssigner, ExecutionEnvironment, GlobalWindows, KeyedProcessContext,
+    KeyedProcessFunction, KeyedStateError, KeyedStream, OutputTag, PollingSource,
+    PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
     RichAggregateFunction, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
     RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext, StreamBuildError,
-    TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction, WindowAssigner,
-    WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction, ValueState,
+    ValueStateDescriptor, WindowAssigner, WindowConfigurationError, WindowTimeDomain,
+    WindowTrigger, WindowedStream,
 };

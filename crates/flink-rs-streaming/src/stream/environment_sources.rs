@@ -110,8 +110,9 @@ impl ExecutionEnvironment {
     ///
     /// Polling execution supports one or more polling sources, bounded sources,
     /// unions, single-input transforms, and one or more sinks. Paths can include
-    /// `map`, `flat_map`, `filter`, `key_by`, keyed reductions, event-time and
-    /// processing-time window reductions, and tagged side outputs.
+    /// `map`, `flat_map`, `filter`, `key_by`, keyed reductions and process
+    /// functions, event-time and processing-time window reductions, and tagged
+    /// side outputs.
     pub fn from_polling_source<T, S, F>(&self, source_factory: F) -> DataStream<T>
     where
         T: Send + Sync + 'static,

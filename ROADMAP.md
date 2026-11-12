@@ -52,6 +52,8 @@ behavior, not just a similarly named API.
 - [x] Rich bounded sources with per-execution open, run, and close hooks
 - [x] Rich per-key reductions and per-window reductions and aggregations with
       per-execution lifecycle hooks
+- [x] Local keyed process functions with per-key value state and lifecycle
+      hooks; state is scoped to one execution and is not checkpointed
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
 - [x] Window `min_by`/`max_by` selection with first/last tie policies,
@@ -66,14 +68,15 @@ behavior, not just a similarly named API.
 - [ ] Network side-output routing, value serializers, and task-edge copy
       semantics
 - [x] Incremental input processing for bounded and polling graphs, including
-      unions, keyed and window reductions, and tagged side outputs
+      unions, keyed reductions and process functions, window reductions, and
+      tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel
       mailbox scheduling
 - [ ] Mailbox processing, asynchronous I/O, backpressure, and metrics
 
 ## State and fault tolerance
 
-- [ ] Keyed and operator state with serializers and schema evolution
+- [ ] Durable keyed and operator state with serializers and schema evolution
 - [ ] Checkpoints, savepoints, exactly-once recovery, and state backends
 - [ ] Restart strategies, task failure handling, and rescaling
 
