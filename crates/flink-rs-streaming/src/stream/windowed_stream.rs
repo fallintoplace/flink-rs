@@ -360,6 +360,10 @@ where
             let mut record_index = 0usize;
             let mut stagger_context = None::<(i64, u64)>;
             let mut assigned_windows = Vec::<W>::new();
+            // Session records reuse these buffers instead of allocating while
+            // collecting and revisiting the active windows for each key.
+            let mut merge_candidates = Vec::<W>::new();
+            let mut merged_windows = Vec::<W>::new();
 
             let process = move |command: IncrementalCommand<'_>| {
                 match command {
@@ -579,37 +583,31 @@ where
 
                                     let keyed_key =
                                         (keyed.subtask, keyed.key_group, keyed.key.clone());
-                                    let mut merged_windows = Vec::new();
+                                    merged_windows.clear();
                                     let mut merged_window = window.clone();
                                     if merging_assigner {
+                                        merge_candidates.clear();
+                                        if let Some(windows) = windows_by_key.get(&keyed_key) {
+                                            merge_candidates.extend(windows.iter().cloned());
+                                            merge_candidates.sort();
+                                        }
                                         loop {
-                                            let mut existing_windows: Vec<W> = windows_by_key
-                                                .get(&keyed_key)
-                                                .map(|windows| {
-                                                    windows
-                                                        .iter()
-                                                        .filter(|window| {
-                                                            !merged_windows.contains(*window)
-                                                        })
-                                                        .cloned()
-                                                        .collect()
-                                                })
-                                                .unwrap_or_default();
-                                            existing_windows.sort();
-
                                             let mut did_merge = false;
-                                            for existing_window in existing_windows {
+                                            for existing_window in &merge_candidates {
+                                                if merged_windows.contains(existing_window) {
+                                                    continue;
+                                                }
                                                 if let Some(result) = assigner.merge_window(
                                                     merged_window.clone(),
                                                     existing_window.clone(),
                                                 ) {
                                                     merged_window = result;
-                                                    merged_windows.push(existing_window);
+                                                    merged_windows.push(existing_window.clone());
                                                     did_merge = true;
-                                                } else if existing_window == merged_window {
+                                                } else if *existing_window == merged_window {
                                                     // Equal identities share one state namespace even
                                                     // when the custom policy excludes equality.
-                                                    merged_windows.push(existing_window);
+                                                    merged_windows.push(existing_window.clone());
                                                     did_merge = true;
                                                 }
                                             }
@@ -704,12 +702,12 @@ where
                                         };
                                     let clear_target = !preserves_existing_window && active_target;
                                     let mut merged_trigger_states = Vec::new();
-                                    for source_window in merged_windows {
+                                    for source_window in merged_windows.drain(..) {
                                         let state_key = (keyed_key.clone(), source_window.clone());
                                         let Some(mut accumulator) = state.active.remove(&state_key)
                                         else {
                                             if merging_assigner {
-                                                remove_window_from_index(
+                                                remove_window_from_index_retaining_empty(
                                                     &mut windows_by_key,
                                                     &keyed_key,
                                                     &source_window,
@@ -718,7 +716,7 @@ where
                                             continue;
                                         };
                                         if merging_assigner {
-                                            remove_window_from_index(
+                                            remove_window_from_index_retaining_empty(
                                                 &mut windows_by_key,
                                                 &keyed_key,
                                                 &source_window,
