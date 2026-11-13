@@ -65,6 +65,12 @@ output receives the window's maximum timestamp. Window processing buffers all
 records until a trigger fires, and it follows the same trigger, purge, session
 merge, and allowed-lateness behavior as the other window operators.
 
+Use `WindowedStream::process_rich(factory)` when processing needs mutable
+operator-wide state or lifecycle hooks. The factory creates a fresh
+`RichWindowProcessFunction` for each execution, and that instance handles every
+window in the operator. Its `open` and `close` hooks run in bounded and polling
+graphs, including when a callback fails.
+
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
 local executor carries the selected owner into keyed and window state.
 

@@ -368,9 +368,40 @@ impl<T> ExactSizeIterator for WindowContents<'_, T> {
     }
 }
 
+/// Processes keyed windows with mutable state scoped to one execution.
+///
+/// The factory passed to [`WindowedStream::process_rich`] creates one function
+/// instance for each execution. That instance handles every window in the
+/// operator, so its fields hold operator-wide state. Use the window contents
+/// for data that belongs to one window.
+pub trait RichWindowProcessFunction<K, T, W: Window, OUT>: Send + 'static {
+    /// Prepares this function before it processes windows in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Processes the borrowed records for one window and returns zero or more outputs.
+    fn process(
+        &mut self,
+        key: &K,
+        context: WindowProcessContext<'_, W>,
+        contents: WindowContents<'_, T>,
+    ) -> Result<Vec<OUT>, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 type ProcessWindowFn<K, T, W, OUT> = dyn for<'a> Fn(&K, WindowProcessContext<'a, W>, WindowContents<'a, T>) -> Result<Vec<OUT>, String>
     + Send
     + Sync;
+
+enum ProcessWindowFunction<K, T, W: Window, OUT> {
+    Stateless(Arc<ProcessWindowFn<K, T, W, OUT>>),
+    Rich(Mutex<Box<dyn RichWindowProcessFunction<K, T, W, OUT>>>),
+}
 
 struct ProcessWindowAccumulator<K, T> {
     key: K,
@@ -378,7 +409,7 @@ struct ProcessWindowAccumulator<K, T> {
 }
 
 struct ProcessWindowOperation<K, T, W: Window, OUT> {
-    function: Arc<ProcessWindowFn<K, T, W, OUT>>,
+    function: ProcessWindowFunction<K, T, W, OUT>,
     sequence: AtomicUsize,
 }
 
@@ -452,16 +483,38 @@ where
         accumulator: &ProcessWindowAccumulator<K, T>,
         context: WindowProcessContext<'_, W>,
     ) -> Result<WindowResults<OUT>, String> {
-        let outputs = (self.function)(
-            &accumulator.key,
-            context,
-            WindowContents {
-                records: accumulator.records.iter(),
-            },
-        )?;
+        let contents = WindowContents {
+            records: accumulator.records.iter(),
+        };
+        let outputs = match &self.function {
+            ProcessWindowFunction::Stateless(function) => {
+                function(&accumulator.key, context, contents)
+            }
+            ProcessWindowFunction::Rich(function) => {
+                lock_rich_function(function).process(&accumulator.key, context, contents)
+            }
+        }?;
         Ok(WindowResults::Many(
             outputs.into_iter().map(Arc::new).collect(),
         ))
+    }
+
+    fn open(&self) -> Result<(), String> {
+        match &self.function {
+            ProcessWindowFunction::Stateless(_) => Ok(()),
+            ProcessWindowFunction::Rich(function) => lock_rich_function(function).open(),
+        }
+    }
+
+    fn close(&self) -> Result<(), String> {
+        match &self.function {
+            ProcessWindowFunction::Stateless(_) => Ok(()),
+            ProcessWindowFunction::Rich(function) => lock_rich_function(function).close(),
+        }
+    }
+
+    fn has_lifecycle(&self) -> bool {
+        matches!(self.function, ProcessWindowFunction::Rich(_))
     }
 
     fn needs_processing_time_context(&self) -> bool {

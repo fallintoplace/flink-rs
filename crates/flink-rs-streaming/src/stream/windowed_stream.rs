@@ -143,6 +143,30 @@ where
         self.process_with_function(function)
     }
 
+    /// Processes each keyed window with a mutable function created per execution.
+    ///
+    /// The same function instance handles all windows in one execution. Its
+    /// `open` and `close` hooks run around processing in bounded and polling
+    /// graphs. Callback errors fail the operator; timer callback errors do not
+    /// have an input record index.
+    pub fn process_rich<OUT, Factory, Function>(&self, factory: Factory) -> DataStream<OUT>
+    where
+        OUT: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichWindowProcessFunction<K, T, W, OUT>,
+    {
+        let factory = Arc::new(factory);
+        self.window_with_operation_factory(
+            move || {
+                Box::new(ProcessWindowOperation {
+                    function: ProcessWindowFunction::Rich(Mutex::new(Box::new(factory()))),
+                    sequence: AtomicUsize::new(0),
+                })
+            },
+            StreamNodeKind::WindowProcess,
+        )
+    }
+
     /// Reduces each key and window, emitting results when its
     /// configured trigger fires. Window state is local to one execution.
     pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
@@ -366,7 +390,7 @@ where
         self.window_with_operation_factory(
             move || {
                 Box::new(ProcessWindowOperation {
-                    function: Arc::clone(&function),
+                    function: ProcessWindowFunction::Stateless(Arc::clone(&function)),
                     sequence: AtomicUsize::new(0),
                 })
             },
