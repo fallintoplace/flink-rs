@@ -83,6 +83,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Gzip text files
+
+`ExecutionEnvironment::from_gzip_text_file` reads a gzip-compressed UTF-8 text
+file one line at a time. Each line, including an empty line, becomes one
+record. LF and CRLF endings, files without a final newline, and concatenated
+gzip members are supported. Decompression errors include the file path and
+line number. Records have no event-time timestamp.
+
+`DataStream::write_gzip_text_file` writes each displayable value as one line.
+It creates parent directories, truncates the file for each execution, and
+finalizes the gzip member on close so completed records remain readable after
+an upstream failure.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let lines = environment
+        .from_gzip_text_file("input/events.txt.gz")
+        .map(|line| line.to_uppercase());
+    lines.write_gzip_text_file("output/events.txt.gz");
+    environment.execute()?;
+    Ok(())
+}
+```
+
 ## Timestamps and control events
 
 Use `StreamRecord` to attach timestamps to values. Transformations preserve
