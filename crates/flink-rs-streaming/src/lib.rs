@@ -24,12 +24,14 @@ pub use partitioning::{
 };
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
-    AggregateFunction, CollectionError, CollectionHandle, CountTrigger, DataStream, DataStreamSink,
+    AggregateFunction, CollectionError, CollectionHandle, ContinuousEventTimeTrigger,
+    ContinuousProcessingTimeTrigger, CountTrigger, DataStream, DataStreamSink,
     DynamicEventTimeSessionWindows, DynamicProcessingTimeSessionWindows, EventTimeSessionWindows,
     EventTimeWindowAssigner, ExecutionEnvironment, GlobalWindows, KeyedStream, OutputTag,
     PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
     PurgingTrigger, RichAggregateFunction, RichFilterFunction, RichFlatMapFunction,
     RichMapFunction, RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext,
-    StreamBuildError, TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction,
-    WindowAssigner, WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    StreamBuildError, TriggerConfigurationError, TriggerContext, TriggerResult, TriggerStateError,
+    TryAggregateFunction, WindowAssigner, WindowConfigurationError, WindowTimeDomain,
+    WindowTrigger, WindowedStream,
 };

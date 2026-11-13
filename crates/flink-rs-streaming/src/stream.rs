@@ -38,7 +38,10 @@ mod trigger_context;
 mod triggers;
 mod window_timers;
 use self::timer_index::*;
-pub use self::triggers::{CountTrigger, PurgingTrigger};
+pub use self::triggers::{
+    ContinuousEventTimeTrigger, ContinuousProcessingTimeTrigger, CountTrigger, PurgingTrigger,
+    TriggerConfigurationError,
+};
 use self::window_timers::*;
 mod windowed_stream;
 
