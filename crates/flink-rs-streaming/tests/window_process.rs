@@ -235,6 +235,31 @@ impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32> for Clearin
     }
 }
 
+struct ProcessingTimeClearingRichWindowProcess {
+    clear_events: Arc<Mutex<Vec<(i64, i64)>>>,
+}
+
+impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32>
+    for ProcessingTimeClearingRichWindowProcess
+{
+    fn process(
+        &mut self,
+        _key: &char,
+        _context: WindowProcessContext<'_, W>,
+        contents: WindowContents<'_, (char, i32)>,
+    ) -> Result<Vec<i32>, String> {
+        Ok(vec![contents.map(|(_, value)| *value).sum()])
+    }
+
+    fn clear(&mut self, context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        self.clear_events.lock().unwrap().push((
+            context.window().max_timestamp(),
+            context.current_processing_time(),
+        ));
+        Ok(())
+    }
+}
+
 #[test]
 fn rich_window_process_clears_purged_windows_and_emits_side_outputs() {
     let environment = ExecutionEnvironment::new();
@@ -321,8 +346,7 @@ fn rich_window_process_clears_processing_time_windows() {
         .from_records([StreamRecord::with_timestamp(('x', 7), 1)])
         .key_by(|(key, _)| *key)
         .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
-        .process_rich(move || ClearingRichWindowProcess {
-            tag: None,
+        .process_rich(move || ProcessingTimeClearingRichWindowProcess {
             clear_events: Arc::clone(&function_clear_events),
         })
         .collect_records();
