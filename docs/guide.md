@@ -73,7 +73,9 @@ Use `WindowedStream::process_rich(factory)` when processing needs mutable
 operator-wide state or lifecycle hooks. The factory creates a fresh
 `RichWindowProcessFunction` for each execution, and that instance handles every
 window in the operator. Its `open` and `close` hooks run in bounded and polling
-graphs, including when a callback fails.
+graphs, including when a callback fails. Its `clear(context)` hook runs when a
+window reaches its cleanup time and can emit typed side outputs through the
+context.
 
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
 local executor carries the selected owner into keyed and window state.

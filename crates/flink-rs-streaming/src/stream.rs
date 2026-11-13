@@ -284,6 +284,10 @@ trait WindowOperation<K: 'static, T, W: Window, ACC, OUT>: Send + Sync + 'static
         context: WindowProcessContext<'_, W>,
     ) -> Result<WindowResults<OUT>, String>;
 
+    fn clear(&self, _context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        Ok(())
+    }
+
     fn open(&self) -> Result<(), String> {
         Ok(())
     }
@@ -429,6 +433,12 @@ pub trait RichWindowProcessFunction<K, T, W: Window, OUT>: Send + 'static {
         contents: WindowContents<'_, T>,
     ) -> Result<Vec<OUT>, String>;
 
+    /// Releases window-scoped resources when this window reaches its cleanup time.
+    /// The context can also emit typed side outputs from this callback.
+    fn clear(&mut self, _context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Releases resources after processing, including when processing fails.
     fn close(&mut self) -> Result<(), String> {
         Ok(())
@@ -539,6 +549,19 @@ where
         Ok(WindowResults::Many(
             outputs.into_iter().map(Arc::new).collect(),
         ))
+    }
+
+    fn clear(&self, context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        match &self.function {
+            ProcessWindowFunction::Stateless(_) => Ok(()),
+            ProcessWindowFunction::Rich(function) => {
+                let context = WindowProcessContext {
+                    side_outputs: Some(&self.side_outputs),
+                    ..context
+                };
+                lock_rich_function(function).clear(context)
+            }
+        }
     }
 
     fn side_output_buffer(&self) -> Option<&WindowSideOutputBuffer> {
