@@ -106,6 +106,13 @@ processing-time timers, and return fire or purge results. Merging session
 triggers can combine state and re-register timers in `on_merge`. Custom window
 assigners can define pairwise merge policies.
 
+Keyed streams also support count windows. `count_window(size)` emits a result
+after each `size` records for a key. `count_window_with_slide(size, slide)`
+keeps at most `size` values and fires after each `slide` records. Sliding
+windows can emit partial results during startup; unfinished windows are not
+emitted when bounded input ends. Count-window results use the global window
+timestamp (`i64::MAX`). Both APIs support reduction and aggregation.
+
 Window cleanup removes the contents before calling the trigger's `clear` hook.
 Custom triggers remove their own named state and cancel their own timers there.
 Undeleted state stays in its original namespace. Later timers can still invoke
