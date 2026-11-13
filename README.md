@@ -1,12 +1,13 @@
 # flink-rs
 
-**Stream processing in Rust, with a Flink-inspired DataStream API.**
+**Rust stream processing inspired by Apache Flink's DataStream API.**
 
 [![Rust CI](https://github.com/fallintoplace/flink-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/fallintoplace/flink-rs/actions/workflows/ci.yml)
 
-`flink-rs` helps you build typed streaming pipelines and explore familiar
-DataStream patterns in Rust. The workspace includes a local execution engine,
-time-based windows, and runnable workloads from streaming benchmarks.
+`flink-rs` helps you build typed streaming pipelines in Rust and explore familiar
+Apache Flink DataStream patterns. The workspace includes a local execution
+engine, time-based windows, and runnable streaming benchmarks. Use it in
+real-time analytics, event-driven systems, and AI data pipelines.
 
 ## Get started
 
@@ -51,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Runnable workloads:** Nexmark, Yahoo Streaming Benchmark, DSPBench, DEBS
   2014 and 2022, Linear Road, Theodolite, TPCx-IoT-style, and Flink JMH ports.
 
-Explore the API, run the workloads, and follow upcoming work on the
+Explore the API, run the workloads, and follow project plans in the
 [roadmap](ROADMAP.md).
 
 ## Local benchmark snapshot

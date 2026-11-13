@@ -12,3 +12,8 @@ repository = "https://github.com/fallintoplace/flink-rs"
 ahash = "0.8.12"
 flink-rs-core = { path = "../flink-rs-core", version = "0.1.0" }
 hashbrown = { version = "0.17.1", default-features = false, features = ["raw-entry"] }
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
