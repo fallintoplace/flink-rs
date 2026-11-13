@@ -33,6 +33,8 @@ use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
 mod environment_sources;
+mod gzip_json_lines_file_sink;
+mod gzip_json_lines_file_source;
 mod gzip_text_file_sink;
 mod gzip_text_file_source;
 mod json_lines_file_sink;
