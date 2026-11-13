@@ -9,7 +9,8 @@ The `flink-rs-core` crate contains timestamped records, latency markers,
 backlog attributes, watermarks, watermark generators, and window types.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
-record sources, rich bounded sources, and polling sources. It includes:
+record sources, local text files, rich bounded sources, and polling sources. It
+includes:
 
 - `map`, `flat_map`, `filter`, and fallible `try_` variants.
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
@@ -82,6 +83,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Bounded text files
+
+`ExecutionEnvironment::from_text_file` reads one local file, and
+`from_text_files` accepts files or directories. Directories are discovered
+recursively; paths are sorted, duplicate files are skipped, and nested names
+starting with `.` or `_` and all symlinks are ignored. The source reads UTF-8
+lines lazily, removes LF, CRLF, or CR delimiters, and emits a final unterminated
+line. Records have no event-time timestamp. The source discovers files again
+on every execution, so rerunning the same environment sees newly added files.
+Missing paths, file I/O errors, and invalid UTF-8 fail the source.
 
 ## Timestamps and control events
 

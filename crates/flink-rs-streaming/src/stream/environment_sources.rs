@@ -4,6 +4,35 @@
 use super::*;
 
 impl ExecutionEnvironment {
+    /// Creates a bounded source that reads UTF-8 lines from a file.
+    ///
+    /// The file is opened for each execution, and records are read lazily as
+    /// the runtime polls the source. Line delimiters may be LF, CRLF, or CR;
+    /// the delimiter is removed, and a final line without a delimiter is
+    /// emitted. Each record has no event-time timestamp. Invalid UTF-8 and
+    /// filesystem errors fail the source with the affected path.
+    pub fn from_text_file(&self, path: impl Into<std::path::PathBuf>) -> DataStream<String> {
+        self.from_text_files([path])
+    }
+
+    /// Creates a bounded source that reads UTF-8 lines from files and directories.
+    ///
+    /// Directories are read recursively. File paths are sorted for stable local
+    /// execution, duplicate files are read once, and nested entries whose names
+    /// start with `.` or `_` are skipped. Symlinks are skipped. The source
+    /// discovers paths and opens the first file for each execution, then reads
+    /// one line at a time as the runtime polls it. Records have no event-time
+    /// timestamp. Invalid UTF-8 and filesystem errors fail the source with the
+    /// affected path.
+    pub fn from_text_files<I, P>(&self, paths: I) -> DataStream<String>
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<std::path::PathBuf>,
+    {
+        let paths = Arc::new(paths.into_iter().map(Into::into).collect::<Vec<_>>());
+        self.from_polling_source(move || text_file_source::TextFileSource::new(Arc::clone(&paths)))
+    }
+
     /// Creates a bounded source from an owned collection.
     ///
     /// Values are retained by the source and can be processed again when the
