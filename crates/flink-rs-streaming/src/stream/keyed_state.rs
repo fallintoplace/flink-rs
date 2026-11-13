@@ -1908,7 +1908,7 @@ where
 
     fn fire_due_timers(&mut self, due_through: i64) {
         while let Some((_timestamp, owners)) = self.timers.event_time.pop_due(due_through) {
-            for owner in owners {
+            for (owner, ()) in owners {
                 self.expire_owner(&owner);
             }
         }
@@ -1967,9 +1967,15 @@ where
             .entry(timestamp)
             .or_default()
             .push(Arc::clone(&keyed.value));
+        let cleanup_timestamp = Self::cleanup_timer(timestamp, self.left_cleanup_offset);
+        let key_hash = self.timers.owner_hash(owner.0, owner.1, &owner.2);
         self.timers.event_time.register(
-            Self::cleanup_timer(timestamp, self.left_cleanup_offset),
-            owner,
+            cleanup_timestamp,
+            owner.0,
+            owner.1,
+            &owner.2,
+            key_hash,
+            &self.timers.owner_hasher,
         );
         self.process_pairs(pairs, output, side_outputs)?;
         self.record_index += 1;
@@ -2029,9 +2035,15 @@ where
             .entry(timestamp)
             .or_default()
             .push(Arc::clone(&keyed.value));
+        let cleanup_timestamp = Self::cleanup_timer(timestamp, self.right_cleanup_offset);
+        let key_hash = self.timers.owner_hash(owner.0, owner.1, &owner.2);
         self.timers.event_time.register(
-            Self::cleanup_timer(timestamp, self.right_cleanup_offset),
-            owner,
+            cleanup_timestamp,
+            owner.0,
+            owner.1,
+            &owner.2,
+            key_hash,
+            &self.timers.owner_hasher,
         );
         self.process_pairs(pairs, output, side_outputs)?;
         self.record_index += 1;
