@@ -74,6 +74,7 @@ pub(super) fn is_single_event_linear_chain(
             }
             (_, Operator::Map(_) | Operator::Filter(_))
             | (_, Operator::Reduce(_))
+            | (_, Operator::KeyedProcess(_))
             | (_, Operator::WindowReduce(_))
             | (_, Operator::RichMap(_) | Operator::RichFlatMap(_) | Operator::RichFilter(_)) => {
                 index != 0
@@ -171,6 +172,7 @@ pub(super) fn process_linear_single_event(
                 add_incremental_single_event_output(*node_id, &event, counters)?;
             }
             Operator::Reduce(_)
+            | Operator::KeyedProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
             | Operator::RichFlatMap(_)
@@ -248,6 +250,7 @@ pub(super) fn process_linear_incremental_output(
                 run_incremental_filter(node, &input.main, predicate, counters)?
             }
             Operator::Reduce(_)
+            | Operator::KeyedProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
             | Operator::RichFlatMap(_)

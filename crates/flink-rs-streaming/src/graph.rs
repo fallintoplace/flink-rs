@@ -212,6 +212,7 @@ pub(crate) enum Operator {
     RichFlatMap(IncrementalFactoryFn),
     RichFilter(IncrementalFactoryFn),
     Reduce(IncrementalFactoryFn),
+    KeyedProcess(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
     Union,
@@ -276,6 +277,8 @@ pub enum StreamNodeKind {
     KeyGroupPartition,
     /// A stateful per-key reduction.
     Reduce,
+    /// A per-key process function with keyed state.
+    KeyedProcess,
     /// A keyed event-time window reduction.
     WindowReduce,
     /// A keyed window aggregation with a separate accumulator and result type.
@@ -299,6 +302,7 @@ impl StreamNodeKind {
             Self::KeyBy => "KeyBy",
             Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Reduce => "KeyedReduce",
+            Self::KeyedProcess => "KeyedProcess",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
             Self::SideOutput => "SideOutput",
@@ -316,6 +320,7 @@ impl StreamNodeKind {
             | Self::KeyBy
             | Self::KeyGroupPartition
             | Self::Reduce
+            | Self::KeyedProcess
             | Self::WindowReduce
             | Self::WindowAggregate
             | Self::SideOutput

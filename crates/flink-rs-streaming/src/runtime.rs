@@ -129,6 +129,7 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::RichFlatMap(_)
         | Operator::RichFilter(_)
         | Operator::Reduce(_)
+        | Operator::KeyedProcess(_)
         | Operator::WindowReduce(_)
         | Operator::SideOutput(_)
         | Operator::Union
@@ -187,6 +188,7 @@ fn dispatch_bounded_operator(
             OperatorOutput::main(run_filter(node, &input_outputs[0].main, predicate)?)
         }
         Operator::Reduce(reducer)
+        | Operator::KeyedProcess(reducer)
         | Operator::WindowReduce(reducer)
         | Operator::RichMap(reducer)
         | Operator::RichFlatMap(reducer)
@@ -447,6 +449,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             | Operator::RichFlatMap(_)
             | Operator::RichFilter(_)
             | Operator::Reduce(_)
+            | Operator::KeyedProcess(_)
             | Operator::WindowReduce(_)
             | Operator::SideOutput(_) => node.parents.len() == 1,
             Operator::Union => node.parents.len() >= 2,

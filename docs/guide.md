@@ -12,7 +12,8 @@ The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
 
 - `map`, `flat_map`, `filter`, and fallible `try_` variants.
-- `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
+- `key_by` with per-key `reduce`, `min_by`, `max_by`, rich transforms, and
+  process functions with typed value, list, and map state.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
 - `union`, typed sinks, and validated execution plans.
@@ -119,6 +120,11 @@ late for every assigned window.
 
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
 local executor carries the selected owner into keyed and window state.
+
+`KeyedStream::process` provides named `ValueState`, `ListState`, and `MapState`
+handles that are isolated by key and key-group owner. The local executor keeps
+this state in memory for one execution. It does not serialize or checkpoint
+keyed state yet.
 
 ## Event-time window example
 

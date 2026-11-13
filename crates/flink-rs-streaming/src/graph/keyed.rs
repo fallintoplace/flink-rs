@@ -91,6 +91,21 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_keyed_process<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        input_type_name: &'static str,
+        process: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_stateful_unary::<I, O>(
+            parent,
+            "KeyedProcess",
+            StreamNodeKind::KeyedProcess,
+            input_type_name,
+            Operator::KeyedProcess(process),
+        )
+    }
+
     pub(crate) fn add_window_reduce<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

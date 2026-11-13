@@ -35,9 +35,15 @@ mod assigner_impls;
 mod environment_sources;
 mod json_lines_file_sink;
 mod json_lines_file_source;
+mod keyed_state;
 mod timer_index;
 mod trigger_context;
 mod window_timers;
+use self::keyed_state::KeyedProcessOperator;
+pub use self::keyed_state::{
+    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, ListState, ListStateDescriptor,
+    MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
+};
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
@@ -2705,6 +2711,32 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
+    /// Processes keyed values with per-key value, list, and map state and zero or more outputs.
+    ///
+    /// The factory creates a fresh function and in-memory state store for each
+    /// local execution. State is scoped to this operator and key-group owner;
+    /// it is not serialized or included in checkpoints.
+    pub fn process<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: KeyedProcessFunction<K, T, U>,
+    {
+        let factory = Arc::new(factory);
+        let process: IncrementalFactoryFn =
+            Arc::new(move || Box::new(KeyedProcessOperator::<K, T, U, Function>::new(factory())));
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_keyed_process::<KeyedValue<K, T>, U>(
+                self.stream.node_id,
+                type_name::<KeyedValue<K, T>>(),
+                process,
+            );
+        self.stream.stream_for_node(node_id)
+    }
+
     /// Assigns each key group to a subtask for keyed state in the local runtime.
     ///
     /// `key_hash` must return the same 32-bit hash for equal keys. The local
