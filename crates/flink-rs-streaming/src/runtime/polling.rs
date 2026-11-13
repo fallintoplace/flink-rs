@@ -66,6 +66,12 @@ fn min_processing_time_wait(snapshots: &ProcessingTimeSnapshots) -> Option<Durat
         .min()
 }
 
+fn has_processing_time_deadline(snapshots: &ProcessingTimeSnapshots) -> bool {
+    snapshots
+        .iter()
+        .any(|snapshot| snapshot.next_deadline.is_some())
+}
+
 pub(super) fn prepare_polling_source_wait(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
@@ -80,6 +86,9 @@ pub(super) fn prepare_polling_source_wait(
         let Some(operator) = operators.get_mut(node_id.index()) else {
             continue;
         };
+        if operator.next_processing_time_timer().is_none() {
+            continue;
+        }
         let node = nodes.get(node_id).expect("validated graph node");
         let previous_snapshots = operator.processing_time_snapshots();
         let output = run_incremental_call(node, || operator.on_processing_time())?;
@@ -105,7 +114,9 @@ pub(super) fn prepare_polling_source_wait(
         if let Some(wait) = min_processing_time_wait(&snapshots) {
             max_wait = Some(max_wait.map_or(wait, |previous| previous.min(wait)));
         }
-        timer_snapshots.insert(*node_id, snapshots);
+        if has_processing_time_deadline(&snapshots) {
+            timer_snapshots.insert(*node_id, snapshots);
+        }
     }
 
     Ok((max_wait, timer_snapshots))
@@ -120,10 +131,23 @@ pub(super) fn process_polling_source_wait(
     union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
     counters: &mut ExecutionCounters,
 ) -> Result<(), ExecutionError> {
+    if timer_snapshots.is_empty() {
+        return Ok(());
+    }
+
     for (index, node_id) in order.iter().enumerate() {
+        let Some(previous_snapshots) = timer_snapshots.get(node_id) else {
+            continue;
+        };
+        if !has_processing_time_deadline(previous_snapshots) {
+            continue;
+        }
         let Some(operator) = operators.get_mut(node_id.index()) else {
             continue;
         };
+        if operator.next_processing_time_timer().is_none() {
+            continue;
+        }
         let node = nodes.get(node_id).expect("validated graph node");
         let output = run_incremental_call(node, || operator.on_processing_time())?;
         emit_incremental_output(
@@ -138,30 +162,28 @@ pub(super) fn process_polling_source_wait(
 
         let operator = operators.get(node_id.index()).expect("stateful graph node");
         let snapshots = operator.processing_time_snapshots();
-        if let Some(previous_snapshots) = timer_snapshots.get(node_id) {
-            if !waited.is_zero()
-                && previous_snapshots
-                    .iter()
-                    .zip(snapshots.iter())
-                    .any(|(previous, current)| {
-                        previous.next_deadline.is_some()
-                            && current.next_deadline.is_some()
-                            && current.current_time <= previous.current_time
-                    })
-            {
-                return Err(operator_failure(
-                    node,
-                    None,
-                    "processing-time clock did not advance during the requested source wait",
-                ));
-            }
-            if repeats_due_processing_timer_for_any_subtask(previous_snapshots, &snapshots) {
-                return Err(operator_failure(
-                    node,
-                    None,
-                    "processing-time trigger repeatedly registered a due timer",
-                ));
-            }
+        if !waited.is_zero()
+            && previous_snapshots
+                .iter()
+                .zip(snapshots.iter())
+                .any(|(previous, current)| {
+                    previous.next_deadline.is_some()
+                        && current.next_deadline.is_some()
+                        && current.current_time <= previous.current_time
+                })
+        {
+            return Err(operator_failure(
+                node,
+                None,
+                "processing-time clock did not advance during the requested source wait",
+            ));
+        }
+        if repeats_due_processing_timer_for_any_subtask(previous_snapshots, &snapshots) {
+            return Err(operator_failure(
+                node,
+                None,
+                "processing-time trigger repeatedly registered a due timer",
+            ));
         }
     }
     Ok(())
@@ -170,7 +192,12 @@ pub(super) fn process_polling_source_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::ProcessingTimeSnapshot;
+    use crate::graph::{
+        BatchError, GraphBuilder, IncrementalOperator, IncrementalOutput, OperatorOutput,
+        ProcessingTimeSnapshot,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn snapshot(current_time: i64, next_deadline: i64) -> ProcessingTimeSnapshot {
         ProcessingTimeSnapshot {
@@ -210,5 +237,171 @@ mod tests {
         assert!(repeats_due_processing_timer_for_any_subtask(
             &previous, &next
         ));
+    }
+
+    struct CountingTimerOperator {
+        calls: Arc<AtomicUsize>,
+        current_time: i64,
+        next_deadline: Option<i64>,
+    }
+
+    impl CountingTimerOperator {
+        fn output(&self) -> IncrementalOutput {
+            IncrementalOutput {
+                output: OperatorOutput::default(),
+                current_processing_time: self.current_time,
+                next_processing_time_timer: self.next_deadline,
+            }
+        }
+    }
+
+    impl IncrementalOperator for CountingTimerOperator {
+        fn process_event(
+            &mut self,
+            _event: &RuntimeEvent,
+        ) -> Result<IncrementalOutput, BatchError> {
+            Ok(self.output())
+        }
+
+        fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.current_time = if call == 1 { 1 } else { 10 };
+            if call > 1 {
+                self.next_deadline = None;
+            }
+            Ok(self.output())
+        }
+
+        fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+            Ok(self.output())
+        }
+
+        fn current_processing_time(&self) -> i64 {
+            self.current_time
+        }
+
+        fn next_processing_time_timer(&self) -> Option<i64> {
+            self.next_deadline
+        }
+    }
+
+    fn graph_with_rich_map() -> (ExecutableGraph, StreamNodeId) {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
+        let map = builder.add_rich_map::<i32, i32>(
+            source,
+            Arc::new(|| {
+                Box::new(CountingTimerOperator {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    current_time: 0,
+                    next_deadline: None,
+                })
+            }),
+        );
+        builder.add_sink::<i32>(
+            map,
+            Arc::new(|| Ok(())),
+            Arc::new(|_record| Ok(())),
+            Arc::new(|| Ok(())),
+        );
+        (builder.executable_graph().unwrap(), map)
+    }
+
+    fn operator_table(
+        order: &[StreamNodeId],
+        node_id: StreamNodeId,
+        operator: impl IncrementalOperator + 'static,
+    ) -> IncrementalOperators {
+        let mut operators = IncrementalOperators::for_order(order);
+        operators.insert(node_id.index(), Box::new(operator));
+        operators
+    }
+
+    #[test]
+    fn polling_scheduler_skips_operators_without_processing_timers() {
+        let (graph, node_id) = graph_with_rich_map();
+        let order = incremental_graph_order(&graph).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut operators = operator_table(
+            &order,
+            node_id,
+            CountingTimerOperator {
+                calls: Arc::clone(&calls),
+                current_time: 0,
+                next_deadline: None,
+            },
+        );
+        let mut unions = HashMap::new();
+        let mut counters = ExecutionCounters::default();
+
+        let (wait, snapshots) = prepare_polling_source_wait(
+            &order,
+            &graph.nodes,
+            &mut operators,
+            &mut unions,
+            &mut counters,
+        )
+        .unwrap();
+
+        assert_eq!(wait, None);
+        assert!(snapshots.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        process_polling_source_wait(
+            Duration::from_millis(10),
+            &snapshots,
+            &order,
+            &graph.nodes,
+            &mut operators,
+            &mut unions,
+            &mut counters,
+        )
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn polling_scheduler_keeps_operators_with_processing_timers_active() {
+        let (graph, node_id) = graph_with_rich_map();
+        let order = incremental_graph_order(&graph).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut operators = operator_table(
+            &order,
+            node_id,
+            CountingTimerOperator {
+                calls: Arc::clone(&calls),
+                current_time: 0,
+                next_deadline: Some(10),
+            },
+        );
+        let mut unions = HashMap::new();
+        let mut counters = ExecutionCounters::default();
+
+        let (wait, snapshots) = prepare_polling_source_wait(
+            &order,
+            &graph.nodes,
+            &mut operators,
+            &mut unions,
+            &mut counters,
+        )
+        .unwrap();
+
+        assert_eq!(wait, Some(Duration::from_millis(9)));
+        assert!(snapshots.contains_key(&node_id));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        process_polling_source_wait(
+            wait.unwrap(),
+            &snapshots,
+            &order,
+            &graph.nodes,
+            &mut operators,
+            &mut unions,
+            &mut counters,
+        )
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

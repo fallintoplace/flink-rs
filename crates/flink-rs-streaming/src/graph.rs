@@ -169,6 +169,8 @@ pub(crate) trait IncrementalOperator: Send {
         Ok(())
     }
     fn current_processing_time(&self) -> i64;
+    /// Returns a deadline only while a processing-time callback is pending.
+    /// Operators without a deadline are not polled by the processing-time scheduler.
     fn next_processing_time_timer(&self) -> Option<i64>;
     fn processing_time_snapshots(&self) -> ProcessingTimeSnapshots {
         ProcessingTimeSnapshots::one(ProcessingTimeSnapshot {
