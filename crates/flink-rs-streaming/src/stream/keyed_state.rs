@@ -987,26 +987,50 @@ impl CoProcessTimerService<'_> {
 
     /// Registers an event-time timer for this connected operator.
     pub fn register_event_time_timer(&mut self, timestamp: i64) {
-        self.timers.event_time.register(timestamp, Self::owner());
+        let (subtask, key_group, key) = Self::owner();
+        let key_hash = self.timers.owner_hash(subtask, key_group, &key);
+        self.timers.event_time.register(
+            timestamp,
+            subtask,
+            key_group,
+            &key,
+            key_hash,
+            &self.timers.owner_hasher,
+        );
     }
 
     /// Deletes an event-time timer for this connected operator.
     pub fn delete_event_time_timer(&mut self, timestamp: i64) {
-        self.timers.event_time.delete(timestamp, &Self::owner());
+        let (subtask, key_group, key) = Self::owner();
+        let key_hash = self.timers.owner_hash(subtask, key_group, &key);
+        self.timers
+            .event_time
+            .delete(timestamp, subtask, key_group, &key, key_hash);
     }
 
     /// Registers a processing-time timer for this connected operator.
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
+        let (subtask, key_group, key) = Self::owner();
+        let key_hash = self.timers.owner_hash(subtask, key_group, &key);
         self.timers
             .processing_time
-            .register(timestamp, Self::owner());
+            .register(
+                timestamp,
+                subtask,
+                key_group,
+                &key,
+                key_hash,
+                &self.timers.owner_hasher,
+            );
     }
 
     /// Deletes a processing-time timer for this connected operator.
     pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
+        let (subtask, key_group, key) = Self::owner();
+        let key_hash = self.timers.owner_hash(subtask, key_group, &key);
         self.timers
             .processing_time
-            .delete(timestamp, &Self::owner());
+            .delete(timestamp, subtask, key_group, &key, key_hash);
     }
 }
 
