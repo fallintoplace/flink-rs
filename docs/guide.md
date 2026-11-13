@@ -29,6 +29,39 @@ record timestamps and forward latency markers, backlog attributes, watermarks,
 and active/idle status changes. Bounded sources emit a final `MAX` watermark
 when they finish.
 
+`WatermarkStrategy` bundles timestamp assignment with periodic watermark
+generation. It provides ascending and bounded-out-of-orderness generators, and
+can wrap a generator with idleness detection. Without a timestamp assigner, it
+uses timestamps already on the records. A configured assigner replaces them.
+
+```rust
+use std::time::Duration;
+
+use flink_rs_streaming::{ExecutionEnvironment, StreamRecord, WatermarkStrategy};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([("shop-1", 1_000_i64)])
+        .with_watermark_strategy(
+            WatermarkStrategy::for_bounded_out_of_orderness(
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+            )?
+            .with_timestamp_assigner(|(_, timestamp)| *timestamp)
+            .with_idleness(Duration::from_secs(30))?,
+        )?
+        .collect_records();
+
+    environment.execute()?;
+    assert_eq!(
+        result.values()?,
+        vec![StreamRecord::with_timestamp(("shop-1", 1_000_i64), 1_000)]
+    );
+    Ok(())
+}
+```
+
 `from_subpartitioned_elements` accepts a subpartition index with each element.
 The runtime combines subpartition watermarks before forwarding them. Unions
 process inputs in round-robin order, merge watermark progress, and combine

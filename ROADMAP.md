@@ -51,6 +51,8 @@ behavior, not just a similarly named API.
       propagation
 - [x] Periodic watermark generators on bounded and polling streams, including
       bounded out-of-orderness, ascending timestamps, and idleness propagation
+- [x] Flink-style `WatermarkStrategy` builders for custom generators,
+      timestamp assignment, built-in generators, and idleness
 - [x] Stateful rich map, flat-map, and filter transforms with per-execution
       open and close lifecycle hooks on ordinary and keyed streams
 - [x] Rich bounded sources with per-execution open, run, and close hooks
