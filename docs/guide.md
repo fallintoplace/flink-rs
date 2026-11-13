@@ -55,6 +55,11 @@ watermarks advance. `ContinuousProcessingTimeTrigger::of(interval)` uses the
 processing-time clock. Both keep their next timer when session windows merge
 and cap the final firing at the window's maximum timestamp.
 
+`DeltaTrigger::of(threshold, delta)` fires when the delta from the last firing
+value exceeds `threshold`. Its baseline is separate for each key and window,
+and it can be wrapped in `PurgingTrigger` to emit only new values after a fire.
+Delta triggers do not support merging windows.
+
 Window cleanup removes the contents before calling the trigger's `clear` hook.
 Custom triggers remove their own named state and cancel their own timers there.
 Undeleted state stays in its original namespace. Later timers can still invoke

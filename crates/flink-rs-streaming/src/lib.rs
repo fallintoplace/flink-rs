@@ -25,7 +25,7 @@ pub use partitioning::{
 pub use runtime::{ExecutionError, ExecutionReport, NodeMetrics, OperatorStage};
 pub use stream::{
     AggregateFunction, CollectionError, CollectionHandle, ContinuousEventTimeTrigger,
-    ContinuousProcessingTimeTrigger, CountTrigger, DataStream, DataStreamSink,
+    ContinuousProcessingTimeTrigger, CountTrigger, DataStream, DataStreamSink, DeltaTrigger,
     DynamicEventTimeSessionWindows, DynamicProcessingTimeSessionWindows, EventTimeSessionWindows,
     EventTimeWindowAssigner, ExecutionEnvironment, GlobalWindows, KeyedStream, OutputTag,
     PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
