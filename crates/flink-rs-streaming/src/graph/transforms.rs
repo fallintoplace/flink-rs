@@ -71,6 +71,19 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_timestamp_assigner<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        assigner: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            "AssignTimestamps",
+            StreamNodeKind::Map,
+            Operator::RichMap(assigner),
+        )
+    }
+
     pub(crate) fn add_rich_flat_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

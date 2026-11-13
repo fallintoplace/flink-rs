@@ -1769,6 +1769,51 @@ where
         self.stream_for_node(node_id)
     }
 
+    /// Assigns an event-time timestamp in milliseconds to each record.
+    ///
+    /// Existing timestamps are replaced. Watermarks and other stream events
+    /// pass through unchanged; this operator does not generate watermarks.
+    pub fn assign_timestamps<F>(&self, timestamp_assigner: F) -> DataStream<T>
+    where
+        F: Fn(&T) -> i64 + Send + Sync + 'static,
+    {
+        self.assign_timestamps_with(move |value| Ok::<i64, String>(timestamp_assigner(value)))
+    }
+
+    /// Assigns timestamps with a fallible event-time timestamp assigner.
+    ///
+    /// An error fails execution at the record that the assigner rejects.
+    /// Existing timestamps are replaced. Watermarks and other stream events
+    /// pass through unchanged; this operator does not generate watermarks.
+    pub fn try_assign_timestamps<F, E>(&self, timestamp_assigner: F) -> DataStream<T>
+    where
+        F: Fn(&T) -> Result<i64, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        self.assign_timestamps_with(move |value| {
+            timestamp_assigner(value).map_err(|error| error.to_string())
+        })
+    }
+
+    fn assign_timestamps_with<F>(&self, timestamp_assigner: F) -> DataStream<T>
+    where
+        F: Fn(&T) -> Result<i64, String> + Send + Sync + 'static,
+    {
+        let timestamp_assigner: TimestampAssignerFn<T> = Arc::new(timestamp_assigner);
+        let operator: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(TimestampAssignerOperator::<T> {
+                timestamp_assigner: Arc::clone(&timestamp_assigner),
+                record_index: 0,
+                _value_type: PhantomData,
+            })
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_timestamp_assigner::<T>(self.node_id, operator);
+        self.stream_for_node(node_id)
+    }
+
     /// Maps each input value to one output value and preserves its timestamp.
     ///
     /// A stream branch shares the record payload with its sibling branches, so
@@ -2232,6 +2277,54 @@ fn rich_input<T: 'static>(record: &RuntimeRecord, record_index: usize) -> Result
                 type_name::<T>()
             ),
         })
+}
+
+type TimestampAssignerFn<T> = Arc<dyn Fn(&T) -> Result<i64, String> + Send + Sync>;
+
+struct TimestampAssignerOperator<T> {
+    timestamp_assigner: TimestampAssignerFn<T>,
+    record_index: usize,
+    _value_type: PhantomData<fn(&T)>,
+}
+
+impl<T> IncrementalOperator for TimestampAssignerOperator<T>
+where
+    T: Send + Sync + 'static,
+{
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let output = match event {
+            RuntimeEvent::Record(record) => {
+                let value = rich_input::<T>(record, self.record_index)?;
+                let timestamp = (self.timestamp_assigner)(value).map_err(|message| BatchError {
+                    record_index: Some(self.record_index),
+                    message,
+                })?;
+                self.record_index += 1;
+                RuntimeEvent::Record(RuntimeRecord::new(
+                    Arc::clone(&record.value),
+                    Some(timestamp),
+                ))
+            }
+            event => event.clone(),
+        };
+        Ok(rich_output(vec![output]))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(rich_output(Vec::new()))
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
 }
 
 struct RichMapOperator<T, U, F> {
