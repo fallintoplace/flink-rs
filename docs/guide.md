@@ -75,6 +75,13 @@ Timer callbacks can read and update keyed state and return timestamped output.
 Both record and timer callbacks can emit typed side outputs with the current
 record or timer timestamp.
 
+`KeyedStream::interval_join` joins records with the same key when their event
+timestamps fall within signed millisecond bounds. Bounds are inclusive by
+default; `lower_bound_exclusive` and `upper_bound_exclusive` remove either edge.
+Join results and function side outputs receive the later input timestamp.
+Watermarks remove buffered records after no more matches can arrive. Late input
+records are dropped by default, or sent to separate left and right side outputs.
+
 `DataStream::connect` keeps two input types separate. `ConnectedStreams::map`
 and `flat_map` use one callback for each input and produce a common output
 type. They preserve record timestamps and combine input watermarks and backlog

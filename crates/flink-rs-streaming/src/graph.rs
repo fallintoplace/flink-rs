@@ -230,6 +230,7 @@ pub(crate) enum Operator {
     KeyedProcess(IncrementalFactoryFn),
     CoProcess(IncrementalFactoryFn),
     KeyedCoProcess(IncrementalFactoryFn),
+    IntervalJoin(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
     Union,
@@ -304,6 +305,8 @@ pub enum StreamNodeKind {
     CoProcess,
     /// A two-input keyed process function with shared keyed state.
     KeyedCoProcess,
+    /// A keyed event-time join with bounded timestamp difference.
+    IntervalJoin,
     /// A keyed event-time window reduction.
     WindowReduce,
     /// A keyed window aggregation with a separate accumulator and result type.
@@ -332,6 +335,7 @@ impl StreamNodeKind {
             Self::KeyedProcess => "KeyedProcess",
             Self::CoProcess => "CoProcess",
             Self::KeyedCoProcess => "KeyedCoProcess",
+            Self::IntervalJoin => "IntervalJoin",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
             Self::SideOutput => "SideOutput",
@@ -354,9 +358,11 @@ impl StreamNodeKind {
             | Self::WindowAggregate
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
-            Self::CoMap | Self::CoFlatMap | Self::CoProcess | Self::KeyedCoProcess => {
-                InputArity::Exact(2)
-            }
+            Self::CoMap
+            | Self::CoFlatMap
+            | Self::CoProcess
+            | Self::KeyedCoProcess
+            | Self::IntervalJoin => InputArity::Exact(2),
             Self::Union => InputArity::AtLeast(2),
         }
     }

@@ -38,13 +38,19 @@ mod keyed_state;
 mod timer_index;
 mod trigger_context;
 mod window_timers;
-pub use self::connected_streams::{ConnectedStreams, KeyedConnectedStreams};
-pub use self::keyed_state::{
-    CoProcessContext, CoProcessFunction, CoProcessTimerService, KeyedCoProcessFunction,
-    KeyedProcessContext, KeyedProcessFunction, KeyedStateError, KeyedTimeDomain, KeyedTimerService,
-    ListState, ListStateDescriptor, MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
+pub use self::connected_streams::{
+    ConnectedStreams, IntervalJoinError, KeyedConnectedStreams, KeyedIntervalJoin,
+    KeyedIntervalJoinBuilder,
 };
-use self::keyed_state::{CoProcessOperator, KeyedCoProcessOperator, KeyedProcessOperator};
+pub use self::keyed_state::{
+    CoProcessContext, CoProcessFunction, CoProcessTimerService, IntervalJoinContext,
+    IntervalJoinFunction, KeyedCoProcessFunction, KeyedProcessContext, KeyedProcessFunction,
+    KeyedStateError, KeyedTimeDomain, KeyedTimerService, ListState, ListStateDescriptor, MapState,
+    MapStateDescriptor, ValueState, ValueStateDescriptor,
+};
+use self::keyed_state::{
+    CoProcessOperator, IntervalJoinOperator, KeyedCoProcessOperator, KeyedProcessOperator,
+};
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;

@@ -99,7 +99,7 @@ fn run_two_input_process_inputs(
 
             let state = union_states
                 .get_mut(&node.descriptor.id)
-                .expect("keyed co-process watermark state was initialized");
+                .expect("two-input operator watermark state was initialized");
             let one_event = OperatorOutput::main(vec![event.clone()]);
             let merged = run_union_inputs(node, &[(*channel, &one_event)], state)?;
             for event in &merged {
@@ -152,17 +152,20 @@ pub(super) fn process_incremental_output(
             | Operator::CoMap { .. }
             | Operator::CoFlatMap { .. }
             | Operator::CoProcess(_)
-            | Operator::KeyedCoProcess(_) => Vec::new(),
+            | Operator::KeyedCoProcess(_)
+            | Operator::IntervalJoin(_) => Vec::new(),
             _ => parent_output.main.clone(),
         };
         let output = match &node.operator {
-            Operator::CoProcess(_) | Operator::KeyedCoProcess(_) => run_two_input_process_inputs(
-                node,
-                &parent_outputs,
-                operators,
-                union_states,
-                counters,
-            )?,
+            Operator::CoProcess(_) | Operator::KeyedCoProcess(_) | Operator::IntervalJoin(_) => {
+                run_two_input_process_inputs(
+                    node,
+                    &parent_outputs,
+                    operators,
+                    union_states,
+                    counters,
+                )?
+            }
             Operator::CoMap { first, second } => run_connected_inputs(
                 node,
                 &parent_outputs,

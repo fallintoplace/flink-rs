@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Typed pipelines:** sources, maps, filters, flat maps, connected streams,
   unions, and sinks.
 - **Keyed streams:** per-key reductions and rich user functions with lifecycle
-  hooks.
+  hooks, plus event-time interval joins.
 - **Time-based processing:** event-time and processing-time windows, sessions,
   triggers, allowed lateness, and late-data side outputs.
 - **Local execution:** bounded and polling sources with watermarks, timers, and

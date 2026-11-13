@@ -301,6 +301,7 @@ pub(super) fn process_linear_incremental_output(
             | Operator::CoMap { .. }
             | Operator::CoFlatMap { .. }
             | Operator::CoProcess(_)
+            | Operator::IntervalJoin(_)
             | Operator::Source(_)
             | Operator::IteratorSource(_)
             | Operator::PollingSource(_)
