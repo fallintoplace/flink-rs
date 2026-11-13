@@ -50,6 +50,11 @@ the window contents between firings. `PurgingTrigger::of(trigger)` clears the
 window contents after each firing; trigger state follows the wrapped trigger's
 own rules. Count-trigger counts combine when session windows merge.
 
+`ContinuousEventTimeTrigger::of(interval)` fires at event-time intervals as
+watermarks advance. `ContinuousProcessingTimeTrigger::of(interval)` uses the
+processing-time clock. Both keep their next timer when session windows merge
+and cap the final firing at the window's maximum timestamp.
+
 Window cleanup removes the contents before calling the trigger's `clear` hook.
 Custom triggers remove their own named state and cancel their own timers there.
 Undeleted state stays in its original namespace. Later timers can still invoke

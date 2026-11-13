@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    CountTrigger, EventTimeSessionWindows, ExecutionEnvironment, GlobalWindows, PurgingTrigger,
-    StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows, Window, WindowTrigger,
+    ContinuousEventTimeTrigger, ContinuousProcessingTimeTrigger, CountTrigger,
+    EventTimeSessionWindows, ExecutionEnvironment, GlobalWindows, PurgingTrigger, StreamElement,
+    StreamRecord, TriggerConfigurationError, TriggerContext, TriggerResult,
+    TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark, Window, WindowTrigger,
 };
 
 #[test]
@@ -82,6 +84,214 @@ fn count_trigger_merges_session_counts_before_the_next_record() {
     assert_eq!(
         result.values().unwrap(),
         vec![StreamRecord::with_timestamp(6, 29)]
+    );
+}
+
+#[test]
+fn continuous_event_time_trigger_fires_at_intervals_and_window_end() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(1, 1)),
+            StreamElement::Watermark(Watermark::new(10)),
+            StreamElement::Record(StreamRecord::with_timestamp(2, 11)),
+            StreamElement::Watermark(Watermark::new(20)),
+            StreamElement::Record(StreamRecord::with_timestamp(3, 21)),
+            StreamElement::Watermark(Watermark::new(29)),
+        ])
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(30, 0).unwrap())
+        .trigger(ContinuousEventTimeTrigger::of(Duration::from_millis(10)).unwrap())
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, 29),
+            StreamRecord::with_timestamp(3, 29),
+            StreamRecord::with_timestamp(6, 29),
+        ]
+    );
+}
+
+#[test]
+fn continuous_event_time_trigger_aligns_negative_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(1, -21)),
+            StreamElement::Watermark(Watermark::new(-10)),
+            StreamElement::Record(StreamRecord::with_timestamp(2, -9)),
+            StreamElement::Watermark(Watermark::new(-1)),
+        ])
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(30, 0).unwrap())
+        .trigger(ContinuousEventTimeTrigger::of(Duration::from_millis(10)).unwrap())
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, -1),
+            StreamRecord::with_timestamp(3, -1),
+        ]
+    );
+}
+
+#[test]
+fn continuous_event_time_trigger_fires_the_merged_session_timer() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 0),
+            StreamRecord::with_timestamp(2, 20),
+            StreamRecord::with_timestamp(3, 10),
+        ])
+        .key_by(|_| ())
+        .window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap())
+        .trigger(ContinuousEventTimeTrigger::of(Duration::from_millis(10)).unwrap())
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(6, 29),
+            StreamRecord::with_timestamp(6, 29),
+            StreamRecord::with_timestamp(6, 29),
+        ]
+    );
+}
+
+#[test]
+fn continuous_event_time_trigger_does_not_fire_again_at_allowed_lateness_cleanup() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(1, 1)),
+            StreamElement::Watermark(Watermark::new(10)),
+            StreamElement::Watermark(Watermark::new(29)),
+            StreamElement::Watermark(Watermark::new(34)),
+        ])
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(30, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .trigger(ContinuousEventTimeTrigger::of(Duration::from_millis(10)).unwrap())
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, 29),
+            StreamRecord::with_timestamp(1, 29),
+        ]
+    );
+}
+
+#[test]
+fn purging_continuous_event_time_trigger_keeps_its_interval_schedule() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(1, 1)),
+            StreamElement::Watermark(Watermark::new(10)),
+            StreamElement::Record(StreamRecord::with_timestamp(2, 11)),
+            StreamElement::Watermark(Watermark::new(20)),
+            StreamElement::Record(StreamRecord::with_timestamp(3, 21)),
+            StreamElement::Watermark(Watermark::new(29)),
+        ])
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(30, 0).unwrap())
+        .trigger(PurgingTrigger::of(
+            ContinuousEventTimeTrigger::of(Duration::from_millis(10)).unwrap(),
+        ))
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, 29),
+            StreamRecord::with_timestamp(2, 29),
+            StreamRecord::with_timestamp(3, 29),
+        ]
+    );
+}
+
+#[test]
+fn continuous_processing_time_trigger_fires_at_intervals_and_window_end() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&clock_calls);
+    let times = [5, 5, 10, 10, 20, 20, 29];
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        let index = calls.fetch_add(1, Ordering::SeqCst);
+        times.get(index).copied().unwrap_or(29)
+    });
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(1, 1),
+            StreamRecord::with_timestamp(2, 2),
+            StreamRecord::with_timestamp(3, 3),
+        ])
+        .key_by(|_| ())
+        .processing_time_window(TumblingProcessingTimeWindows::new(30, 0).unwrap())
+        .trigger(ContinuousProcessingTimeTrigger::of(Duration::from_millis(10)).unwrap())
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(1, 29),
+            StreamRecord::with_timestamp(3, 29),
+            StreamRecord::with_timestamp(6, 29),
+        ]
+    );
+}
+
+#[test]
+fn continuous_trigger_rejects_intervals_below_one_millisecond_and_out_of_range() {
+    assert_eq!(
+        ContinuousEventTimeTrigger::of(Duration::from_nanos(999_999)),
+        Err(TriggerConfigurationError::InvalidInterval)
+    );
+    assert_eq!(
+        ContinuousProcessingTimeTrigger::of(Duration::ZERO),
+        Err(TriggerConfigurationError::InvalidInterval)
+    );
+    assert_eq!(
+        ContinuousEventTimeTrigger::of(Duration::from_millis(i64::MAX as u64 + 1)),
+        Err(TriggerConfigurationError::IntervalOutOfRange {
+            milliseconds: i64::MAX as u128 + 1,
+        })
+    );
+    assert_eq!(
+        ContinuousProcessingTimeTrigger::of(Duration::from_millis(10))
+            .unwrap()
+            .interval_millis(),
+        10
     );
 }
 
