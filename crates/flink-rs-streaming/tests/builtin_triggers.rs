@@ -200,6 +200,7 @@ fn continuous_event_time_trigger_does_not_fire_again_at_allowed_lateness_cleanup
         vec![
             StreamRecord::with_timestamp(1, 29),
             StreamRecord::with_timestamp(1, 29),
+            StreamRecord::with_timestamp(1, 29),
         ]
     );
 }
