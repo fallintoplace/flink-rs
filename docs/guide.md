@@ -15,6 +15,7 @@ record sources, rich bounded sources, and polling sources. It includes:
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
+- Keyed window `process` callbacks with borrowed records and zero-to-many output.
 - `union`, typed sinks, and validated execution plans.
 
 Rich transforms create fresh function state for each execution. Their `open`
@@ -117,6 +118,14 @@ lateness keeps event-time state through its cleanup watermark. Accepted late
 records update the result, while a typed `OutputTag` collects records that are
 late for every assigned window.
 
+Use `WindowedStream::process` when one window needs to inspect all of its
+records or emit multiple values. The callback receives the key, a
+`WindowProcessContext` with the window and current clocks, and a borrowed
+`WindowContents` iterator in input order. It returns a `Vec` of outputs; each
+output receives the window's maximum timestamp. Window processing buffers all
+records until a trigger fires, and it follows the same trigger, purge, session
+merge, and allowed-lateness behavior as the other window operators.
+
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
 local executor carries the selected owner into keyed and window state.
 
@@ -153,6 +162,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec![StreamRecord::with_timestamp(("shop-1", 5), 1_999)]
     );
     assert!(late.values()?.is_empty());
+    Ok(())
+}
+```
+
+## Window process example
+
+`process` can inspect every record in a window and emit a result containing
+window metadata:
+
+```rust
+use flink_rs_streaming::{
+    ExecutionEnvironment, StreamRecord, TumblingEventTimeWindows, Window,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(("shop-1", 2), 1_000),
+            StreamRecord::with_timestamp(("shop-1", 3), 1_500),
+        ])
+        .key_by(|(shop, _)| *shop)
+        .window(TumblingEventTimeWindows::new(1_000, 0)?)
+        .process(|shop, context, records| {
+            let total = records.map(|(_, price)| *price).sum::<i32>();
+            vec![(*shop, total, context.window().max_timestamp())]
+        })
+        .collect_records();
+
+    environment.execute()?;
+    assert_eq!(
+        result.values()?,
+        vec![StreamRecord::with_timestamp(("shop-1", 5, 1_999), 1_999)]
+    );
     Ok(())
 }
 ```

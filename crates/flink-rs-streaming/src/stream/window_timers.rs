@@ -4,14 +4,14 @@
 use super::*;
 
 #[cfg(test)]
-pub(super) fn fire_due_window_timers<K, T, ACC, OUT, W: Window>(
-    state: &mut WindowNamespaces<K, W, ACC>,
-    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
+pub(super) fn fire_due_window_timers<StateKey, K, T, ACC, OUT, W: Window>(
+    state: &mut WindowNamespaces<StateKey, W, ACC>,
+    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W, K>,
     cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
 where
-    K: Clone + Eq + Hash,
+    StateKey: Clone + Eq + Hash,
     T: Send + Sync + 'static,
     ACC: Send + 'static,
     OUT: Send + Sync + 'static,
@@ -19,15 +19,15 @@ where
     fire_due_window_timers_with_index(state, None, timer_context, cleanup, output)
 }
 
-pub(super) fn fire_due_window_timers_with_index<K, T, ACC, OUT, W: Window>(
-    state: &mut WindowNamespaces<K, W, ACC>,
-    mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
-    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
+pub(super) fn fire_due_window_timers_with_index<StateKey, K, T, ACC, OUT, W: Window>(
+    state: &mut WindowNamespaces<StateKey, W, ACC>,
+    mut windows_by_key: Option<&mut WindowsByKey<StateKey, W>>,
+    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W, K>,
     cleanup: WindowCleanupConfig,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
 where
-    K: Clone + Eq + Hash,
+    StateKey: Clone + Eq + Hash,
     T: Send + Sync + 'static,
     ACC: Send + 'static,
     OUT: Send + Sync + 'static,
@@ -83,7 +83,11 @@ where
         apply_trigger_result(
             accumulator,
             result,
-            &window,
+            WindowProcessContext {
+                window: &window,
+                current_watermark: timer_context.current_watermark,
+                current_processing_time: timer_context.current_processing_time,
+            },
             timer_context.operation,
             None,
             output,
@@ -142,14 +146,14 @@ pub(super) fn remove_window_from_index<K: Eq + Hash, W: Window>(
     }
 }
 
-pub(super) fn fire_due_processing_time_timers_with_index<K, T, ACC, OUT, W: Window>(
-    state: &mut WindowNamespaces<K, W, ACC>,
-    mut windows_by_key: Option<&mut WindowsByKey<K, W>>,
-    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W>,
+pub(super) fn fire_due_processing_time_timers_with_index<StateKey, K, T, ACC, OUT, W: Window>(
+    state: &mut WindowNamespaces<StateKey, W, ACC>,
+    mut windows_by_key: Option<&mut WindowsByKey<StateKey, W>>,
+    timer_context: &mut WindowTimerContext<'_, T, ACC, OUT, W, K>,
     output: &mut Vec<RuntimeEvent>,
 ) -> Result<(), BatchError>
 where
-    K: Clone + Eq + Hash,
+    StateKey: Clone + Eq + Hash,
     T: Send + Sync + 'static,
     ACC: Send + 'static,
     OUT: Send + Sync + 'static,
@@ -222,7 +226,11 @@ where
             apply_trigger_result(
                 accumulator,
                 result,
-                &window,
+                WindowProcessContext {
+                    window: &window,
+                    current_watermark: timer_context.current_watermark,
+                    current_processing_time: timer_context.current_processing_time,
+                },
                 timer_context.operation,
                 None,
                 output,

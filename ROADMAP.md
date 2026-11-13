@@ -54,6 +54,8 @@ behavior, not just a similarly named API.
       per-execution lifecycle hooks
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
+- [x] Keyed window process callbacks with borrowed input records, window clock
+      context, multiple outputs, session merge ordering, and fallible callbacks
 - [x] Window `min_by`/`max_by` selection with first/last tie policies,
       fallible selectors, and stable tie order across session merges
 - [x] Fallible window aggregation with record-indexed callback errors

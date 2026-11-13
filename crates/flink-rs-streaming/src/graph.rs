@@ -280,6 +280,8 @@ pub enum StreamNodeKind {
     WindowReduce,
     /// A keyed window aggregation with a separate accumulator and result type.
     WindowAggregate,
+    /// A keyed window function that emits zero or more results per firing.
+    WindowProcess,
     /// A stream projected from an operator side output.
     SideOutput,
     /// A multi-input stream merge.
@@ -301,6 +303,7 @@ impl StreamNodeKind {
             Self::Reduce => "KeyedReduce",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
+            Self::WindowProcess => "WindowProcess",
             Self::SideOutput => "SideOutput",
             Self::Union => "Union",
             Self::Sink => "Sink",
@@ -318,6 +321,7 @@ impl StreamNodeKind {
             | Self::Reduce
             | Self::WindowReduce
             | Self::WindowAggregate
+            | Self::WindowProcess
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
             Self::Union => InputArity::AtLeast(2),
