@@ -1797,9 +1797,9 @@ where
 
     /// Assigns each record's timestamp and periodically generates watermarks.
     ///
-    /// Each execution gets a fresh generator. Polling sources drive periodic
-    /// callbacks during waits, while bounded sources forward their terminal
-    /// `MAX` watermark.
+    /// Each execution gets a fresh generator. Periodic callbacks run while
+    /// bounded source events are processed and during polling-source waits.
+    /// Bounded sources also forward their terminal `MAX` watermark.
     pub fn assign_timestamps_and_watermarks<Assigner, Factory, Generator>(
         &self,
         timestamp_assigner: Assigner,
@@ -1839,10 +1839,10 @@ where
     ///
     /// Use this after [`assign_timestamps`](Self::assign_timestamps) or another
     /// operation that adds timestamps. Each execution gets a fresh generator.
-    /// Polling sources drive periodic callbacks during waits. Bounded sources
-    /// forward their terminal `MAX` watermark. Records without timestamps fail
-    /// execution. Intervals are truncated to whole milliseconds and must be at
-    /// least one millisecond.
+    /// Periodic callbacks run while bounded source events are processed and
+    /// during polling-source waits. Bounded sources forward their terminal
+    /// `MAX` watermark. Records without timestamps fail execution. Intervals are
+    /// truncated to whole milliseconds and must be at least one millisecond.
     pub fn with_watermark_generator<Factory, Generator>(
         &self,
         interval: Duration,
@@ -2516,7 +2516,18 @@ where
     T: Send + Sync + 'static,
     G: WatermarkGenerator<T> + Send + 'static,
 {
+    fn open(&mut self) -> Result<(), String> {
+        self.current_processing_time = (self.processing_time)();
+        self.update_periodic_deadline();
+        Ok(())
+    }
+
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let periodic = if self.watermarks_finished || self.next_periodic_emit.is_none() {
+            Vec::new()
+        } else {
+            self.on_processing_time()?.output.main
+        };
         let output = match event {
             RuntimeEvent::Record(record) => {
                 let value = rich_input::<T>(record, self.record_index)?;
@@ -2568,7 +2579,9 @@ where
             RuntimeEvent::WatermarkStatus(status) => self.process_input_status(*status),
             event => vec![event.clone()],
         };
-        Ok(self.output(output))
+        let mut events = periodic;
+        events.extend(output);
+        Ok(self.output(events))
     }
 
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {

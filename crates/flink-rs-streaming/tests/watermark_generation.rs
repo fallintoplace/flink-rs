@@ -65,6 +65,28 @@ fn event_watermarks_are_emitted_after_the_record_that_created_them() {
     }
 }
 
+#[derive(Default)]
+struct PeriodicLastTimestamp {
+    last_timestamp: Option<i64>,
+}
+
+impl<T> WatermarkGenerator<T> for PeriodicLastTimestamp {
+    fn on_event(
+        &mut self,
+        _event: &T,
+        event_timestamp: i64,
+        _output: &mut dyn WatermarkGeneratorOutput,
+    ) {
+        self.last_timestamp = Some(event_timestamp);
+    }
+
+    fn on_periodic_emit(&mut self, output: &mut dyn WatermarkGeneratorOutput) {
+        if let Some(timestamp) = self.last_timestamp {
+            output.emit_watermark(Watermark::new(timestamp));
+        }
+    }
+}
+
 enum PollItem<T> {
     Event(StreamElement<T>),
     Pending,
@@ -143,6 +165,40 @@ fn bounded_out_of_orderness_emits_during_polling_waits_and_routes_late_records()
     assert_eq!(
         late_output.values().unwrap(),
         vec![StreamRecord::with_timestamp(('a', 2_i32), 115)]
+    );
+}
+
+#[test]
+fn periodic_watermarks_run_between_bounded_source_events() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let environment_clock = Arc::clone(&clock);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        environment_clock.fetch_add(10, Ordering::SeqCst)
+    });
+    let source = environment.from_records([
+        StreamRecord::with_timestamp(('a', 1_i32), 9),
+        StreamRecord::with_timestamp(('a', 2_i32), 9),
+    ]);
+    let late_tag = OutputTag::<(char, i32)>::new("late");
+    let main = source
+        .with_watermark_generator(Duration::from_millis(10), PeriodicLastTimestamp::default)
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .side_output_late_data(&late_tag)
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let main_output = main.collect_records();
+    let late_output = main.get_side_output(&late_tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main_output.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('a', 1_i32), 9)]
+    );
+    assert_eq!(
+        late_output.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('a', 2_i32), 9)]
     );
 }
 
