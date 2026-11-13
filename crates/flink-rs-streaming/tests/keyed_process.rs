@@ -880,7 +880,42 @@ fn duplicate_keyed_timers_clone_the_key_only_when_first_registered_per_domain() 
             StreamRecord::with_timestamp(KeyedTimeDomain::EventTime, 10),
         ]
     );
-    assert_eq!(clone_count.load(Ordering::SeqCst), 12);
+    assert_eq!(clone_count.load(Ordering::SeqCst), 8);
+}
+
+struct KeyedProcessStateCloneProbe;
+
+impl KeyedProcessFunction<CloneCountingKey, (CloneCountingKey, usize), ()>
+    for KeyedProcessStateCloneProbe
+{
+    fn process_element(
+        &mut self,
+        _value: &(CloneCountingKey, usize),
+        _context: &mut KeyedProcessContext<'_, CloneCountingKey>,
+    ) -> Result<Vec<()>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn keyed_process_clones_a_state_key_only_when_the_key_is_first_seen() {
+    let clone_count = Arc::new(AtomicUsize::new(0));
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection((0..8).map(|index| {
+            (
+                CloneCountingKey::new("repeated-key", Arc::clone(&clone_count)),
+                index,
+            )
+        }))
+        .key_by(|(key, _)| key.clone())
+        .process(|| KeyedProcessStateCloneProbe)
+        .collect();
+
+    environment.execute().unwrap();
+
+    // Each key_by call clones once; the process state map clones only its first key.
+    assert_eq!(clone_count.load(Ordering::SeqCst), 9);
 }
 
 #[test]

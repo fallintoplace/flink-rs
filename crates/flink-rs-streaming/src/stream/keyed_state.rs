@@ -509,6 +509,43 @@ impl KeyedStateStore {
     }
 }
 
+type KeyedProcessStateMap<K> =
+    hashbrown::HashMap<(usize, Option<usize>, K), KeyedStateStore, ahash::RandomState>;
+
+fn new_keyed_process_state_map<K>() -> KeyedProcessStateMap<K> {
+    hashbrown::HashMap::with_hasher(ahash::RandomState::new())
+}
+
+fn keyed_process_state_get_or_insert_with<'a, K>(
+    states: &'a mut KeyedProcessStateMap<K>,
+    subtask: usize,
+    key_group: Option<usize>,
+    key: &K,
+) -> &'a mut KeyedStateStore
+where
+    K: Clone + Eq + Hash,
+{
+    let hash = states.hasher().hash_one((&subtask, &key_group, key));
+    match states.raw_entry_mut().from_hash(
+        hash,
+        |(candidate_subtask, candidate_group, candidate_key)| {
+            candidate_subtask == &subtask && candidate_group == &key_group && candidate_key == key
+        },
+    ) {
+        hashbrown::hash_map::RawEntryMut::Occupied(entry) => entry.into_mut(),
+        hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+            // State owns the key, so clone it only when this namespace is new.
+            entry
+                .insert_hashed_nocheck(
+                    hash,
+                    (subtask, key_group, key.clone()),
+                    KeyedStateStore::default(),
+                )
+                .1
+        }
+    }
+}
+
 /// Context provided while a keyed process function handles one record.
 pub struct KeyedProcessContext<'a, K> {
     key: &'a K,
@@ -615,7 +652,7 @@ pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
 
 pub(super) struct KeyedProcessOperator<K, T, U, F> {
     function: F,
-    states: HashMap<(usize, Option<usize>, K), KeyedStateStore>,
+    states: KeyedProcessStateMap<K>,
     state_schema: KeyedStateSchema,
     timers: KeyedProcessTimers<K>,
     processing_time: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -629,7 +666,7 @@ impl<K, T, U, F> KeyedProcessOperator<K, T, U, F> {
     pub(super) fn new(function: F, processing_time: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         Self {
             function,
-            states: HashMap::new(),
+            states: new_keyed_process_state_map(),
             state_schema: KeyedStateSchema::default(),
             timers: KeyedProcessTimers::default(),
             processing_time,
@@ -673,8 +710,12 @@ where
             };
 
             for ((subtask, key_group, key), ()) in owners {
-                let state_key = (subtask, key_group, key.clone());
-                let state = self.states.entry(state_key).or_default();
+                let state = keyed_process_state_get_or_insert_with(
+                    &mut self.states,
+                    subtask,
+                    key_group,
+                    &key,
+                );
                 let mut context = KeyedProcessContext {
                     key: &key,
                     timestamp: Some(timestamp),
@@ -732,8 +773,12 @@ where
                 let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
                 let subtask = keyed.subtask;
                 let key_group = keyed.key_group;
-                let state_key = (subtask, key_group, keyed.key.clone());
-                let states = self.states.entry(state_key).or_default();
+                let states = keyed_process_state_get_or_insert_with(
+                    &mut self.states,
+                    subtask,
+                    key_group,
+                    &keyed.key,
+                );
                 let state_schema = &mut self.state_schema;
                 let mut context = KeyedProcessContext {
                     key: &keyed.key,
