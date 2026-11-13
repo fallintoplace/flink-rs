@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    ContinuousEventTimeTrigger, ContinuousProcessingTimeTrigger, CountTrigger,
+    ContinuousEventTimeTrigger, ContinuousProcessingTimeTrigger, CountTrigger, DeltaTrigger,
     EventTimeSessionWindows, ExecutionEnvironment, GlobalWindows, PurgingTrigger, StreamElement,
     StreamRecord, TriggerConfigurationError, TriggerContext, TriggerResult,
-    TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark, Window, WindowTrigger,
+    TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark, Window,
+    WindowConfigurationError, WindowTrigger,
 };
 
 #[test]
@@ -294,6 +295,158 @@ fn continuous_trigger_rejects_intervals_below_one_millisecond_and_out_of_range()
             .interval_millis(),
         10
     );
+}
+
+#[test]
+fn delta_trigger_fires_only_when_the_delta_exceeds_its_threshold() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([10, 15, 20, 21, 27, 32])
+        .key_by(|_| ())
+        .window(GlobalWindows::new())
+        .trigger(DeltaTrigger::of(10.0, |previous: &i32, current: &i32| {
+            f64::from((current - previous).abs())
+        }))
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(66, i64::MAX),
+            StreamRecord::with_timestamp(125, i64::MAX),
+        ]
+    );
+}
+
+#[test]
+fn delta_trigger_passes_the_last_firing_value_before_the_current_value() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([20, 10, 31])
+        .key_by(|_| ())
+        .window(GlobalWindows::new())
+        .trigger(DeltaTrigger::of(10.0, |previous: &i32, current: &i32| {
+            f64::from(current - previous)
+        }))
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![StreamRecord::with_timestamp(61, i64::MAX)]
+    );
+}
+
+#[test]
+fn delta_trigger_keeps_a_separate_baseline_for_each_key() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([
+            ('a', 10),
+            ('b', 100),
+            ('a', 15),
+            ('b', 105),
+            ('b', 111),
+            ('a', 21),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(GlobalWindows::new())
+        .trigger(DeltaTrigger::of(
+            10.0,
+            |previous: &(char, i32), current: &(char, i32)| {
+                f64::from((current.1 - previous.1).abs())
+            },
+        ))
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('b', 316), i64::MAX),
+            StreamRecord::with_timestamp(('a', 46), i64::MAX),
+        ]
+    );
+}
+
+#[test]
+fn delta_trigger_keeps_a_separate_baseline_for_each_window() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_records([
+            StreamRecord::with_timestamp(10, 1),
+            StreamRecord::with_timestamp(100, 11),
+            StreamRecord::with_timestamp(21, 2),
+            StreamRecord::with_timestamp(111, 12),
+        ])
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(DeltaTrigger::of(10.0, |previous: &i32, current: &i32| {
+            f64::from((current - previous).abs())
+        }))
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(31, 9),
+            StreamRecord::with_timestamp(211, 19),
+        ]
+    );
+}
+
+#[test]
+fn purging_delta_trigger_keeps_its_last_firing_value() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([10, 21, 12, 22])
+        .key_by(|_| ())
+        .window(GlobalWindows::new())
+        .trigger(PurgingTrigger::of(DeltaTrigger::of(
+            10.0,
+            |previous: &i32, current: &i32| f64::from((current - previous).abs()),
+        )))
+        .unwrap()
+        .reduce(|previous, current| previous + current)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![StreamRecord::with_timestamp(31, i64::MAX)]
+    );
+}
+
+#[test]
+fn delta_trigger_rejects_session_windows_that_need_state_merging() {
+    let environment = ExecutionEnvironment::new();
+    let keyed = environment
+        .from_records([StreamRecord::with_timestamp(10, 0)])
+        .key_by(|_| ());
+    let session =
+        keyed.window(EventTimeSessionWindows::with_gap(Duration::from_millis(10)).unwrap());
+
+    assert!(matches!(
+        session.trigger(DeltaTrigger::of(10.0, |previous: &i32, current: &i32| {
+            f64::from((current - previous).abs())
+        },)),
+        Err(WindowConfigurationError::CustomTriggerOnMergingAssigner)
+    ));
 }
 
 #[test]

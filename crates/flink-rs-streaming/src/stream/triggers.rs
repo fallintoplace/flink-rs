@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Built-in window triggers with Flink-compatible timer, merge, and purge behavior.
 
-use std::{fmt, time::Duration};
+use std::{fmt, marker::PhantomData, time::Duration};
 
 use flink_rs_core::Window;
 
@@ -12,6 +12,7 @@ const CONTINUOUS_EVENT_TIME_TRIGGER_STATE: &str =
     "__flink_rs_continuous_event_time_trigger.fire_time";
 const CONTINUOUS_PROCESSING_TIME_TRIGGER_STATE: &str =
     "__flink_rs_continuous_processing_time_trigger.fire_time";
+const DELTA_TRIGGER_STATE: &str = "__flink_rs_delta_trigger.last_firing_value";
 
 /// A window trigger configuration is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -315,6 +316,100 @@ impl<T, W: Window> WindowTrigger<T, W> for ContinuousProcessingTimeTrigger {
         {
             context.delete_processing_time_timer(timestamp);
         }
+        Ok(())
+    }
+}
+
+/// Fires when a value moves far enough from the last value that fired.
+///
+/// The first value in each key and window becomes the baseline. Later values
+/// fire when `delta_function(last_firing_value, current_value)` is greater than
+/// `threshold`. The baseline changes only after a firing. This trigger does
+/// not support merging windows.
+pub struct DeltaTrigger<T, F> {
+    threshold: f64,
+    delta_function: F,
+    _value: PhantomData<fn(T)>,
+}
+
+impl<T, F> DeltaTrigger<T, F>
+where
+    F: Fn(&T, &T) -> f64 + Send + Sync + 'static,
+{
+    /// Creates a trigger from a threshold and a delta function.
+    pub fn of(threshold: f64, delta_function: F) -> Self {
+        Self {
+            threshold,
+            delta_function,
+            _value: PhantomData,
+        }
+    }
+
+    /// Returns the configured firing threshold.
+    pub const fn threshold(&self) -> f64 {
+        self.threshold
+    }
+}
+
+impl<T, F, W: Window> WindowTrigger<T, W> for DeltaTrigger<T, F>
+where
+    T: Clone + Send + Sync + 'static,
+    F: Fn(&T, &T) -> f64 + Send + Sync + 'static,
+{
+    fn requires_processing_time_updates(&self) -> bool {
+        false
+    }
+
+    fn on_element(
+        &self,
+        value: &T,
+        _timestamp: Option<i64>,
+        _window: W,
+        context: &mut TriggerContext<'_, W>,
+    ) -> Result<TriggerResult, String> {
+        let should_fire = {
+            let last_firing_value = context
+                .state::<Option<T>>(DELTA_TRIGGER_STATE)
+                .map_err(|error| error.to_string())?;
+            match last_firing_value.as_ref() {
+                Some(previous) if (self.delta_function)(previous, value) > self.threshold => {
+                    *last_firing_value = Some(value.clone());
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    *last_firing_value = Some(value.clone());
+                    false
+                }
+            }
+        };
+        Ok(if should_fire {
+            TriggerResult::Fire
+        } else {
+            TriggerResult::Continue
+        })
+    }
+
+    fn on_event_time(
+        &self,
+        _timestamp: i64,
+        _window: W,
+        _context: &mut TriggerContext<'_, W>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn on_processing_time(
+        &self,
+        _timestamp: i64,
+        _window: W,
+        _context: &mut TriggerContext<'_, W>,
+    ) -> Result<TriggerResult, String> {
+        Ok(TriggerResult::Continue)
+    }
+
+    fn clear(&self, _window: W, context: &mut TriggerContext<'_, W>) -> Result<(), String> {
+        context.remove_state::<Option<T>>(DELTA_TRIGGER_STATE);
         Ok(())
     }
 }
