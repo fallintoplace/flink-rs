@@ -32,6 +32,7 @@ use crate::partitioning::KeyGroupPartitioning;
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
+mod csv_file_source;
 mod environment_sources;
 mod json_lines_file_sink;
 mod json_lines_file_source;

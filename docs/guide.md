@@ -52,6 +52,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## CSV files
+
+`ExecutionEnvironment::from_csv_file` reads a local CSV file with a header row
+and deserializes each row into a Serde type. Struct field names are matched to
+header names. Add `serde` with its `derive` feature to derive `Deserialize` for
+your row type. Use `from_csv_file_without_headers` when the file has no header;
+fields are read in type order. The source supports quoted fields, commas and
+line breaks inside quoted values, and escaped quotes. Records have no event-time
+timestamp. The source reopens the file on each execution, and parse errors stop
+the source.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+#[derive(Clone, serde::Deserialize)]
+struct Sale {
+    item: String,
+    quantity: u32,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let sales = environment
+        .from_csv_file::<Sale>("input/sales.csv")
+        .collect();
+    environment.execute()?;
+    println!("{} sales read", sales.len()?);
+    Ok(())
+}
+```
+
 ## Writing JSON Lines files
 
 `DataStream::write_json_lines_file` serializes each value as one JSON value per
