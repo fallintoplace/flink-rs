@@ -5959,10 +5959,255 @@ fn key_group_partitioning_keeps_keyed_reduce_and_session_state_with_the_owner() 
     assert_eq!(
         session_results.values().unwrap(),
         vec![
-            StreamRecord::with_timestamp(('b', 4), 9),
             StreamRecord::with_timestamp(('a', 6), 29),
+            StreamRecord::with_timestamp(('b', 4), 9),
         ]
     );
+}
+
+#[test]
+fn key_group_partitioning_runs_rich_operators_per_subtask_and_preserves_routes() {
+    struct SubtaskReducer {
+        subtask: usize,
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichReduceFunction<(char, i32)> for SubtaskReducer {
+        fn open(&mut self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn reduce(
+            &mut self,
+            previous: &(char, i32),
+            _current: &(char, i32),
+        ) -> Result<(char, i32), String> {
+            Ok((previous.0, self.subtask as i32))
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct SubtaskMap {
+        subtask: usize,
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<(char, i32), (char, usize)> for SubtaskMap {
+        fn open(&mut self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn map(&mut self, value: &(char, i32)) -> Result<(char, usize), String> {
+            Ok((value.0, self.subtask))
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let partitioning = KeyGroupPartitioning::new(2, 2).unwrap();
+    let keys_by_subtask = (0..partitioning.parallelism())
+        .map(|subtask| {
+            (b'a'..=b'z')
+                .map(char::from)
+                .find(|key| partitioning.subtask_for_hash(*key as i32) == subtask)
+                .expect("each configured subtask owns at least one key")
+        })
+        .collect::<Vec<_>>();
+    let environment = ExecutionEnvironment::new();
+    let partitioned = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp((keys_by_subtask[0], 1), 0)),
+            StreamElement::Record(StreamRecord::with_timestamp((keys_by_subtask[1], 1), 0)),
+            StreamElement::Record(StreamRecord::with_timestamp((keys_by_subtask[0], 2), 1)),
+            StreamElement::Record(StreamRecord::with_timestamp((keys_by_subtask[1], 2), 1)),
+        ])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(partitioning, |key| *key as i32);
+
+    let reducer_opens = Arc::new(AtomicUsize::new(0));
+    let reducer_closes = Arc::new(AtomicUsize::new(0));
+    let reducer_ids = Arc::new(AtomicUsize::new(0));
+    let factory_opens = Arc::clone(&reducer_opens);
+    let factory_closes = Arc::clone(&reducer_closes);
+    let factory_ids = Arc::clone(&reducer_ids);
+    let reduced = partitioned
+        .clone()
+        .reduce_rich(move || SubtaskReducer {
+            subtask: factory_ids.fetch_add(1, Ordering::SeqCst),
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        })
+        .collect_records();
+
+    let map_opens = Arc::new(AtomicUsize::new(0));
+    let map_closes = Arc::new(AtomicUsize::new(0));
+    let map_ids = Arc::new(AtomicUsize::new(0));
+    let factory_opens = Arc::clone(&map_opens);
+    let factory_closes = Arc::clone(&map_closes);
+    let factory_ids = Arc::clone(&map_ids);
+    let mapped = partitioned
+        .map(|value| *value)
+        .flat_map(|value| [*value])
+        .filter(|_| true)
+        .map_rich(move || SubtaskMap {
+            subtask: factory_ids.fetch_add(1, Ordering::SeqCst),
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        })
+        .collect_records();
+    let windows = partitioned
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        reduced.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((keys_by_subtask[0], 1), 0),
+            StreamRecord::with_timestamp((keys_by_subtask[1], 1), 0),
+            StreamRecord::with_timestamp((keys_by_subtask[0], 0), 1),
+            StreamRecord::with_timestamp((keys_by_subtask[1], 1), 1),
+        ]
+    );
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((keys_by_subtask[0], 0), 0),
+            StreamRecord::with_timestamp((keys_by_subtask[1], 1), 0),
+            StreamRecord::with_timestamp((keys_by_subtask[0], 0), 1),
+            StreamRecord::with_timestamp((keys_by_subtask[1], 1), 1),
+        ]
+    );
+    assert_eq!(
+        windows.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((keys_by_subtask[0], 3), 9),
+            StreamRecord::with_timestamp((keys_by_subtask[1], 3), 9),
+        ]
+    );
+    assert_eq!(reducer_ids.load(Ordering::SeqCst), 2);
+    assert_eq!(reducer_opens.load(Ordering::SeqCst), 2);
+    assert_eq!(reducer_closes.load(Ordering::SeqCst), 2);
+    assert_eq!(map_ids.load(Ordering::SeqCst), 2);
+    assert_eq!(map_opens.load(Ordering::SeqCst), 2);
+    assert_eq!(map_closes.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn key_group_subtasks_close_opened_instances_when_a_later_open_panics() {
+    struct SubtaskMap {
+        subtask: usize,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<(char, i32), i32> for SubtaskMap {
+        fn open(&mut self) -> Result<(), String> {
+            if self.subtask == 1 {
+                panic!("subtask open panicked");
+            }
+            Ok(())
+        }
+
+        fn map(&mut self, value: &(char, i32)) -> Result<i32, String> {
+            Ok(value.1)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(2, 2).unwrap();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let factory_close_calls = Arc::clone(&close_calls);
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_subtask_ids = Arc::clone(&subtask_ids);
+    let map = environment
+        .from_collection(Vec::<(char, i32)>::new())
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(partitioning, |key| *key as i32)
+        .map_rich(move || SubtaskMap {
+            subtask: factory_subtask_ids.fetch_add(1, Ordering::SeqCst),
+            closes: Arc::clone(&factory_close_calls),
+        });
+    let node_id = map.node_id();
+    map.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id: failed_node,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if failed_node == node_id && message == "subtask open panicked"
+    ));
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn key_group_subtasks_close_every_open_instance_when_one_close_panics() {
+    struct SubtaskMap {
+        subtask: usize,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<(char, i32), i32> for SubtaskMap {
+        fn map(&mut self, value: &(char, i32)) -> Result<i32, String> {
+            Ok(value.1)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            if self.subtask == 1 {
+                panic!("subtask close panicked");
+            }
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(2, 2).unwrap();
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let factory_close_calls = Arc::clone(&close_calls);
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_subtask_ids = Arc::clone(&subtask_ids);
+    let map = environment
+        .from_collection(Vec::<(char, i32)>::new())
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(partitioning, |key| *key as i32)
+        .map_rich(move || SubtaskMap {
+            subtask: factory_subtask_ids.fetch_add(1, Ordering::SeqCst),
+            closes: Arc::clone(&factory_close_calls),
+        });
+    let node_id = map.node_id();
+    map.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id: failed_node,
+            stage: OperatorStage::Close,
+            message,
+            ..
+        }) if failed_node == node_id && message == "subtask close panicked"
+    ));
+    assert_eq!(close_calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]

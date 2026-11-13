@@ -234,7 +234,10 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::Filter, Operator::Filter(_))
             | (StreamNodeKind::Filter, Operator::RichFilter(_))
             | (StreamNodeKind::KeyBy, Operator::Map(_))
-            | (StreamNodeKind::KeyGroupPartition, Operator::Map(_))
+            | (
+                StreamNodeKind::KeyGroupPartition,
+                Operator::KeyGroupPartition { .. }
+            )
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))

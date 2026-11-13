@@ -45,15 +45,21 @@ impl GraphBuilder {
         output_type_name: &'static str,
         parallelism: usize,
         max_parallelism: usize,
-        assign_subtask: MapFn,
+        assign_subtask: PartitionFn,
     ) -> StreamNodeId {
-        self.add_key_routing::<I, O>(
-            parent,
-            format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
-            StreamNodeKind::KeyGroupPartition,
-            output_type_name,
-            assign_subtask,
-        )
+        self.add_node(NodeSpec {
+            name: format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
+            kind: StreamNodeKind::KeyGroupPartition,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<I>()],
+            output_type_id: Some(TypeId::of::<O>()),
+            input_types: vec![type_name::<I>()],
+            output_type: Some(output_type_name),
+            operator: Operator::KeyGroupPartition {
+                assign: assign_subtask,
+                parallelism,
+            },
+        })
     }
 
     fn add_stateful_unary<I: 'static, O: 'static>(

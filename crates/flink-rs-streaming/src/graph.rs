@@ -21,11 +21,21 @@ pub(crate) type SharedValue = Arc<dyn Any + Send + Sync>;
 pub(crate) struct RuntimeRecord {
     pub(crate) value: SharedValue,
     pub(crate) timestamp: Option<i64>,
+    pub(crate) subtask: usize,
 }
 
 impl RuntimeRecord {
     pub(crate) fn new(value: SharedValue, timestamp: Option<i64>) -> Self {
-        Self { value, timestamp }
+        Self {
+            value,
+            timestamp,
+            subtask: 0,
+        }
+    }
+
+    pub(crate) fn with_subtask(mut self, subtask: usize) -> Self {
+        self.subtask = subtask;
+        self
     }
 }
 
@@ -80,6 +90,8 @@ pub(crate) trait RuntimeRichBoundedSource: Send {
 }
 
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
+pub(crate) type PartitionFn =
+    Arc<dyn Fn(&RuntimeRecord) -> Result<(SharedValue, usize), String> + Send + Sync>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
@@ -97,6 +109,55 @@ pub(crate) struct IncrementalOutput {
     pub(crate) next_processing_time_timer: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessingTimeSnapshot {
+    pub(crate) current_time: i64,
+    pub(crate) next_deadline: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProcessingTimeSnapshots {
+    first: ProcessingTimeSnapshot,
+    additional: Vec<ProcessingTimeSnapshot>,
+}
+
+impl ProcessingTimeSnapshots {
+    pub(crate) fn one(snapshot: ProcessingTimeSnapshot) -> Self {
+        Self {
+            first: snapshot,
+            additional: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_iter(snapshots: impl Iterator<Item = ProcessingTimeSnapshot>) -> Self {
+        let mut snapshots = snapshots;
+        let first = snapshots.next().unwrap_or(ProcessingTimeSnapshot {
+            current_time: i64::MIN,
+            next_deadline: None,
+        });
+        Self {
+            first,
+            additional: snapshots.collect(),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ProcessingTimeSnapshot> {
+        std::iter::once(&self.first).chain(self.additional.iter())
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&ProcessingTimeSnapshot> {
+        if index == 0 {
+            Some(&self.first)
+        } else {
+            self.additional.get(index - 1)
+        }
+    }
+
+    pub(crate) fn into_iter(self) -> impl Iterator<Item = ProcessingTimeSnapshot> {
+        std::iter::once(self.first).chain(self.additional)
+    }
+}
+
 pub(crate) trait IncrementalOperator: Send {
     fn open(&mut self) -> Result<(), String> {
         Ok(())
@@ -109,6 +170,12 @@ pub(crate) trait IncrementalOperator: Send {
     }
     fn current_processing_time(&self) -> i64;
     fn next_processing_time_timer(&self) -> Option<i64>;
+    fn processing_time_snapshots(&self) -> ProcessingTimeSnapshots {
+        ProcessingTimeSnapshots::one(ProcessingTimeSnapshot {
+            current_time: self.current_processing_time(),
+            next_deadline: self.next_processing_time_timer(),
+        })
+    }
 }
 
 type IncrementalProcessFn =
@@ -206,6 +273,10 @@ pub(crate) enum Operator {
     PollingSource(PollingSourceFn),
     RichBoundedSource(RichSourceFn),
     Map(MapFn),
+    KeyGroupPartition {
+        assign: PartitionFn,
+        parallelism: usize,
+    },
     FlatMap(FlatMapFn),
     Filter(FilterFn),
     RichMap(IncrementalFactoryFn),

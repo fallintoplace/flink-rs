@@ -40,6 +40,32 @@ fn repeats_due_processing_timer(previous: Option<i64>, next: Option<i64>, now: i
     previous.is_some_and(|deadline| deadline <= now) && next.is_some_and(|deadline| deadline <= now)
 }
 
+fn repeats_due_processing_timer_for_any_subtask(
+    previous: &ProcessingTimeSnapshots,
+    next: &ProcessingTimeSnapshots,
+) -> bool {
+    next.iter().enumerate().any(|(index, current)| {
+        previous.get(index).is_some_and(|previous| {
+            repeats_due_processing_timer(
+                previous.next_deadline,
+                current.next_deadline,
+                current.current_time,
+            )
+        })
+    })
+}
+
+fn min_processing_time_wait(snapshots: &ProcessingTimeSnapshots) -> Option<Duration> {
+    snapshots
+        .iter()
+        .filter_map(|snapshot| {
+            snapshot
+                .next_deadline
+                .map(|deadline| timer_wait(deadline, snapshot.current_time))
+        })
+        .min()
+}
+
 pub(super) fn prepare_polling_source_wait(
     order: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
@@ -55,7 +81,7 @@ pub(super) fn prepare_polling_source_wait(
             continue;
         };
         let node = nodes.get(node_id).expect("validated graph node");
-        let previous_deadline = operator.next_processing_time_timer();
+        let previous_snapshots = operator.processing_time_snapshots();
         let output = run_incremental_call(node, || operator.on_processing_time())?;
         emit_incremental_output(
             output,
@@ -68,26 +94,18 @@ pub(super) fn prepare_polling_source_wait(
         )?;
 
         let operator = operators.get(node_id.index()).expect("stateful graph node");
-        let current_time = operator.current_processing_time();
-        let next_deadline = operator.next_processing_time_timer();
-        if repeats_due_processing_timer(previous_deadline, next_deadline, current_time) {
+        let snapshots = operator.processing_time_snapshots();
+        if repeats_due_processing_timer_for_any_subtask(&previous_snapshots, &snapshots) {
             return Err(operator_failure(
                 node,
                 None,
                 "processing-time trigger repeatedly registered a due timer",
             ));
         }
-        if let Some(deadline) = next_deadline {
-            let wait = timer_wait(deadline, current_time);
+        if let Some(wait) = min_processing_time_wait(&snapshots) {
             max_wait = Some(max_wait.map_or(wait, |previous| previous.min(wait)));
         }
-        timer_snapshots.insert(
-            *node_id,
-            PollingTimerSnapshot {
-                current_time,
-                next_deadline,
-            },
-        );
+        timer_snapshots.insert(*node_id, snapshots);
     }
 
     Ok((max_wait, timer_snapshots))
@@ -119,13 +137,17 @@ pub(super) fn process_polling_source_wait(
         )?;
 
         let operator = operators.get(node_id.index()).expect("stateful graph node");
-        let current_time = operator.current_processing_time();
-        let next_deadline = operator.next_processing_time_timer();
-        if let Some(snapshot) = timer_snapshots.get(node_id).copied() {
+        let snapshots = operator.processing_time_snapshots();
+        if let Some(previous_snapshots) = timer_snapshots.get(node_id) {
             if !waited.is_zero()
-                && snapshot.next_deadline.is_some()
-                && next_deadline.is_some()
-                && current_time <= snapshot.current_time
+                && previous_snapshots
+                    .iter()
+                    .zip(snapshots.iter())
+                    .any(|(previous, current)| {
+                        previous.next_deadline.is_some()
+                            && current.next_deadline.is_some()
+                            && current.current_time <= previous.current_time
+                    })
             {
                 return Err(operator_failure(
                     node,
@@ -133,7 +155,7 @@ pub(super) fn process_polling_source_wait(
                     "processing-time clock did not advance during the requested source wait",
                 ));
             }
-            if repeats_due_processing_timer(snapshot.next_deadline, next_deadline, current_time) {
+            if repeats_due_processing_timer_for_any_subtask(previous_snapshots, &snapshots) {
                 return Err(operator_failure(
                     node,
                     None,
@@ -143,4 +165,50 @@ pub(super) fn process_polling_source_wait(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::ProcessingTimeSnapshot;
+
+    fn snapshot(current_time: i64, next_deadline: i64) -> ProcessingTimeSnapshot {
+        ProcessingTimeSnapshot {
+            current_time,
+            next_deadline: Some(next_deadline),
+        }
+    }
+
+    #[test]
+    fn processing_time_wait_pairs_each_deadline_with_its_subtask_clock() {
+        let snapshots = ProcessingTimeSnapshots::from_iter(
+            [snapshot(100, 101), snapshot(101, 102)].into_iter(),
+        );
+
+        assert_eq!(
+            min_processing_time_wait(&snapshots),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn a_due_timer_on_one_subtask_does_not_use_another_subtasks_clock() {
+        let snapshots = ProcessingTimeSnapshots::from_iter(
+            [snapshot(100, 101), snapshot(101, 102)].into_iter(),
+        );
+
+        assert!(!repeats_due_processing_timer_for_any_subtask(
+            &snapshots, &snapshots
+        ));
+    }
+
+    #[test]
+    fn repeated_due_timer_is_detected_for_its_owning_subtask() {
+        let previous = ProcessingTimeSnapshots::one(snapshot(100, 101));
+        let next = ProcessingTimeSnapshots::one(snapshot(101, 101));
+
+        assert!(repeats_due_processing_timer_for_any_subtask(
+            &previous, &next
+        ));
+    }
 }
