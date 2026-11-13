@@ -190,16 +190,25 @@ impl ExecutionEnvironment {
     where
         T: Send + Sync + 'static,
     {
-        self.add_prepared_source(finish_bounded_source(events))
+        self.add_prepared_source(prepare_bounded_source_for_iterator(events))
     }
 
     pub(super) fn add_iterator_source<T>(&self, source: IteratorSourceFn) -> DataStream<T>
     where
         T: Send + Sync + 'static,
     {
-        let node_id = self
-            .lock_graph()
-            .add_iterator_source::<T>("IteratorSource", source);
+        self.add_iterator_source_named::<T>("IteratorSource", source)
+    }
+
+    fn add_iterator_source_named<T>(
+        &self,
+        name: impl Into<String>,
+        source: IteratorSourceFn,
+    ) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        let node_id = self.lock_graph().add_iterator_source::<T>(name, source);
         DataStream {
             environment: self.clone(),
             node_id,
@@ -211,10 +220,20 @@ impl ExecutionEnvironment {
     where
         T: Send + Sync + 'static,
     {
+        // Share the prepared buffer across executions and clone events only as
+        // the runtime polls them.
         let events = Arc::new(events);
         let source_events = Arc::clone(&events);
-        let source: SourceFn = Arc::new(move || Ok(source_events.as_ref().clone()));
-        self.add_source(source)
+        let source: IteratorSourceFn = Arc::new(move || {
+            let events = Arc::clone(&source_events);
+            let mut index = 0;
+            Box::new(std::iter::from_fn(move || {
+                let event = events.get(index)?.clone();
+                index += 1;
+                Some(event)
+            }))
+        });
+        self.add_iterator_source_named::<T>("CollectionSource", source)
     }
 
     pub(super) fn add_polling_source<T>(&self, source: PollingSourceFn) -> DataStream<T>
