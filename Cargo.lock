@@ -283,6 +283,8 @@ dependencies = [
  "ahash",
  "flink-rs-core",
  "hashbrown",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
