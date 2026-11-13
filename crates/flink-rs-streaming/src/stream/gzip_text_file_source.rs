@@ -20,12 +20,12 @@ impl ExecutionEnvironment {
     /// and emits records without event-time timestamps. Read errors include
     /// the file path and line number.
     pub fn from_gzip_text_file(&self, path: impl Into<PathBuf>) -> DataStream<String> {
-        self.from_gzip_lines(path.into(), "gzip text file", |line, _line_number| {
+        self.add_gzip_lines_source(path.into(), "gzip text file", |line, _line_number| {
             Ok(Some(line))
         })
     }
 
-    pub(super) fn from_gzip_lines<T, F>(
+    pub(super) fn add_gzip_lines_source<T, F>(
         &self,
         path: PathBuf,
         format_name: &'static str,

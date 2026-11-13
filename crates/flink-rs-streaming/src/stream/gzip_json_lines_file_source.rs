@@ -18,7 +18,7 @@ impl ExecutionEnvironment {
     {
         let path = path.into();
         let error_path = path.clone();
-        self.from_gzip_lines(path, "gzip JSON Lines file", move |line, line_number| {
+        self.add_gzip_lines_source(path, "gzip JSON Lines file", move |line, line_number| {
             if line.trim().is_empty() {
                 return Ok(None);
             }
