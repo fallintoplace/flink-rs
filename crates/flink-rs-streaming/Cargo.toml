@@ -10,6 +10,7 @@ repository = "https://github.com/fallintoplace/flink-rs"
 
 [dependencies]
 ahash = "0.8.12"
+csv = "1"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 flink-rs-core = { path = "../flink-rs-core", version = "0.1.0" }
 hashbrown = { version = "0.17.1", default-features = false, features = ["raw-entry"] }
