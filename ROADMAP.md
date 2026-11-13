@@ -49,6 +49,8 @@ behavior, not just a similarly named API.
       backlog combination; keyed windows, session merging, and tagged side outputs
 - [x] Per-record event-time timestamp assignment with watermark and status
       propagation
+- [x] Periodic watermark generators on polling streams, including bounded
+      out-of-orderness, ascending timestamps, and idleness status propagation
 - [x] Stateful rich map, flat-map, and filter transforms with per-execution
       open and close lifecycle hooks on ordinary and keyed streams
 - [x] Rich bounded sources with per-execution open, run, and close hooks
