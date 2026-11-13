@@ -235,6 +235,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::CoFlatMap, Operator::CoFlatMap { .. })
             | (StreamNodeKind::Filter, Operator::Filter(_))
             | (StreamNodeKind::Filter, Operator::RichFilter(_))
+            | (StreamNodeKind::Process, Operator::Process(_))
             | (StreamNodeKind::KeyBy, Operator::Map(_))
             | (StreamNodeKind::KeyGroupPartition, Operator::Map(_))
             | (StreamNodeKind::Reduce, Operator::Reduce(_))

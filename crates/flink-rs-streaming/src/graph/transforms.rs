@@ -148,4 +148,17 @@ impl GraphBuilder {
             Operator::RichFilter(filter),
         )
     }
+
+    pub(crate) fn add_process<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        process: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<I, O>(
+            parent,
+            "Process",
+            StreamNodeKind::Process,
+            Operator::Process(process),
+        )
+    }
 }

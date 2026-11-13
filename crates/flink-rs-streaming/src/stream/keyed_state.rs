@@ -960,6 +960,151 @@ where
     }
 }
 
+/// Context provided while an unkeyed process function handles a record.
+pub struct ProcessContext<'a> {
+    timestamp: Option<i64>,
+    side_outputs: &'a mut HashMap<String, Vec<RuntimeEvent>>,
+}
+
+impl ProcessContext<'_> {
+    /// Returns the timestamp assigned to the record, if one is available.
+    pub fn timestamp(&self) -> Option<i64> {
+        self.timestamp
+    }
+
+    /// Emits `value` to the stream identified by `output_tag`.
+    ///
+    /// The side output keeps the record's optional timestamp.
+    pub fn output<T>(&mut self, output_tag: &OutputTag<T>, value: T)
+    where
+        T: Send + Sync + 'static,
+    {
+        self.side_outputs
+            .entry(output_tag.id().to_owned())
+            .or_default()
+            .push(RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::new(value),
+                self.timestamp,
+            )));
+    }
+}
+
+/// Processes unkeyed records and can emit typed side outputs.
+///
+/// State and timers are available through [`KeyedProcessFunction`] after
+/// calling `key_by`.
+pub trait ProcessFunction<T, U>: Send + 'static {
+    /// Prepares this function before it receives records in one execution.
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Processes a value and returns zero or more output values.
+    fn process_element(
+        &mut self,
+        value: &T,
+        context: &mut ProcessContext<'_>,
+    ) -> Result<Vec<U>, String>;
+
+    /// Releases resources after processing, including when processing fails.
+    fn close(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub(super) struct ProcessOperator<T, U, F> {
+    function: F,
+    record_index: usize,
+    _types: PhantomData<fn(&T) -> U>,
+}
+
+impl<T, U, F> ProcessOperator<T, U, F> {
+    pub(super) fn new(function: F) -> Self {
+        Self {
+            function,
+            record_index: 0,
+            _types: PhantomData,
+        }
+    }
+}
+
+impl<T, U, F> IncrementalOperator for ProcessOperator<T, U, F>
+where
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: ProcessFunction<T, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let RuntimeEvent::Record(record) = event else {
+            return Ok(IncrementalOutput {
+                output: crate::graph::OperatorOutput::main(vec![event.clone()]),
+                current_processing_time: i64::MIN,
+                next_processing_time_timer: None,
+            });
+        };
+
+        let value = rich_input::<T>(record, self.record_index)?;
+        let mut side_outputs = HashMap::new();
+        let values = {
+            let mut context = ProcessContext {
+                timestamp: record.timestamp,
+                side_outputs: &mut side_outputs,
+            };
+            self.function
+                .process_element(value, &mut context)
+                .map_err(|message| BatchError {
+                    record_index: Some(self.record_index),
+                    message,
+                })?
+        };
+        self.record_index += 1;
+        let main = values
+            .into_iter()
+            .map(|value| {
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+            })
+            .collect();
+
+        Ok(IncrementalOutput {
+            output: crate::graph::OperatorOutput {
+                main,
+                side_outputs,
+                late_records_dropped: 0,
+            },
+            current_processing_time: i64::MIN,
+            next_processing_time_timer: None,
+        })
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(IncrementalOutput {
+            output: crate::graph::OperatorOutput::default(),
+            current_processing_time: i64::MIN,
+            next_processing_time_timer: None,
+        })
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.on_processing_time()
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}
+
 /// Timer service for an unkeyed connected process function.
 ///
 /// Timers are scoped to the operator instance and deduplicated per timestamp

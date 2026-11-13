@@ -42,9 +42,12 @@ pub use self::connected_streams::{ConnectedStreams, KeyedConnectedStreams};
 pub use self::keyed_state::{
     CoProcessContext, CoProcessFunction, CoProcessTimerService, KeyedCoProcessFunction,
     KeyedProcessContext, KeyedProcessFunction, KeyedStateError, KeyedTimeDomain, KeyedTimerService,
-    ListState, ListStateDescriptor, MapState, MapStateDescriptor, ValueState, ValueStateDescriptor,
+    ListState, ListStateDescriptor, MapState, MapStateDescriptor, ProcessContext, ProcessFunction,
+    ValueState, ValueStateDescriptor,
 };
-use self::keyed_state::{CoProcessOperator, KeyedCoProcessOperator, KeyedProcessOperator};
+use self::keyed_state::{
+    CoProcessOperator, KeyedCoProcessOperator, KeyedProcessOperator, ProcessOperator,
+};
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
@@ -1966,6 +1969,27 @@ where
             .environment
             .lock_graph()
             .add_rich_filter::<T>(self.node_id, filter);
+        self.stream_for_node(node_id)
+    }
+
+    /// Processes unkeyed records with access to timestamps and typed side outputs.
+    ///
+    /// The factory creates a fresh function for each local execution. Keyed
+    /// state and timers are available after calling `key_by` and using
+    /// [`KeyedStream::process`].
+    pub fn process<U, Factory, Function>(&self, factory: Factory) -> DataStream<U>
+    where
+        U: Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: ProcessFunction<T, U>,
+    {
+        let factory = Arc::new(factory);
+        let process: IncrementalFactoryFn =
+            Arc::new(move || Box::new(ProcessOperator::<T, U, Function>::new(factory())));
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_process::<T, U>(self.node_id, process);
         self.stream_for_node(node_id)
     }
 

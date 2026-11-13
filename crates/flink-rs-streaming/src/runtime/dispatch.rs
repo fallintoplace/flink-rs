@@ -205,6 +205,7 @@ pub(super) fn process_incremental_output(
             }
             Operator::Reduce(_)
             | Operator::KeyedProcess(_)
+            | Operator::Process(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
             | Operator::RichFlatMap(_)

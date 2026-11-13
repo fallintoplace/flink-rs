@@ -75,6 +75,10 @@ Timer callbacks can read and update keyed state and return timestamped output.
 Both record and timer callbacks can emit typed side outputs with the current
 record or timer timestamp.
 
+`DataStream::process` handles unkeyed records with a per-execution lifecycle,
+record timestamps, and typed side outputs. State and timers remain available
+through `KeyedStream::process` after `key_by`.
+
 `DataStream::connect` keeps two input types separate. `ConnectedStreams::map`
 and `flat_map` use one callback for each input and produce a common output
 type. They preserve record timestamps and combine input watermarks and backlog
