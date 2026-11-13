@@ -35,9 +35,11 @@ mod assigner_impls;
 mod environment_sources;
 mod timer_index;
 mod trigger_context;
+mod watermark_strategy;
 mod window_timers;
 use self::timer_index::*;
 use self::window_timers::*;
+pub use watermark_strategy::WatermarkStrategy;
 mod windowed_stream;
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
