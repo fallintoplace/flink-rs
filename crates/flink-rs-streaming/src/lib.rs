@@ -30,6 +30,6 @@ pub use stream::{
     PollingSource, PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
     RichAggregateFunction, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
     RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext, StreamBuildError,
-    TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction, WindowAssigner,
-    WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    SumValue, TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction,
+    WindowAssigner, WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
 };

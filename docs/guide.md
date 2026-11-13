@@ -101,6 +101,14 @@ Keyed streams support tumbling and sliding event-time windows, as well as
 processing-time windows. Event-time and processing-time sessions can use fixed
 or value-dependent gaps.
 
+Keyed streams also support rolling sums. `sum()` works on scalar values.
+`sum_by(selector, update)` sums a selected numeric field. `update` rebuilds the
+previous aggregate record with the new total; other fields stay from the first
+record for that key. `try_sum_by` accepts fallible callbacks. Integer sums wrap
+on overflow, and floating-point sums use the type's normal addition behavior.
+Implement [`SumValue`](../crates/flink-rs-streaming/src/stream/keyed_sum.rs) to
+use a custom `Copy` numeric type.
+
 Window triggers can hold named per-window state, register event-time and
 processing-time timers, and return fire or purge results. Merging session
 triggers can combine state and re-register timers in `on_merge`. Custom window
