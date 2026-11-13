@@ -306,6 +306,7 @@ name = "flink-rs-streaming"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "csv",
  "flate2",
  "flink-rs-core",
  "hashbrown",

@@ -141,6 +141,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Gzip CSV files
+
+`ExecutionEnvironment::from_gzip_csv_file` reads a gzip-compressed CSV file
+with a header row. Struct fields match header names; tuples follow field
+order. Use `from_gzip_csv_file_without_headers` when the file has no header.
+Rows are read lazily across concatenated gzip members, and errors include the
+file path and record number.
+
+`DataStream::write_gzip_csv_file` writes Serde values as CSV records. Structs
+include a header row. Use `write_gzip_csv_file_without_headers` for output
+without a header. The sink creates parent directories, truncates the file for
+each execution, and finalizes the gzip member on close. Timestamps are not
+written.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Sale {
+    item: String,
+    quantity: u32,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_gzip_csv_file::<Sale>("input/sales.csv.gz")
+        .write_gzip_csv_file("output/sales.csv.gz");
+    environment.execute()?;
+    Ok(())
+}
+```
+
 ## Timestamps and control events
 
 Use `StreamRecord` to attach timestamps to values. Transformations preserve
