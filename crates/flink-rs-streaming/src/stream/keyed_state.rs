@@ -634,8 +634,9 @@ pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
 
     /// Handles a registered timer and returns zero or more output values.
     ///
-    /// The default implementation ignores timers. Outputs receive the timer's
-    /// timestamp, and the context identifies the key and time domain.
+    /// The default implementation ignores timers. Event-time outputs receive
+    /// the timer timestamp; processing-time outputs have no event timestamp.
+    /// The context identifies the key and time domain in either case.
     fn on_timer(
         &mut self,
         _timestamp: i64,
@@ -738,8 +739,12 @@ where
                             record_index: None,
                             message,
                         })?;
+                let output_timestamp = match time_domain {
+                    KeyedTimeDomain::EventTime => Some(timestamp),
+                    KeyedTimeDomain::ProcessingTime => None,
+                };
                 output.extend(values.into_iter().map(|value| {
-                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), Some(timestamp)))
+                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), output_timestamp))
                 }));
             }
         }

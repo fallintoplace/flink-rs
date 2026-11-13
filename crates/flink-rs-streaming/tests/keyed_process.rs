@@ -874,8 +874,8 @@ fn duplicate_keyed_timers_clone_the_key_only_when_first_registered_per_domain() 
     assert_eq!(
         observed.values().unwrap(),
         vec![
-            StreamRecord::with_timestamp(KeyedTimeDomain::ProcessingTime, 10),
-            StreamRecord::with_timestamp(KeyedTimeDomain::ProcessingTime, 10),
+            StreamRecord::new(KeyedTimeDomain::ProcessingTime),
+            StreamRecord::new(KeyedTimeDomain::ProcessingTime),
             StreamRecord::with_timestamp(KeyedTimeDomain::EventTime, 10),
             StreamRecord::with_timestamp(KeyedTimeDomain::EventTime, 10),
         ]
@@ -1081,7 +1081,7 @@ impl KeyedProcessFunction<char, (char, i64), TimerObservation> for ProcessingTim
 }
 
 #[test]
-fn processing_time_timers_rearm_and_fire_with_timer_timestamps() {
+fn processing_time_timers_rearm_and_leave_output_timestamps_unset() {
     let clock = Arc::new(AtomicI64::new(0));
     let clock_calls = Arc::clone(&clock);
     let environment = ExecutionEnvironment::with_processing_time_provider(move || {
@@ -1099,28 +1099,22 @@ fn processing_time_timers_rearm_and_fire_with_timer_timestamps() {
     assert_eq!(
         records,
         vec![
-            StreamRecord::with_timestamp(
-                TimerObservation {
-                    key: 'x',
-                    timestamp: 10,
-                    domain: KeyedTimeDomain::ProcessingTime,
-                    current_watermark: i64::MIN,
-                    current_processing_time: 10,
-                    state_count: 0,
-                },
-                10,
-            ),
-            StreamRecord::with_timestamp(
-                TimerObservation {
-                    key: 'x',
-                    timestamp: 20,
-                    domain: KeyedTimeDomain::ProcessingTime,
-                    current_watermark: i64::MAX,
-                    current_processing_time: 20,
-                    state_count: 0,
-                },
-                20,
-            ),
+            StreamRecord::new(TimerObservation {
+                key: 'x',
+                timestamp: 10,
+                domain: KeyedTimeDomain::ProcessingTime,
+                current_watermark: i64::MIN,
+                current_processing_time: 10,
+                state_count: 0,
+            },),
+            StreamRecord::new(TimerObservation {
+                key: 'x',
+                timestamp: 20,
+                domain: KeyedTimeDomain::ProcessingTime,
+                current_watermark: i64::MAX,
+                current_processing_time: 20,
+                state_count: 0,
+            },),
         ]
     );
 }
@@ -1138,17 +1132,14 @@ fn processing_time_timers_registered_at_the_current_time_fire_after_the_record()
 
     assert_eq!(
         observed.values().unwrap(),
-        vec![StreamRecord::with_timestamp(
-            TimerObservation {
-                key: 'x',
-                timestamp: 0,
-                domain: KeyedTimeDomain::ProcessingTime,
-                current_watermark: i64::MIN,
-                current_processing_time: 0,
-                state_count: 0,
-            },
-            0,
-        )]
+        vec![StreamRecord::new(TimerObservation {
+            key: 'x',
+            timestamp: 0,
+            domain: KeyedTimeDomain::ProcessingTime,
+            current_watermark: i64::MIN,
+            current_processing_time: 0,
+            state_count: 0,
+        },)]
     );
 }
 
@@ -1217,7 +1208,7 @@ fn deleting_a_processing_time_timer_only_cancels_the_current_keys_timer() {
 
     assert_eq!(
         observed.values().unwrap(),
-        vec![StreamRecord::with_timestamp(('b', 5), 5)]
+        vec![StreamRecord::new(('b', 5))]
     );
 }
 
@@ -1265,17 +1256,14 @@ fn processing_time_timers_fire_during_polling_source_waits() {
 
     assert_eq!(
         observed.values().unwrap(),
-        vec![StreamRecord::with_timestamp(
-            TimerObservation {
-                key: 'x',
-                timestamp: 10,
-                domain: KeyedTimeDomain::ProcessingTime,
-                current_watermark: i64::MIN,
-                current_processing_time: 10,
-                state_count: 0,
-            },
-            10,
-        )]
+        vec![StreamRecord::new(TimerObservation {
+            key: 'x',
+            timestamp: 10,
+            domain: KeyedTimeDomain::ProcessingTime,
+            current_watermark: i64::MIN,
+            current_processing_time: 10,
+            state_count: 0,
+        },)]
     );
 }
 
