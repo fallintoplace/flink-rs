@@ -67,7 +67,9 @@ keyed state yet. The process context also provides a timer service for
 registering and deleting event-time and processing-time timers. Timers are
 deduplicated per key and timestamp within each time domain. Event-time timers
 fire when a watermark reaches their timestamp; processing-time timers use the
-environment clock.
+environment clock. Without a polling source, the executor checks them as records
+arrive and at completion, but does not wait for future deadlines after input
+ends. While a polling source is pending, it waits up to the next timer deadline.
 Timer callbacks can read and update keyed state and return timestamped output.
 
 ## Event-time window example
