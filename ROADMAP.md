@@ -84,6 +84,7 @@ behavior, not just a similarly named API.
 - [ ] Job submission, scheduling, worker processes, RPC, and network shuffle
 - [ ] Table API and SQL planning, catalogs, and execution
 - [ ] Connectors, formats, deployment modes, REST APIs, and command-line tools
+  - [x] Local gzip-compressed UTF-8 text source and sink
 - [x] Local deterministic Nexmark smoke runner for numbered queries Q0-Q12
 - [x] Local Yahoo Streaming Benchmark pipeline workload (YSB)
 - [x] Local DEBS 2022 offline market-data workload for EMA and crossover queries
