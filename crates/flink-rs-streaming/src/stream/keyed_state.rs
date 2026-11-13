@@ -1012,16 +1012,14 @@ impl CoProcessTimerService<'_> {
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
         let (subtask, key_group, key) = Self::owner();
         let key_hash = self.timers.owner_hash(subtask, key_group, &key);
-        self.timers
-            .processing_time
-            .register(
-                timestamp,
-                subtask,
-                key_group,
-                &key,
-                key_hash,
-                &self.timers.owner_hasher,
-            );
+        self.timers.processing_time.register(
+            timestamp,
+            subtask,
+            key_group,
+            &key,
+            key_hash,
+            &self.timers.owner_hasher,
+        );
     }
 
     /// Deletes a processing-time timer for this connected operator.
