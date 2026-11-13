@@ -59,6 +59,13 @@ late for every assigned window.
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
 local executor carries the selected owner into keyed and window state.
 
+`min_field(selector, update)` and `max_field(selector, update)` update one
+selected field in each key's running aggregate. The updater receives the prior
+aggregate and the selected minimum or maximum, so other fields can stay from
+the prior record. Fallible `try_` variants report callback errors with the input
+record index. Use `min_by` or `max_by` when the whole selected record should be
+returned instead.
+
 ## Event-time window example
 
 This pipeline sums two timestamped shop records into one tumbling window:

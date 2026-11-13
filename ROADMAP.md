@@ -44,6 +44,8 @@ behavior, not just a similarly named API.
 - [x] Synchronous bounded local execution with sink lifecycle and record counts
 - [x] Local key selection, per-key reductions, and first/last-tie min/max
       selection with fallible selectors that emit on each input
+- [x] Keyed field-based min/max aggregations with updater callbacks and
+      record-indexed selector/update errors
 - [x] Watermark/status, latency-marker, and record-attribute propagation
       through transforms; round-robin unions with watermark alignment and
       backlog combination; keyed windows, session merging, and tagged side outputs
