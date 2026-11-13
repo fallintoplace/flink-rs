@@ -78,7 +78,10 @@ fn keyed_timer_registration(c: &mut Criterion) {
     let attempts = record_count("FLINK_RS_TIMER_BENCH_ATTEMPTS", 16);
     let key_bytes = record_count("FLINK_RS_TIMER_BENCH_KEY_BYTES", 128);
     let filter = std::env::var("FLINK_RS_JMH_FILTER").unwrap_or_default();
-    if !filter.is_empty() && !"keyedTimerDedup".contains(&filter) {
+    let run_dedup = filter.is_empty() || "keyedTimerDedup".contains(&filter);
+    let run_unique = filter.is_empty() || "keyedTimerUnique".contains(&filter);
+    let run_unique_keys = filter.is_empty() || "keyedTimerUniqueKeys".contains(&filter);
+    if !run_dedup && !run_unique && !run_unique_keys {
         return;
     }
 
@@ -86,20 +89,57 @@ fn keyed_timer_registration(c: &mut Criterion) {
     group.sample_size(30);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(6));
-    group.throughput(Throughput::Elements((records * attempts) as u64));
-    group.bench_with_input(
-        BenchmarkId::new(
-            "keyedTimerDedup",
-            format!("{records}x{attempts}x{key_bytes}"),
-        ),
-        &(records, attempts, key_bytes),
-        |b, &(records, attempts, key_bytes)| {
-            run_keyed_timer_registration(records, attempts, key_bytes);
-            b.iter(|| {
-                black_box(run_keyed_timer_registration(records, attempts, key_bytes));
-            });
-        },
-    );
+    if run_dedup {
+        group.throughput(Throughput::Elements((records * attempts) as u64));
+        group.bench_with_input(
+            BenchmarkId::new(
+                "keyedTimerDedup",
+                format!("{records}x{attempts}x{key_bytes}"),
+            ),
+            &(records, attempts, key_bytes),
+            |b, &(records, attempts, key_bytes)| {
+                run_keyed_timer_registration(records, attempts, key_bytes);
+                b.iter(|| {
+                    black_box(run_keyed_timer_registration(records, attempts, key_bytes));
+                });
+            },
+        );
+    }
+    if run_unique {
+        group.throughput(Throughput::Elements(records as u64));
+        group.bench_with_input(
+            BenchmarkId::new("keyedTimerUnique", format!("{records}x{key_bytes}")),
+            &(records, key_bytes),
+            |b, &(records, key_bytes)| {
+                run_keyed_timer_unique_registration(records, key_bytes);
+                b.iter(|| {
+                    black_box(run_keyed_timer_unique_registration(records, key_bytes));
+                });
+            },
+        );
+    }
+    if run_unique_keys {
+        group.throughput(Throughput::Elements(records as u64));
+        group.bench_with_input(
+            BenchmarkId::new("keyedTimerUniqueKeys", format!("{records}x{key_bytes}")),
+            &(records, key_bytes),
+            |b, &(records, key_bytes)| {
+                let keys = (0..records)
+                    .map(|index| {
+                        let prefix = index.to_string();
+                        Arc::<str>::from(format!(
+                            "{prefix}{}",
+                            "x".repeat(key_bytes.saturating_sub(prefix.len()))
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                run_keyed_timer_unique_keys(&keys);
+                b.iter(|| {
+                    black_box(run_keyed_timer_unique_keys(black_box(&keys)));
+                });
+            },
+        );
+    }
     group.finish();
 }
 
@@ -133,6 +173,63 @@ impl KeyedProcessFunction<String, Arc<str>, i64> for RegisterRepeatedTimer {
         for _ in 0..self.registrations_per_record {
             context.timer_service().register_event_time_timer(17);
         }
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        _context: &mut KeyedProcessContext<'_, String>,
+    ) -> Result<Vec<i64>, String> {
+        Ok(vec![timestamp])
+    }
+}
+
+fn run_keyed_timer_unique_registration(records: usize, key_bytes: usize) -> usize {
+    let key = Arc::<str>::from("x".repeat(key_bytes));
+    let environment = ExecutionEnvironment::new();
+    let output = environment
+        .from_collection(std::iter::repeat_n(Arc::clone(&key), records))
+        .key_by(|value| value.to_string())
+        .process(|| RegisterUniqueTimer { next_timestamp: 0 })
+        .collect_records();
+
+    environment.execute().unwrap();
+    let output = output.values().unwrap();
+    assert_eq!(output.len(), records);
+    output.len()
+}
+
+struct RegisterUniqueTimer {
+    next_timestamp: i64,
+}
+
+fn run_keyed_timer_unique_keys(keys: &[Arc<str>]) -> usize {
+    let environment = ExecutionEnvironment::new();
+    let output = environment
+        .from_collection(keys.iter().cloned())
+        .key_by(|value| value.to_string())
+        .process(|| RegisterRepeatedTimer {
+            registrations_per_record: 1,
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+    let output = output.values().unwrap();
+    assert_eq!(output.len(), keys.len());
+    output.len()
+}
+
+impl KeyedProcessFunction<String, Arc<str>, i64> for RegisterUniqueTimer {
+    fn process_element(
+        &mut self,
+        _value: &Arc<str>,
+        context: &mut KeyedProcessContext<'_, String>,
+    ) -> Result<Vec<i64>, String> {
+        context
+            .timer_service()
+            .register_event_time_timer(self.next_timestamp);
+        self.next_timestamp += 1;
         Ok(Vec::new())
     }
 

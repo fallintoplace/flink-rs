@@ -818,6 +818,78 @@ impl Hash for CloneCountingKey {
     }
 }
 
+#[derive(Clone)]
+struct HashCountingKey {
+    value: u8,
+    hash_count: Arc<AtomicUsize>,
+}
+
+impl PartialEq for HashCountingKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Eq for HashCountingKey {}
+
+impl Hash for HashCountingKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash_count.fetch_add(1, Ordering::SeqCst);
+        self.value.hash(state);
+    }
+}
+
+struct RepeatedTimerHashProbe;
+
+impl KeyedProcessFunction<HashCountingKey, (HashCountingKey, usize), ()>
+    for RepeatedTimerHashProbe
+{
+    fn process_element(
+        &mut self,
+        value: &(HashCountingKey, usize),
+        context: &mut KeyedProcessContext<'_, HashCountingKey>,
+    ) -> Result<Vec<()>, String> {
+        value.0.hash_count.store(0, Ordering::SeqCst);
+        for timestamp in 0..value.1 {
+            context
+                .timer_service()
+                .register_event_time_timer(timestamp as i64);
+        }
+        assert_eq!(value.0.hash_count.load(Ordering::SeqCst), 1);
+        Ok(Vec::new())
+    }
+
+    fn on_timer(
+        &mut self,
+        _timestamp: i64,
+        _context: &mut KeyedProcessContext<'_, HashCountingKey>,
+    ) -> Result<Vec<()>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn keyed_timer_service_hashes_the_key_once_for_many_registrations() {
+    let hash_count = Arc::new(AtomicUsize::new(0));
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([(
+            HashCountingKey {
+                value: 1,
+                hash_count: Arc::clone(&hash_count),
+            },
+            64,
+        )])
+        .key_by(|(key, _)| HashCountingKey {
+            value: key.value,
+            hash_count: Arc::clone(&key.hash_count),
+        })
+        .process(|| RepeatedTimerHashProbe)
+        .collect();
+
+    environment.execute().unwrap();
+}
+
 struct DuplicateTimersInBothDomains;
 
 impl KeyedProcessFunction<CloneCountingKey, (CloneCountingKey, i64), KeyedTimeDomain>
@@ -987,6 +1059,33 @@ fn event_time_timers_are_deduplicated_per_key_and_fire_at_the_watermark() {
     );
 }
 
+#[test]
+fn event_time_timers_with_distinct_deadlines_fire_in_timestamp_order() {
+    let environment = ExecutionEnvironment::with_processing_time_provider(|| 100);
+    let observed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::new(('a', 30))),
+            StreamElement::Record(StreamRecord::new(('a', 10))),
+            StreamElement::Record(StreamRecord::new(('a', 20))),
+            StreamElement::Watermark(Watermark::new(30)),
+        ])
+        .key_by(|(key, _)| *key)
+        .process(|| EventTimerProbe {
+            count: ValueStateDescriptor::new("count").with_default_value(0),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let timestamps = observed
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(|record| record.timestamp())
+        .collect::<Vec<_>>();
+    assert_eq!(timestamps, vec![Some(10), Some(20), Some(30)]);
+}
+
 struct EventTimerDelete;
 
 impl KeyedProcessFunction<char, (char, bool), (char, i64)> for EventTimerDelete {
@@ -1022,6 +1121,8 @@ fn deleting_an_event_time_timer_only_cancels_the_current_keys_timer() {
             StreamElement::Record(StreamRecord::new(('a', true))),
             StreamElement::Record(StreamRecord::new(('b', true))),
             StreamElement::Record(StreamRecord::new(('a', false))),
+            // Registering the remaining owner again must stay deduplicated after deletion.
+            StreamElement::Record(StreamRecord::new(('b', true))),
             StreamElement::Watermark(Watermark::new(10)),
         ])
         .key_by(|(key, _)| *key)
@@ -1034,6 +1135,24 @@ fn deleting_an_event_time_timer_only_cancels_the_current_keys_timer() {
         observed.values().unwrap(),
         vec![StreamRecord::with_timestamp(('b', 10), 10)]
     );
+}
+
+#[test]
+fn deleting_a_single_owner_event_time_timer_removes_its_deadline() {
+    let environment = ExecutionEnvironment::new();
+    let observed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::new(('a', true))),
+            StreamElement::Record(StreamRecord::new(('a', false))),
+            StreamElement::Watermark(Watermark::new(10)),
+        ])
+        .key_by(|(key, _)| *key)
+        .process(|| EventTimerDelete)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(observed.values().unwrap().is_empty());
 }
 
 struct ProcessingTimerProbe {

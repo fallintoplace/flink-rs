@@ -250,35 +250,48 @@ impl<K> KeyedTimerQueue<K>
 where
     K: Clone + Eq + Hash,
 {
-    fn register(&mut self, timestamp: i64, subtask: usize, key_group: Option<usize>, key: &K) {
+    fn register(
+        &mut self,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        key_hash: u64,
+        owner_hasher: &ahash::RandomState,
+    ) {
         let owners = self
             .timers_by_timestamp
             .entry(timestamp)
-            .or_insert_with(|| KeyedTimerOwners::with_hasher(ahash::RandomState::new()));
+            .or_insert_with(|| KeyedTimerOwners::with_hasher(owner_hasher.clone()));
         // Check the borrowed key first so duplicate timers do not clone it.
-        let hash = owners.hasher().hash_one((subtask, key_group, key));
         match owners.raw_entry_mut().from_hash(
-            hash,
+            key_hash,
             |(owner_subtask, owner_key_group, owner_key)| {
                 *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key
             },
         ) {
             hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
             hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
-                entry.insert_hashed_nocheck(hash, (subtask, key_group, key.clone()), ());
+                entry.insert_hashed_nocheck(key_hash, (subtask, key_group, key.clone()), ());
             }
         }
     }
 
-    fn delete(&mut self, timestamp: i64, subtask: usize, key_group: Option<usize>, key: &K) {
+    fn delete(
+        &mut self,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        key_hash: u64,
+    ) {
         let remove_timestamp = self
             .timers_by_timestamp
             .get_mut(&timestamp)
             .is_some_and(|owners| {
-                let hash = owners.hasher().hash_one((subtask, key_group, key));
                 if let hashbrown::hash_map::RawEntryMut::Occupied(entry) = owners
                     .raw_entry_mut()
-                    .from_hash(hash, |(owner_subtask, owner_key_group, owner_key)| {
+                    .from_hash(key_hash, |(owner_subtask, owner_key_group, owner_key)| {
                         *owner_subtask == subtask
                             && *owner_key_group == key_group
                             && owner_key == key
@@ -313,13 +326,17 @@ where
 }
 
 struct KeyedProcessTimers<K> {
+    // Timestamp buckets clone this builder so one key hash can serve every deadline.
+    owner_hasher: ahash::RandomState,
     event_time: KeyedTimerQueue<K>,
     processing_time: KeyedTimerQueue<K>,
 }
 
 impl<K> Default for KeyedProcessTimers<K> {
     fn default() -> Self {
+        let owner_hasher = ahash::RandomState::new();
         Self {
+            owner_hasher,
             event_time: KeyedTimerQueue::default(),
             processing_time: KeyedTimerQueue::default(),
         }
@@ -327,6 +344,13 @@ impl<K> Default for KeyedProcessTimers<K> {
 }
 
 impl<K> KeyedProcessTimers<K> {
+    fn owner_hash(&self, subtask: usize, key_group: Option<usize>, key: &K) -> u64
+    where
+        K: Hash,
+    {
+        self.owner_hasher.hash_one((subtask, key_group, key))
+    }
+
     fn queue_mut(&mut self, time_domain: KeyedTimeDomain) -> &mut KeyedTimerQueue<K> {
         match time_domain {
             KeyedTimeDomain::EventTime => &mut self.event_time,
@@ -340,6 +364,7 @@ pub struct KeyedTimerService<'a, K> {
     key: &'a K,
     subtask: usize,
     key_group: Option<usize>,
+    cached_key_hash: Option<u64>,
     current_processing_time: i64,
     current_watermark: i64,
     timers: &'a mut KeyedProcessTimers<K>,
@@ -349,6 +374,18 @@ impl<K> KeyedTimerService<'_, K>
 where
     K: Clone + Eq + Hash,
 {
+    fn key_hash(&mut self) -> u64 {
+        if let Some(hash) = self.cached_key_hash {
+            return hash;
+        }
+
+        let hash = self
+            .timers
+            .owner_hash(self.subtask, self.key_group, self.key);
+        self.cached_key_hash = Some(hash);
+        hash
+    }
+
     /// Returns the processing-time clock in milliseconds.
     pub fn current_processing_time(&self) -> i64 {
         self.current_processing_time
@@ -363,32 +400,50 @@ where
     ///
     /// Registration is deduplicated for the same key and timestamp.
     pub fn register_event_time_timer(&mut self, timestamp: i64) {
-        self.timers
-            .event_time
-            .register(timestamp, self.subtask, self.key_group, self.key);
+        let key_hash = self.key_hash();
+        self.timers.event_time.register(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            key_hash,
+            &self.timers.owner_hasher,
+        );
     }
 
     /// Deletes the event-time timer for the current key and timestamp.
     pub fn delete_event_time_timer(&mut self, timestamp: i64) {
+        let key_hash = self.key_hash();
         self.timers
             .event_time
-            .delete(timestamp, self.subtask, self.key_group, self.key);
+            .delete(timestamp, self.subtask, self.key_group, self.key, key_hash);
     }
 
     /// Registers one processing-time timer for the current key.
     ///
     /// Registration is deduplicated for the same key and timestamp.
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
-        self.timers
-            .processing_time
-            .register(timestamp, self.subtask, self.key_group, self.key);
+        let key_hash = self.key_hash();
+        self.timers.processing_time.register(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            key_hash,
+            &self.timers.owner_hasher,
+        );
     }
 
     /// Deletes the processing-time timer for the current key and timestamp.
     pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
-        self.timers
-            .processing_time
-            .delete(timestamp, self.subtask, self.key_group, self.key);
+        let key_hash = self.key_hash();
+        self.timers.processing_time.delete(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            key_hash,
+        );
     }
 }
 
@@ -727,6 +782,7 @@ where
                         key: &key,
                         subtask,
                         key_group,
+                        cached_key_hash: None,
                         current_processing_time: self.current_processing_time,
                         current_watermark: self.current_watermark,
                         timers: &mut self.timers,
@@ -795,6 +851,7 @@ where
                         key: &keyed.key,
                         subtask,
                         key_group,
+                        cached_key_hash: None,
                         current_processing_time: self.current_processing_time,
                         current_watermark: self.current_watermark,
                         timers: &mut self.timers,
