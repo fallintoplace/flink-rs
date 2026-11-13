@@ -33,9 +33,9 @@ use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
 mod environment_sources;
-mod keyed_state;
 mod json_lines_file_sink;
 mod json_lines_file_source;
+mod keyed_state;
 mod timer_index;
 mod trigger_context;
 mod window_timers;
