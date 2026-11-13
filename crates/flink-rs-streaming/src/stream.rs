@@ -794,6 +794,18 @@ where
 }
 
 pub(crate) fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
+    prepare_bounded_source_events(events, true)
+}
+
+pub(crate) fn prepare_bounded_source_for_iterator(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
+    // The iterator runtime emits the terminal MAX watermark when it is drained.
+    prepare_bounded_source_events(events, false)
+}
+
+fn prepare_bounded_source_events(
+    events: Vec<RuntimeEvent>,
+    emit_final_watermark: bool,
+) -> Vec<RuntimeEvent> {
     let mut status = WatermarkStatus::Active;
     let mut output = Vec::with_capacity(events.len() + 2);
     for event in events {
@@ -821,7 +833,9 @@ pub(crate) fn finish_bounded_source(events: Vec<RuntimeEvent>) -> Vec<RuntimeEve
     if status.is_idle() {
         output.push(RuntimeEvent::WatermarkStatus(WatermarkStatus::Active));
     }
-    output.push(RuntimeEvent::Watermark(Watermark::MAX));
+    if emit_final_watermark {
+        output.push(RuntimeEvent::Watermark(Watermark::MAX));
+    }
     output
 }
 
