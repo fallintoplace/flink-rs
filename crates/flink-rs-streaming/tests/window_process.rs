@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, OperatorStage, StreamElement,
-    StreamNodeKind, StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
-    TumblingProcessingTimeWindows, Watermark, Window, WindowTrigger,
+    EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, OperatorStage, PollingSource,
+    PollingSourcePoll, RichWindowProcessFunction, StreamElement, StreamNodeKind, StreamRecord,
+    TriggerContext, TriggerResult, TumblingEventTimeWindows, TumblingProcessingTimeWindows,
+    Watermark, Window, WindowContents, WindowProcessContext, WindowTrigger,
 };
 
 struct Reading {
@@ -320,4 +323,194 @@ fn window_process_can_emit_no_values() {
     environment.execute().unwrap();
 
     assert!(collected.values().unwrap().is_empty());
+}
+
+struct StatefulRichWindowProcess {
+    calls: usize,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, (char, usize, i32, i64)>
+    for StatefulRichWindowProcess
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("open");
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        key: &char,
+        context: WindowProcessContext<'_, W>,
+        contents: WindowContents<'_, (char, i32)>,
+    ) -> Result<Vec<(char, usize, i32, i64)>, String> {
+        self.calls += 1;
+        self.events.lock().unwrap().push("process");
+        let total = contents.map(|(_, value)| *value).sum();
+        Ok(vec![(
+            *key,
+            self.calls,
+            total,
+            context.window().max_timestamp(),
+        )])
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("close");
+        Ok(())
+    }
+}
+
+#[test]
+fn rich_window_process_has_fresh_state_and_lifecycle_per_execution() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let function_events = Arc::clone(&events);
+    let function_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp(('x', 2), 1),
+            StreamRecord::with_timestamp(('x', 3), 2),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FireOnElement)
+        .unwrap()
+        .process_rich(move || {
+            function_factory_calls.fetch_add(1, Ordering::SeqCst);
+            StatefulRichWindowProcess {
+                calls: 0,
+                events: Arc::clone(&function_events),
+            }
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1, 2, 9), 9),
+            StreamRecord::with_timestamp(('x', 2, 5, 9), 9),
+        ]
+    );
+
+    environment.execute().unwrap();
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 1, 2, 9), 9),
+            StreamRecord::with_timestamp(('x', 2, 5, 9), 9),
+        ]
+    );
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open", "process", "process", "close", "open", "process", "process", "close",
+        ]
+    );
+}
+
+struct OneWindowRecordSource {
+    sent: bool,
+}
+
+impl PollingSource<(char, i32)> for OneWindowRecordSource {
+    fn poll_next(
+        &mut self,
+        _max_wait: Option<Duration>,
+    ) -> Result<PollingSourcePoll<(char, i32)>, String> {
+        if self.sent {
+            Ok(PollingSourcePoll::Finished)
+        } else {
+            self.sent = true;
+            Ok(PollingSourcePoll::Event(StreamElement::Record(
+                StreamRecord::with_timestamp(('x', 4), 1),
+            )))
+        }
+    }
+}
+
+#[test]
+fn rich_window_process_runs_its_lifecycle_in_polling_graphs() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let function_events = Arc::clone(&events);
+    let collected = environment
+        .from_polling_source(|| OneWindowRecordSource { sent: false })
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FireOnElement)
+        .unwrap()
+        .process_rich(move || StatefulRichWindowProcess {
+            calls: 0,
+            events: Arc::clone(&function_events),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('x', 1, 4, 9), 9)]
+    );
+    assert_eq!(*events.lock().unwrap(), vec!["open", "process", "close"]);
+}
+
+struct FailingRichWindowProcess {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32> for FailingRichWindowProcess {
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("open");
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        _key: &char,
+        _context: WindowProcessContext<'_, W>,
+        _contents: WindowContents<'_, (char, i32)>,
+    ) -> Result<Vec<i32>, String> {
+        self.events.lock().unwrap().push("process");
+        Err("rich window timer failed".to_owned())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("close");
+        Ok(())
+    }
+}
+
+#[test]
+fn rich_window_process_closes_after_a_timer_callback_fails() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let function_events = Arc::clone(&events);
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .process_rich(move || FailingRichWindowProcess {
+            events: Arc::clone(&function_events),
+        });
+    let process_node = processed.node_id();
+    processed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == process_node && message == "rich window timer failed"
+    ));
+    assert_eq!(*events.lock().unwrap(), vec!["open", "process", "close"]);
 }
