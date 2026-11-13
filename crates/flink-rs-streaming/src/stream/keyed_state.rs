@@ -1539,7 +1539,7 @@ where
                 break;
             };
 
-            for (subtask, key_group, key) in owners {
+            for ((subtask, key_group, key), ()) in owners {
                 let state_key = (subtask, key_group, key.clone());
                 let state = self.states.entry(state_key).or_default();
                 let mut context = KeyedProcessContext {
