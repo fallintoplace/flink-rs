@@ -2930,6 +2930,200 @@ where
         self.extremum_by(selector, first, true)
     }
 
+    /// Emits a rolling minimum for one selected field, independently per key.
+    ///
+    /// `selector` reads the comparable field. `update` rebuilds the previous
+    /// aggregate with the selected minimum, keeping its other fields. The
+    /// first record for each key is emitted unchanged. On ties, the current
+    /// selected value is passed to `update`.
+    pub fn min_field<Order, Selector, Update>(
+        &self,
+        selector: Selector,
+        update: Update,
+    ) -> DataStream<T>
+    where
+        Order: Ord,
+        Selector: Fn(&T) -> Order + Send + Sync + 'static,
+        Update: Fn(&T, Order) -> T + Send + Sync + 'static,
+    {
+        self.extremum_field_by(
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            move |previous, selected| Ok::<T, Infallible>(update(previous, selected)),
+            false,
+        )
+    }
+
+    /// Emits a rolling maximum for one selected field, independently per key.
+    ///
+    /// `selector` reads the comparable field. `update` rebuilds the previous
+    /// aggregate with the selected maximum, keeping its other fields. The
+    /// first record for each key is emitted unchanged. On ties, the current
+    /// selected value is passed to `update`.
+    pub fn max_field<Order, Selector, Update>(
+        &self,
+        selector: Selector,
+        update: Update,
+    ) -> DataStream<T>
+    where
+        Order: Ord,
+        Selector: Fn(&T) -> Order + Send + Sync + 'static,
+        Update: Fn(&T, Order) -> T + Send + Sync + 'static,
+    {
+        self.extremum_field_by(
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            move |previous, selected| Ok::<T, Infallible>(update(previous, selected)),
+            true,
+        )
+    }
+
+    /// Fallibly emits a rolling minimum for one selected field, independently per key.
+    ///
+    /// `selector` reads the comparable field. `update` rebuilds the previous
+    /// aggregate with the selected minimum, keeping its other fields. The
+    /// first record for each key is emitted unchanged. Selector and updater
+    /// errors include the input record index. On ties, the current selected
+    /// value is passed to `update`.
+    pub fn try_min_field<Order, Selector, Update, SelectorError, UpdateError>(
+        &self,
+        selector: Selector,
+        update: Update,
+    ) -> DataStream<T>
+    where
+        Order: Ord,
+        Selector: Fn(&T) -> Result<Order, SelectorError> + Send + Sync + 'static,
+        Update: Fn(&T, Order) -> Result<T, UpdateError> + Send + Sync + 'static,
+        SelectorError: fmt::Display,
+        UpdateError: fmt::Display,
+    {
+        self.extremum_field_by(selector, update, false)
+    }
+
+    /// Fallibly emits a rolling maximum for one selected field, independently per key.
+    ///
+    /// `selector` reads the comparable field. `update` rebuilds the previous
+    /// aggregate with the selected maximum, keeping its other fields. The
+    /// first record for each key is emitted unchanged. Selector and updater
+    /// errors include the input record index. On ties, the current selected
+    /// value is passed to `update`.
+    pub fn try_max_field<Order, Selector, Update, SelectorError, UpdateError>(
+        &self,
+        selector: Selector,
+        update: Update,
+    ) -> DataStream<T>
+    where
+        Order: Ord,
+        Selector: Fn(&T) -> Result<Order, SelectorError> + Send + Sync + 'static,
+        Update: Fn(&T, Order) -> Result<T, UpdateError> + Send + Sync + 'static,
+        SelectorError: fmt::Display,
+        UpdateError: fmt::Display,
+    {
+        self.extremum_field_by(selector, update, true)
+    }
+
+    fn extremum_field_by<Order, Selector, Update, SelectorError, UpdateError>(
+        &self,
+        selector: Selector,
+        update: Update,
+        maximum: bool,
+    ) -> DataStream<T>
+    where
+        Order: Ord,
+        Selector: Fn(&T) -> Result<Order, SelectorError> + Send + Sync + 'static,
+        Update: Fn(&T, Order) -> Result<T, UpdateError> + Send + Sync + 'static,
+        SelectorError: fmt::Display,
+        UpdateError: fmt::Display,
+    {
+        let selector = Arc::new(selector);
+        let update = Arc::new(update);
+        let reduce: IncrementalFactoryFn = Arc::new(move || {
+            let selector = Arc::clone(&selector);
+            let update = Arc::clone(&update);
+            let mut state = HashMap::<(usize, Option<usize>, K), Arc<T>>::new();
+            let mut record_index = 0usize;
+            let process = move |command: IncrementalCommand<'_>| {
+                let mut output = Vec::new();
+                if let IncrementalCommand::Event(event) = command {
+                    match event {
+                        RuntimeEvent::Record(record) => {
+                            let keyed = record
+                                .value
+                                .as_ref()
+                                .downcast_ref::<KeyedValue<K, T>>()
+                                .ok_or_else(|| BatchError {
+                                    record_index: Some(record_index),
+                                    message: "runtime value does not match keyed stream type"
+                                        .to_owned(),
+                                })?;
+                            let current_order =
+                                selector(keyed.value.as_ref()).map_err(|error| BatchError {
+                                    record_index: Some(record_index),
+                                    message: error.to_string(),
+                                })?;
+                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                            let aggregate = match state.entry(state_key) {
+                                Entry::Vacant(entry) => {
+                                    let aggregate = Arc::clone(&keyed.value);
+                                    entry.insert(Arc::clone(&aggregate));
+                                    aggregate
+                                }
+                                Entry::Occupied(mut entry) => {
+                                    let previous_order =
+                                        selector(entry.get().as_ref()).map_err(|error| {
+                                            BatchError {
+                                                record_index: Some(record_index),
+                                                message: error.to_string(),
+                                            }
+                                        })?;
+                                    let current_is_extreme = if maximum {
+                                        previous_order <= current_order
+                                    } else {
+                                        previous_order >= current_order
+                                    };
+                                    let selected = if current_is_extreme {
+                                        current_order
+                                    } else {
+                                        previous_order
+                                    };
+                                    let aggregate =
+                                        Arc::new(update(entry.get().as_ref(), selected).map_err(
+                                            |error| BatchError {
+                                                record_index: Some(record_index),
+                                                message: error.to_string(),
+                                            },
+                                        )?);
+                                    entry.insert(Arc::clone(&aggregate));
+                                    aggregate
+                                }
+                            };
+                            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                                aggregate,
+                                record.timestamp,
+                            )));
+                            record_index += 1;
+                        }
+                        event => output.push(event.clone()),
+                    }
+                }
+                Ok(IncrementalOutput {
+                    output: OperatorOutput::main(output),
+                    current_processing_time: i64::MIN,
+                    next_processing_time_timer: None,
+                })
+            };
+            Box::new(ClosureIncrementalOperator::new(process))
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_reduce::<KeyedValue<K, T>, T>(
+                self.stream.node_id,
+                type_name::<KeyedValue<K, T>>(),
+                reduce,
+            );
+        self.stream.stream_for_node(node_id)
+    }
+
     fn extremum_by<F, Order, E>(&self, selector: F, first: bool, maximum: bool) -> DataStream<T>
     where
         Order: Ord + Send + 'static,
