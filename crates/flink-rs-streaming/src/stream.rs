@@ -4,7 +4,7 @@
 use std::any::{Any, type_name};
 use std::cmp::Reverse;
 use std::collections::hash_map::{Entry, RandomState};
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -32,6 +32,7 @@ use crate::partitioning::KeyGroupPartitioning;
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
+mod count_window;
 mod environment_sources;
 mod timer_index;
 mod trigger_context;
@@ -39,6 +40,8 @@ mod window_timers;
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
+
+pub use self::count_window::{CountWindowConfigurationError, CountWindowedStream};
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 type WindowExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
