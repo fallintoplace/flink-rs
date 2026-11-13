@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Add execution-local keyed value state to process functions.
+//! Provide execution-local keyed state and timers to process functions.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -12,7 +12,7 @@ use crate::graph::{
     BatchError, IncrementalOperator, IncrementalOutput, RuntimeEvent, RuntimeRecord,
 };
 
-use super::{KeyedValue, rich_input, rich_output};
+use super::{KeyedValue, rich_input};
 
 /// Names one typed value held for each key by a [`KeyedProcessFunction`].
 ///
@@ -222,6 +222,375 @@ impl fmt::Display for KeyedStateError {
 
 impl std::error::Error for KeyedStateError {}
 
+/// Identifies the clock that caused a keyed process timer to fire.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum KeyedTimeDomain {
+    /// A timer fired after the current watermark reached its timestamp.
+    EventTime,
+    /// A timer fired after the processing-time clock reached its timestamp.
+    ProcessingTime,
+}
+
+type KeyedTimerOwner<K> = (usize, Option<usize>, K);
+type KeyedTimerOwnerMap<K> = hashbrown::HashMap<KeyedTimerOwner<K>, (), ahash::RandomState>;
+
+/// Keeps common single-key deadlines inline and allocates a map only when shared.
+enum KeyedTimerOwners<K> {
+    /// Temporary state used while promoting or demoting the representation.
+    Empty,
+    Single(KeyedTimerOwner<K>),
+    Multiple(KeyedTimerOwnerMap<K>),
+}
+
+impl<K> KeyedTimerOwners<K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn register(
+        &mut self,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
+    ) {
+        match self {
+            Self::Empty => *self = Self::Single((subtask, key_group, key.clone())),
+            Self::Single((owner_subtask, owner_key_group, owner_key)) => {
+                if *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key {
+                    return;
+                }
+
+                let previous = match std::mem::replace(self, Self::Empty) {
+                    Self::Single(owner) => owner,
+                    Self::Empty | Self::Multiple(_) => unreachable!("timer owner changed"),
+                };
+                let mut owners =
+                    KeyedTimerOwnerMap::with_capacity_and_hasher(2, owner_hasher.clone());
+                owners.insert(previous, ());
+                let key_hash = *cached_key_hash
+                    .get_or_insert_with(|| owner_hasher.hash_one((subtask, key_group, key)));
+                match owners.raw_entry_mut().from_hash(
+                    key_hash,
+                    |(owner_subtask, owner_key_group, owner_key)| {
+                        *owner_subtask == subtask
+                            && *owner_key_group == key_group
+                            && owner_key == key
+                    },
+                ) {
+                    hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
+                    hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+                        entry.insert_hashed_nocheck(
+                            key_hash,
+                            (subtask, key_group, key.clone()),
+                            (),
+                        );
+                    }
+                }
+                *self = Self::Multiple(owners);
+            }
+            Self::Multiple(owners) => {
+                let key_hash = *cached_key_hash
+                    .get_or_insert_with(|| owner_hasher.hash_one((subtask, key_group, key)));
+                match owners.raw_entry_mut().from_hash(
+                    key_hash,
+                    |(owner_subtask, owner_key_group, owner_key)| {
+                        *owner_subtask == subtask
+                            && *owner_key_group == key_group
+                            && owner_key == key
+                    },
+                ) {
+                    hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
+                    hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+                        entry.insert_hashed_nocheck(
+                            key_hash,
+                            (subtask, key_group, key.clone()),
+                            (),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whether removing this owner leaves the deadline empty.
+    fn delete(
+        &mut self,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
+    ) -> bool {
+        if let Self::Single((owner_subtask, owner_key_group, owner_key)) = self {
+            if *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key {
+                *self = Self::Empty;
+                return true;
+            }
+            return false;
+        }
+
+        let owners = match self {
+            Self::Multiple(owners) => owners,
+            Self::Empty => return true,
+            Self::Single(_) => unreachable!("single owner handled above"),
+        };
+        let key_hash = *cached_key_hash
+            .get_or_insert_with(|| owner_hasher.hash_one((subtask, key_group, key)));
+        let removed = if let hashbrown::hash_map::RawEntryMut::Occupied(entry) = owners
+            .raw_entry_mut()
+            .from_hash(key_hash, |(owner_subtask, owner_key_group, owner_key)| {
+                *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key
+            }) {
+            entry.remove_entry();
+            true
+        } else {
+            false
+        };
+        if !removed {
+            return false;
+        }
+
+        match owners.len() {
+            0 => {
+                *self = Self::Empty;
+                true
+            }
+            1 => {
+                let remaining = match std::mem::replace(self, Self::Empty) {
+                    Self::Multiple(owners) => {
+                        owners
+                            .into_iter()
+                            .next()
+                            .expect("one timer owner remains")
+                            .0
+                    }
+                    Self::Empty | Self::Single(_) => unreachable!("timer owners changed"),
+                };
+                *self = Self::Single(remaining);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+enum KeyedTimerOwnerIntoIter<K> {
+    Empty,
+    Single(std::iter::Once<KeyedTimerOwner<K>>),
+    Multiple(hashbrown::hash_map::IntoIter<KeyedTimerOwner<K>, ()>),
+}
+
+impl<K> Iterator for KeyedTimerOwnerIntoIter<K> {
+    type Item = KeyedTimerOwner<K>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(owners) => owners.next(),
+            Self::Multiple(owners) => owners.next().map(|(owner, ())| owner),
+        }
+    }
+}
+
+impl<K> IntoIterator for KeyedTimerOwners<K> {
+    type Item = KeyedTimerOwner<K>;
+    type IntoIter = KeyedTimerOwnerIntoIter<K>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => KeyedTimerOwnerIntoIter::Empty,
+            Self::Single(owner) => KeyedTimerOwnerIntoIter::Single(std::iter::once(owner)),
+            Self::Multiple(owners) => KeyedTimerOwnerIntoIter::Multiple(owners.into_iter()),
+        }
+    }
+}
+
+struct KeyedTimerQueue<K> {
+    timers_by_timestamp: BTreeMap<i64, KeyedTimerOwners<K>>,
+}
+
+impl<K> Default for KeyedTimerQueue<K> {
+    fn default() -> Self {
+        Self {
+            timers_by_timestamp: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K> KeyedTimerQueue<K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn register(
+        &mut self,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
+    ) {
+        match self.timers_by_timestamp.entry(timestamp) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(KeyedTimerOwners::Single((subtask, key_group, key.clone())));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry
+                    .get_mut()
+                    .register(subtask, key_group, key, cached_key_hash, owner_hasher);
+            }
+        }
+    }
+
+    fn delete(
+        &mut self,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
+    ) {
+        let remove_timestamp = self
+            .timers_by_timestamp
+            .get_mut(&timestamp)
+            .is_some_and(|owners| {
+                owners.delete(subtask, key_group, key, cached_key_hash, owner_hasher)
+            });
+        if remove_timestamp {
+            self.timers_by_timestamp.remove(&timestamp);
+        }
+    }
+
+    fn pop_due(&mut self, due_through: i64) -> Option<(i64, KeyedTimerOwners<K>)> {
+        if self
+            .timers_by_timestamp
+            .first_key_value()
+            .is_none_or(|(timestamp, _)| *timestamp > due_through)
+        {
+            return None;
+        }
+
+        self.timers_by_timestamp.pop_first()
+    }
+
+    fn next_timestamp(&self) -> Option<i64> {
+        self.timers_by_timestamp
+            .first_key_value()
+            .map(|(timestamp, _)| *timestamp)
+    }
+}
+
+struct KeyedProcessTimers<K> {
+    // Timestamp buckets clone this builder so one key hash can serve every deadline.
+    owner_hasher: ahash::RandomState,
+    event_time: KeyedTimerQueue<K>,
+    processing_time: KeyedTimerQueue<K>,
+}
+
+impl<K> Default for KeyedProcessTimers<K> {
+    fn default() -> Self {
+        let owner_hasher = ahash::RandomState::new();
+        Self {
+            owner_hasher,
+            event_time: KeyedTimerQueue::default(),
+            processing_time: KeyedTimerQueue::default(),
+        }
+    }
+}
+
+impl<K> KeyedProcessTimers<K> {
+    fn queue_mut(&mut self, time_domain: KeyedTimeDomain) -> &mut KeyedTimerQueue<K> {
+        match time_domain {
+            KeyedTimeDomain::EventTime => &mut self.event_time,
+            KeyedTimeDomain::ProcessingTime => &mut self.processing_time,
+        }
+    }
+}
+
+/// Registers and cancels timers for the key currently being processed.
+pub struct KeyedTimerService<'a, K> {
+    key: &'a K,
+    subtask: usize,
+    key_group: Option<usize>,
+    cached_key_hash: Option<u64>,
+    current_processing_time: i64,
+    current_watermark: i64,
+    timers: &'a mut KeyedProcessTimers<K>,
+}
+
+impl<K> KeyedTimerService<'_, K>
+where
+    K: Clone + Eq + Hash,
+{
+    /// Returns the processing-time clock in milliseconds.
+    pub fn current_processing_time(&self) -> i64 {
+        self.current_processing_time
+    }
+
+    /// Returns the latest event-time watermark in milliseconds.
+    pub fn current_watermark(&self) -> i64 {
+        self.current_watermark
+    }
+
+    /// Registers one event-time timer for the current key.
+    ///
+    /// Registration is deduplicated for the same key and timestamp.
+    pub fn register_event_time_timer(&mut self, timestamp: i64) {
+        let cached_key_hash = &mut self.cached_key_hash;
+        self.timers.event_time.register(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            cached_key_hash,
+            &self.timers.owner_hasher,
+        );
+    }
+
+    /// Deletes the event-time timer for the current key and timestamp.
+    pub fn delete_event_time_timer(&mut self, timestamp: i64) {
+        let cached_key_hash = &mut self.cached_key_hash;
+        self.timers.event_time.delete(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            cached_key_hash,
+            &self.timers.owner_hasher,
+        );
+    }
+
+    /// Registers one processing-time timer for the current key.
+    ///
+    /// Registration is deduplicated for the same key and timestamp.
+    pub fn register_processing_time_timer(&mut self, timestamp: i64) {
+        let cached_key_hash = &mut self.cached_key_hash;
+        self.timers.processing_time.register(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            cached_key_hash,
+            &self.timers.owner_hasher,
+        );
+    }
+
+    /// Deletes the processing-time timer for the current key and timestamp.
+    pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
+        let cached_key_hash = &mut self.cached_key_hash;
+        self.timers.processing_time.delete(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            cached_key_hash,
+            &self.timers.owner_hasher,
+        );
+    }
+}
+
 #[derive(Default)]
 struct KeyedStateStore {
     values: HashMap<String, Box<dyn Any + Send + Sync>>,
@@ -339,23 +708,72 @@ impl KeyedStateStore {
     }
 }
 
+type KeyedProcessStateMap<K> =
+    hashbrown::HashMap<(usize, Option<usize>, K), KeyedStateStore, ahash::RandomState>;
+
+fn new_keyed_process_state_map<K>() -> KeyedProcessStateMap<K> {
+    hashbrown::HashMap::with_hasher(ahash::RandomState::new())
+}
+
+fn keyed_process_state_get_or_insert_with<'a, K>(
+    states: &'a mut KeyedProcessStateMap<K>,
+    subtask: usize,
+    key_group: Option<usize>,
+    key: &K,
+) -> &'a mut KeyedStateStore
+where
+    K: Clone + Eq + Hash,
+{
+    let hash = states.hasher().hash_one((&subtask, &key_group, key));
+    match states.raw_entry_mut().from_hash(
+        hash,
+        |(candidate_subtask, candidate_group, candidate_key)| {
+            candidate_subtask == &subtask && candidate_group == &key_group && candidate_key == key
+        },
+    ) {
+        hashbrown::hash_map::RawEntryMut::Occupied(entry) => entry.into_mut(),
+        hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+            // State owns the key, so clone it only when this namespace is new.
+            entry
+                .insert_hashed_nocheck(
+                    hash,
+                    (subtask, key_group, key.clone()),
+                    KeyedStateStore::default(),
+                )
+                .1
+        }
+    }
+}
+
 /// Context provided while a keyed process function handles one record.
 pub struct KeyedProcessContext<'a, K> {
     key: &'a K,
     timestamp: Option<i64>,
+    time_domain: Option<KeyedTimeDomain>,
     state: &'a mut KeyedStateStore,
     schema: &'a mut KeyedStateSchema,
+    timer_service: KeyedTimerService<'a, K>,
 }
 
-impl<K> KeyedProcessContext<'_, K> {
-    /// Returns the key for the record being processed.
+impl<'ctx, K> KeyedProcessContext<'ctx, K> {
+    /// Returns the key for the record or timer currently being processed.
     pub fn current_key(&self) -> &K {
         self.key
     }
 
-    /// Returns the record's optional event-time timestamp in milliseconds.
+    /// Returns the record timestamp, or the firing timer timestamp.
     pub fn timestamp(&self) -> Option<i64> {
         self.timestamp
+    }
+
+    /// Returns the timer's clock domain from `on_timer`, or `None` for records.
+    pub fn time_domain(&self) -> Option<KeyedTimeDomain> {
+        self.time_domain
+    }
+
+    /// Returns the timer service for the current key.
+    pub fn timer_service(&mut self) -> &mut KeyedTimerService<'ctx, K> {
+        &mut self.timer_service
     }
 
     /// Returns a handle to the current key's named value state.
@@ -396,11 +814,10 @@ impl<K> KeyedProcessContext<'_, K> {
     }
 }
 
-/// Processes keyed records with zero or more outputs and per-key value, list, or map state.
+/// Processes keyed records with per-key state and event-time or processing-time timers.
 ///
 /// A fresh function and state store are created for each local execution.
 /// State is held in memory and is not serialized or included in checkpoints.
-/// Timer callbacks and side-output collection are not part of this first API.
 pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
     /// Prepares this function before it receives records in one execution.
     fn open(&mut self) -> Result<(), String> {
@@ -414,6 +831,19 @@ pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
         context: &mut KeyedProcessContext<'_, K>,
     ) -> Result<Vec<U>, String>;
 
+    /// Handles a registered timer and returns zero or more output values.
+    ///
+    /// The default implementation ignores timers. Event-time outputs receive
+    /// the timer timestamp; processing-time outputs have no event timestamp.
+    /// The context identifies the key and time domain in either case.
+    fn on_timer(
+        &mut self,
+        _timestamp: i64,
+        _context: &mut KeyedProcessContext<'_, K>,
+    ) -> Result<Vec<U>, String> {
+        Ok(Vec::new())
+    }
+
     /// Releases resources after processing, including when processing fails.
     fn close(&mut self) -> Result<(), String> {
         Ok(())
@@ -422,21 +852,104 @@ pub trait KeyedProcessFunction<K, T, U>: Send + 'static {
 
 pub(super) struct KeyedProcessOperator<K, T, U, F> {
     function: F,
-    states: HashMap<(usize, Option<usize>, K), KeyedStateStore>,
+    states: KeyedProcessStateMap<K>,
     state_schema: KeyedStateSchema,
+    timers: KeyedProcessTimers<K>,
+    processing_time: Arc<dyn Fn() -> i64 + Send + Sync>,
+    current_processing_time: i64,
+    current_watermark: i64,
     record_index: usize,
     _types: PhantomData<fn(&T) -> U>,
 }
 
 impl<K, T, U, F> KeyedProcessOperator<K, T, U, F> {
-    pub(super) fn new(function: F) -> Self {
+    pub(super) fn new(function: F, processing_time: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         Self {
             function,
-            states: HashMap::new(),
+            states: new_keyed_process_state_map(),
             state_schema: KeyedStateSchema::default(),
+            timers: KeyedProcessTimers::default(),
+            processing_time,
+            current_processing_time: i64::MIN,
+            current_watermark: i64::MIN,
             record_index: 0,
             _types: PhantomData,
         }
+    }
+}
+
+impl<K, T, U, F> KeyedProcessOperator<K, T, U, F>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: KeyedProcessFunction<K, T, U>,
+{
+    fn incremental_output(&self, events: Vec<RuntimeEvent>) -> IncrementalOutput {
+        IncrementalOutput {
+            output: crate::graph::OperatorOutput::main(events),
+            current_processing_time: self.current_processing_time,
+            next_processing_time_timer: self.timers.processing_time.next_timestamp(),
+        }
+    }
+
+    fn advance_processing_time(&mut self) {
+        self.current_processing_time = self.current_processing_time.max((self.processing_time)());
+    }
+
+    fn fire_due_timers(
+        &mut self,
+        time_domain: KeyedTimeDomain,
+        due_through: i64,
+        output: &mut Vec<RuntimeEvent>,
+    ) -> Result<(), BatchError> {
+        loop {
+            let due = self.timers.queue_mut(time_domain).pop_due(due_through);
+            let Some((timestamp, owners)) = due else {
+                break;
+            };
+
+            for (subtask, key_group, key) in owners {
+                let state = keyed_process_state_get_or_insert_with(
+                    &mut self.states,
+                    subtask,
+                    key_group,
+                    &key,
+                );
+                let mut context = KeyedProcessContext {
+                    key: &key,
+                    timestamp: Some(timestamp),
+                    time_domain: Some(time_domain),
+                    state,
+                    schema: &mut self.state_schema,
+                    timer_service: KeyedTimerService {
+                        key: &key,
+                        subtask,
+                        key_group,
+                        cached_key_hash: None,
+                        current_processing_time: self.current_processing_time,
+                        current_watermark: self.current_watermark,
+                        timers: &mut self.timers,
+                    },
+                };
+                let values =
+                    self.function
+                        .on_timer(timestamp, &mut context)
+                        .map_err(|message| BatchError {
+                            record_index: None,
+                            message,
+                        })?;
+                let output_timestamp = match time_domain {
+                    KeyedTimeDomain::EventTime => Some(timestamp),
+                    KeyedTimeDomain::ProcessingTime => None,
+                };
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), output_timestamp))
+                }));
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -452,17 +965,41 @@ where
     }
 
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
-        let output = match event {
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+        )?;
+
+        match event {
             RuntimeEvent::Record(record) => {
                 let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
-                let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
-                let states = self.states.entry(state_key).or_default();
+                let subtask = keyed.subtask;
+                let key_group = keyed.key_group;
+                let states = keyed_process_state_get_or_insert_with(
+                    &mut self.states,
+                    subtask,
+                    key_group,
+                    &keyed.key,
+                );
                 let state_schema = &mut self.state_schema;
                 let mut context = KeyedProcessContext {
                     key: &keyed.key,
                     timestamp: record.timestamp,
+                    time_domain: None,
                     state: states,
                     schema: state_schema,
+                    timer_service: KeyedTimerService {
+                        key: &keyed.key,
+                        subtask,
+                        key_group,
+                        cached_key_hash: None,
+                        current_processing_time: self.current_processing_time,
+                        current_watermark: self.current_watermark,
+                        timers: &mut self.timers,
+                    },
                 };
                 let values = self
                     .function
@@ -472,24 +1009,49 @@ where
                         message,
                     })?;
                 self.record_index += 1;
-                values
-                    .into_iter()
-                    .map(|value| {
-                        RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
-                    })
-                    .collect()
+                output.extend(values.into_iter().map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+                }));
+
+                self.fire_due_timers(
+                    KeyedTimeDomain::ProcessingTime,
+                    self.current_processing_time,
+                    &mut output,
+                )?;
+                self.fire_due_timers(
+                    KeyedTimeDomain::EventTime,
+                    self.current_watermark,
+                    &mut output,
+                )?;
             }
-            event => vec![event.clone()],
-        };
-        Ok(rich_output(output))
+            RuntimeEvent::Watermark(watermark) => {
+                self.current_watermark = self.current_watermark.max(watermark.timestamp());
+                self.fire_due_timers(
+                    KeyedTimeDomain::EventTime,
+                    self.current_watermark,
+                    &mut output,
+                )?;
+                output.push(event.clone());
+            }
+            event => output.push(event.clone()),
+        }
+
+        Ok(self.incremental_output(output))
     }
 
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
-        Ok(rich_output(Vec::new()))
+        self.advance_processing_time();
+        let mut output = Vec::new();
+        self.fire_due_timers(
+            KeyedTimeDomain::ProcessingTime,
+            self.current_processing_time,
+            &mut output,
+        )?;
+        Ok(self.incremental_output(output))
     }
 
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
-        Ok(rich_output(Vec::new()))
+        self.on_processing_time()
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -497,10 +1059,119 @@ where
     }
 
     fn current_processing_time(&self) -> i64 {
-        i64::MIN
+        self.current_processing_time
     }
 
     fn next_processing_time_timer(&self) -> Option<i64> {
-        None
+        self.timers.processing_time.next_timestamp()
+    }
+}
+
+#[cfg(test)]
+mod keyed_timer_owner_tests {
+    use super::{KeyedTimerOwners, KeyedTimerQueue};
+    use std::hash::Hash;
+
+    fn register<K>(
+        queue: &mut KeyedTimerQueue<K>,
+        owner_hasher: &ahash::RandomState,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+    ) where
+        K: Clone + Eq + Hash,
+    {
+        let mut cached_key_hash = None;
+        queue.register(
+            timestamp,
+            subtask,
+            key_group,
+            key,
+            &mut cached_key_hash,
+            owner_hasher,
+        );
+    }
+
+    fn delete<K>(
+        queue: &mut KeyedTimerQueue<K>,
+        owner_hasher: &ahash::RandomState,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+    ) where
+        K: Clone + Eq + Hash,
+    {
+        let mut cached_key_hash = None;
+        queue.delete(
+            timestamp,
+            subtask,
+            key_group,
+            key,
+            &mut cached_key_hash,
+            owner_hasher,
+        );
+    }
+
+    #[test]
+    fn one_owner_deadline_stays_inline_and_deduplicates() {
+        let owner_hasher = ahash::RandomState::new();
+        let mut queue = KeyedTimerQueue::default();
+
+        let alpha = "alpha".to_owned();
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+
+        assert!(matches!(
+            queue.timers_by_timestamp.get(&10),
+            Some(KeyedTimerOwners::Single((0, Some(1), key))) if key == "alpha"
+        ));
+        assert_eq!(queue.next_timestamp(), Some(10));
+    }
+
+    #[test]
+    fn shared_deadline_promotes_then_returns_inline_after_delete() {
+        let owner_hasher = ahash::RandomState::new();
+        let mut queue = KeyedTimerQueue::default();
+        let alpha = "alpha".to_owned();
+        let beta = "beta".to_owned();
+
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        register(&mut queue, &owner_hasher, 10, 1, Some(2), &beta);
+        register(&mut queue, &owner_hasher, 10, 1, Some(2), &beta);
+        assert!(matches!(
+            queue.timers_by_timestamp.get(&10),
+            Some(KeyedTimerOwners::Multiple(owners)) if owners.len() == 2
+        ));
+
+        delete(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        assert!(matches!(
+            queue.timers_by_timestamp.get(&10),
+            Some(KeyedTimerOwners::Single((1, Some(2), key))) if key == "beta"
+        ));
+
+        let (_, owners) = queue.pop_due(10).expect("the deadline is due");
+        assert_eq!(
+            owners.into_iter().collect::<Vec<_>>(),
+            vec![(1, Some(2), beta)]
+        );
+        assert_eq!(queue.next_timestamp(), None);
+    }
+
+    #[test]
+    fn deleting_the_last_shared_deadline_owner_removes_the_deadline() {
+        let owner_hasher = ahash::RandomState::new();
+        let mut queue = KeyedTimerQueue::default();
+        let alpha = "alpha".to_owned();
+        let beta = "beta".to_owned();
+
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        register(&mut queue, &owner_hasher, 10, 1, Some(1), &beta);
+
+        delete(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        delete(&mut queue, &owner_hasher, 10, 1, Some(1), &beta);
+
+        assert_eq!(queue.next_timestamp(), None);
     }
 }
