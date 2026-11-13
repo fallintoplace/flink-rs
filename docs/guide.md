@@ -22,6 +22,30 @@ and `close` hooks wrap processing in bounded and polling pipelines. Rich
 bounded sources provide a `SourceContext` for records, timestamps, watermarks,
 and control events.
 
+## Lazy iterator sources
+
+Use `ExecutionEnvironment::from_iter_source` when each execution should create
+values on demand. The source factory returns a fresh iterator each time the
+environment runs. Values have no event-time timestamp, and the source emits a
+final `MAX` watermark when it finishes. Use `from_record_source` when each
+value needs a timestamp.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let values = environment
+        .from_iter_source(|| 0..4)
+        .map(|value| value * 2)
+        .collect();
+
+    environment.execute()?;
+    assert_eq!(values.values()?, vec![0, 2, 4, 6]);
+    Ok(())
+}
+```
+
 ## JSON Lines files
 
 `ExecutionEnvironment::from_json_lines_file` reads a local JSON Lines file and

@@ -37,6 +37,28 @@ impl ExecutionEnvironment {
         self.add_collection_source(records)
     }
 
+    /// Creates a bounded source from a factory that returns a fresh value iterator per execution.
+    ///
+    /// Values are pulled as the local executor requests them. Records have no
+    /// event-time timestamp, and the source emits a final `MAX` watermark when
+    /// the iterator is exhausted.
+    pub fn from_iter_source<T, I, F>(&self, source_factory: F) -> DataStream<T>
+    where
+        T: Send + Sync + 'static,
+        I: IntoIterator<Item = T> + 'static,
+        I::IntoIter: Send + 'static,
+        F: Fn() -> I + Send + Sync + 'static,
+    {
+        let source: IteratorSourceFn = Arc::new(move || {
+            Box::new(
+                source_factory()
+                    .into_iter()
+                    .map(|value| RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), None))),
+            )
+        });
+        self.add_iterator_source(source)
+    }
+
     /// Creates a bounded source from a factory that returns a fresh record iterator per execution.
     ///
     /// Records are created as the local executor requests them instead of being
