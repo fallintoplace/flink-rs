@@ -15,6 +15,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
     allow_linear_dispatch: bool,
 ) -> Result<ExecutionReport, ExecutionError> {
     let order = incremental_graph_order(&graph)?;
+    let subtasks_by_node = subtask_parallelism(&order, &graph.nodes);
     let linear_dispatch =
         allow_linear_dispatch && is_single_source_single_sink_chain(&order, &graph.nodes);
     let ordered_nodes = order
@@ -64,7 +65,17 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                 _ => None,
             };
             if let Some(factory) = factory {
-                let operator = callback(node, OperatorStage::Process, None, || Ok(factory()))?;
+                let parallelism = subtasks_by_node.get(node_id).copied().unwrap_or(1);
+                let operator = callback(node, OperatorStage::Process, None, || {
+                    if parallelism > 1 {
+                        Ok(
+                            Box::new(ParallelIncrementalOperator::new(parallelism, &factory))
+                                as Box<dyn IncrementalOperator>,
+                        )
+                    } else {
+                        Ok(factory())
+                    }
+                })?;
                 operators.insert(node_id.index(), operator);
             }
         }
@@ -134,10 +145,11 @@ pub(super) fn execute_incremental_graph_with_dispatch(
             };
             let source_node_id = sources[source_index].node_id;
             let source_order_index = sources[source_index].order_index;
-            if timer_snapshots
-                .values()
-                .any(|snapshot| snapshot.next_deadline.is_some())
-                && !matches!(&result, RuntimeSourcePoll::Pending)
+            if timer_snapshots.values().any(|snapshots| {
+                snapshots
+                    .iter()
+                    .any(|snapshot| snapshot.next_deadline.is_some())
+            }) && !matches!(&result, RuntimeSourcePoll::Pending)
             {
                 // Recheck timers after source polling and before dispatching an
                 // event or completion signal.

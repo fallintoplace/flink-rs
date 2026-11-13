@@ -57,7 +57,11 @@ records update the result, while a typed `OutputTag` collects records that are
 late for every assigned window.
 
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
-local executor carries the selected owner into keyed and window state.
+local executor routes records to separate operator instances for each
+subtask, preserves the route through transforms, and broadcasts control events
+to every instance. These instances run serially in the local executor; it does
+not provide network shuffle or worker threads. Outputs released by multiple
+subtasks at the same time are merged in subtask index order.
 
 ## Event-time window example
 

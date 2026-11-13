@@ -61,8 +61,9 @@ behavior, not just a similarly named API.
 - [x] Flink key-group hash mixing, owner ranges, and subtask assignment
       primitives; keyed reduce and window state carry their owner in the local
       executor
-- [ ] Physical key routing between separate operator subtasks and network
-      shuffle
+- [x] Local key-group routing to separate operator instances, with control
+      events broadcast to every subtask
+- [ ] Network shuffle between tasks
 - [ ] Network side-output routing, value serializers, and task-edge copy
       semantics
 - [x] Incremental input processing for bounded and polling graphs, including

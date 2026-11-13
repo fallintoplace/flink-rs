@@ -24,7 +24,7 @@ use crate::ExecutionPlan;
 use crate::graph::{
     BatchError, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder, IncrementalCommand,
     IncrementalFactoryFn, IncrementalOperator, IncrementalOutput, IteratorSourceFn, MapFn,
-    OperatorOutput, PollingSourceFn, RichSourceFn, RuntimeEvent, RuntimePollingSource,
+    OperatorOutput, PartitionFn, PollingSourceFn, RichSourceFn, RuntimeEvent, RuntimePollingSource,
     RuntimeRecord, RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn,
     SinkOpenFn, SourceFn, StreamNodeId, StreamNodeKind,
 };
@@ -2706,9 +2706,9 @@ where
     /// Assigns each key group to a subtask for keyed state in the local runtime.
     ///
     /// `key_hash` must return the same 32-bit hash for equal keys. The local
-    /// executor tags records with their key group and owner subtask, then keeps
-    /// keyed reduce and window state under that owner. It does not start worker
-    /// threads or serialize records across a network.
+    /// executor routes records and control events to separate local operator
+    /// instances for each subtask. It does not start worker threads or serialize
+    /// records across a network.
     pub fn partition_by_key_groups<H>(
         &self,
         partitioning: KeyGroupPartitioning,
@@ -2717,16 +2717,19 @@ where
     where
         H: Fn(&K) -> i32 + Send + Sync + 'static,
     {
-        let assign_subtask: MapFn = Arc::new(move |record| {
+        let assign_subtask: PartitionFn = Arc::new(move |record| {
             let keyed = typed_value::<KeyedValue<K, T>>(record)?;
             let hash = key_hash(&keyed.key);
             let assignment = partitioning.assignment_for_hash(hash);
-            Ok(Arc::new(KeyedValue {
-                key: keyed.key.clone(),
-                value: Arc::clone(&keyed.value),
-                key_group: Some(assignment.key_group()),
-                subtask: assignment.subtask(),
-            }) as SharedValue)
+            Ok((
+                Arc::new(KeyedValue {
+                    key: keyed.key.clone(),
+                    value: Arc::clone(&keyed.value),
+                    key_group: Some(assignment.key_group()),
+                    subtask: assignment.subtask(),
+                }) as SharedValue,
+                assignment.subtask(),
+            ))
         });
         let node_id = self
             .stream

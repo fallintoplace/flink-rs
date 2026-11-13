@@ -13,9 +13,10 @@ use flink_rs_core::{
 };
 
 use crate::graph::{
-    BatchError, ExecutableGraph, IncrementalFactoryFn, IncrementalOperator, Operator, OperatorNode,
-    OperatorOutput, RichSourceFn, RuntimeEvent, RuntimePollingSource, RuntimeRecord,
-    RuntimeRichBoundedSource, RuntimeSourcePoll, StreamNodeId,
+    BatchError, ExecutableGraph, IncrementalFactoryFn, IncrementalOperator, IncrementalOutput,
+    Operator, OperatorNode, OperatorOutput, PartitionFn, ProcessingTimeSnapshots, RichSourceFn,
+    RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeRichBoundedSource, RuntimeSourcePoll,
+    StreamNodeId, StreamNodeKind,
 };
 use crate::stream::finish_bounded_source;
 use crate::{ExecutionPlan, GraphValidationError};
@@ -36,6 +37,9 @@ use self::transforms::*;
 
 mod polling;
 use self::polling::*;
+
+mod subtasks;
+use self::subtasks::*;
 
 mod lifecycle;
 use self::lifecycle::*;
@@ -123,6 +127,7 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::PollingSource(_)
         | Operator::RichBoundedSource(_)
         | Operator::Map(_)
+        | Operator::KeyGroupPartition { .. }
         | Operator::FlatMap(_)
         | Operator::Filter(_)
         | Operator::RichMap(_)
@@ -180,6 +185,16 @@ fn dispatch_bounded_operator(
         Operator::Map(mapper) => {
             OperatorOutput::main(run_map(node, &input_outputs[0].main, mapper)?)
         }
+        Operator::KeyGroupPartition {
+            assign,
+            parallelism,
+        } => OperatorOutput::main(run_key_group_partition(
+            node,
+            &input_outputs[0].main,
+            assign,
+            *parallelism,
+            0,
+        )?),
         Operator::FlatMap(mapper) => {
             OperatorOutput::main(run_flat_map(node, &input_outputs[0].main, mapper)?)
         }
@@ -380,13 +395,7 @@ struct IncrementalSourceState {
     closed: bool,
 }
 
-#[derive(Clone, Copy)]
-struct PollingTimerSnapshot {
-    current_time: i64,
-    next_deadline: Option<i64>,
-}
-
-type PollingTimerSnapshots = HashMap<StreamNodeId, PollingTimerSnapshot>;
+type PollingTimerSnapshots = HashMap<StreamNodeId, ProcessingTimeSnapshots>;
 
 fn build_incremental_source(
     node: &OperatorNode,
@@ -441,6 +450,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
                 node.parents.is_empty()
             }
             Operator::Map(_)
+            | Operator::KeyGroupPartition { .. }
             | Operator::FlatMap(_)
             | Operator::Filter(_)
             | Operator::RichMap(_)
@@ -630,6 +640,20 @@ fn append_operator_output(target: &mut OperatorOutput, mut next: OperatorOutput)
             .or_default()
             .append(&mut events);
     }
+}
+
+fn mapped_record(
+    node: &OperatorNode,
+    value: crate::graph::SharedValue,
+    timestamp: Option<i64>,
+    input_subtask: usize,
+) -> RuntimeRecord {
+    let subtask = if node.descriptor.kind == StreamNodeKind::KeyBy {
+        0
+    } else {
+        input_subtask
+    };
+    RuntimeRecord::new(value, timestamp).with_subtask(subtask)
 }
 
 fn side_output_events(

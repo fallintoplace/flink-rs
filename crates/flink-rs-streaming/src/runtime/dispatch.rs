@@ -38,6 +38,20 @@ pub(super) fn process_incremental_output(
         };
         let output = match &node.operator {
             Operator::Map(mapper) => run_incremental_map(node, &events, mapper, counters)?,
+            Operator::KeyGroupPartition {
+                assign,
+                parallelism,
+            } => {
+                let first_record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&events))?;
+                OperatorOutput::main(run_key_group_partition(
+                    node,
+                    &events,
+                    assign,
+                    *parallelism,
+                    first_record_index,
+                )?)
+            }
             Operator::FlatMap(mapper) => run_incremental_flat_map(node, &events, mapper, counters)?,
             Operator::Filter(predicate) => {
                 run_incremental_filter(node, &events, predicate, counters)?
