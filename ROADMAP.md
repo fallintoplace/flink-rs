@@ -31,6 +31,8 @@ behavior, not just a similarly named API.
 - [x] Fixed-gap and dynamic-gap processing-time sessions with per-key merging
 - [x] Custom triggers with per-window state, event-time timers, bounded-input
       processing-time timers, fire/purge results, and session-state merging
+- [x] Built-in count triggers with mergeable per-window counts and a purging
+      wrapper
 - [x] User-defined pairwise window-merging policies for event-time assigners
 - [x] Processing-time window timers during polling-source waits on supported
       graphs, including multi-source unions

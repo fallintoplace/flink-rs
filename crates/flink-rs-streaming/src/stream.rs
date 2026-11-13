@@ -37,8 +37,10 @@ mod json_lines_file_sink;
 mod json_lines_file_source;
 mod timer_index;
 mod trigger_context;
+mod triggers;
 mod window_timers;
 use self::timer_index::*;
+pub use self::triggers::{CountTrigger, PurgingTrigger};
 use self::window_timers::*;
 mod windowed_stream;
 
