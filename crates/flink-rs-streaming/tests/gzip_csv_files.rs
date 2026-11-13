@@ -95,6 +95,23 @@ fn gzip_csv_source_reads_headers_multiline_fields_and_concatenated_members() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn gzip_csv_source_follows_symlinks_to_regular_files() {
+    let temp = TempDir::new();
+    let target = temp.path().join("sales.data.gz");
+    let link = temp.path().join("sales.csv.gz");
+    fs::write(&target, gzip_member(b"item,quantity,note\ntea,2,fresh\n")).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let environment = ExecutionEnvironment::new();
+    let records = environment.from_gzip_csv_file::<Sale>(link).collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(records.values().unwrap(), vec![sale("tea", 2, "fresh")]);
+}
+
 #[test]
 fn gzip_csv_source_reads_tuples_without_headers() {
     let temp = TempDir::new();

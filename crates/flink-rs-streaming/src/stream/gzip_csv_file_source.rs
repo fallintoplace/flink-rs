@@ -79,13 +79,13 @@ where
         self.record.clear();
         self.record_number = 0;
 
-        let metadata = fs::symlink_metadata(&self.path).map_err(|error| {
+        let metadata = fs::metadata(&self.path).map_err(|error| {
             format!(
                 "failed to inspect gzip CSV file {}: {error}",
                 self.path.display()
             )
         })?;
-        if !metadata.file_type().is_file() {
+        if !metadata.is_file() {
             return Err(format!(
                 "gzip CSV source path {} is not a regular file",
                 self.path.display()
