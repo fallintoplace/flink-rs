@@ -7,7 +7,7 @@ use std::time::Duration;
 use flink_rs_streaming::{
     ExecutionEnvironment, ExecutionError, KeyedProcessContext, KeyedProcessFunction,
     KeyedStateError, KeyedTimeDomain, ListStateDescriptor, MapStateDescriptor, OperatorStage,
-    PollingSource, PollingSourcePoll, StreamElement, StreamNodeKind, StreamRecord,
+    OutputTag, PollingSource, PollingSourcePoll, StreamElement, StreamNodeKind, StreamRecord,
     TumblingEventTimeWindows, ValueStateDescriptor, Watermark,
 };
 
@@ -1500,5 +1500,79 @@ fn keyed_process_closes_after_a_timer_callback_fails() {
     assert_eq!(
         *lifecycle.lock().unwrap(),
         vec!["open", "process", "timer", "close"]
+    );
+}
+
+struct ProcessSideOutputs {
+    record_tag: OutputTag<String>,
+    timer_tag: OutputTag<i64>,
+}
+
+impl KeyedProcessFunction<char, (char, i64), (char, i64)> for ProcessSideOutputs {
+    fn process_element(
+        &mut self,
+        value: &(char, i64),
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        context.output(&self.record_tag, format!("{}:{}", value.0, value.1));
+        context.timer_service().register_event_time_timer(value.1);
+        Ok(if value.1 == 10 {
+            vec![*value]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn on_timer(
+        &mut self,
+        timestamp: i64,
+        context: &mut KeyedProcessContext<'_, char>,
+    ) -> Result<Vec<(char, i64)>, String> {
+        context.output(&self.timer_tag, timestamp + 100);
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn keyed_process_emits_typed_side_outputs_from_records_and_timers() {
+    let environment = ExecutionEnvironment::new();
+    let record_tag = OutputTag::<String>::new("record-side");
+    let timer_tag = OutputTag::<i64>::new("timer-side");
+    let function_record_tag = record_tag.clone();
+    let function_timer_tag = timer_tag.clone();
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 10), 7)),
+            StreamElement::Record(StreamRecord::with_timestamp(('b', 5), 8)),
+            StreamElement::Watermark(Watermark::new(10)),
+        ])
+        .key_by(|(key, _)| *key)
+        .process(move || ProcessSideOutputs {
+            record_tag: function_record_tag.clone(),
+            timer_tag: function_timer_tag.clone(),
+        });
+    let records = processed.get_side_output(&record_tag).collect_records();
+    let timers = processed.get_side_output(&timer_tag).collect_records();
+    let main = processed.collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main.values().unwrap(),
+        vec![StreamRecord::with_timestamp(('a', 10), 7)]
+    );
+    assert_eq!(
+        records.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp("a:10".to_owned(), 7),
+            StreamRecord::with_timestamp("b:5".to_owned(), 8),
+        ]
+    );
+    assert_eq!(
+        timers.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(105, 5),
+            StreamRecord::with_timestamp(110, 10),
+        ]
     );
 }

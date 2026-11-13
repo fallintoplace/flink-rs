@@ -71,6 +71,8 @@ environment clock. Without a polling source, the executor checks them as records
 arrive and at completion, but does not wait for future deadlines after input
 ends. While a polling source is pending, it waits up to the next timer deadline.
 Timer callbacks can read and update keyed state and return timestamped output.
+Both record and timer callbacks can emit typed side outputs with the current
+record or timer timestamp.
 
 ## Event-time window example
 
