@@ -57,16 +57,17 @@ Explore the API, run the workloads, and follow project plans in the
 
 ## Local benchmark snapshot
 
-A Criterion run on Apple Silicon (500,000 records per case, 2026-11-12):
+A local Criterion run on Apple Silicon (500,000 input records per case,
+2026-11-13; rates use input records divided by median runtime):
 
 | Workload | Million records/s |
 | --- | ---: |
-| Global windows | 4.85 |
-| Tumbling windows | 4.36 |
-| Sliding windows | 2.03 |
-| Session windows | 1.91 |
-| Tuple key-by | 10.45 |
-| Array key-by | 8.79 |
+| Global windows | 5.17 |
+| Tumbling windows | 4.93 |
+| Sliding windows | 2.28 |
+| Session windows | 2.01 |
+| Tuple key-by | 10.86 |
+| Array key-by | 10.88 |
 
 Run the full local suite with:
 
