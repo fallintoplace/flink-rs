@@ -84,6 +84,19 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_watermark_generator<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        generator: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            "WatermarkGenerator",
+            StreamNodeKind::Map,
+            Operator::RichMap(generator),
+        )
+    }
+
     pub(crate) fn add_rich_flat_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

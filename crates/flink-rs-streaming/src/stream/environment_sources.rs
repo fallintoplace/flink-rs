@@ -100,13 +100,13 @@ impl ExecutionEnvironment {
 
     /// Creates a polling source that can wait between stream elements.
     ///
-    /// When the source returns `Pending`, window processing-time timers advance
-    /// during the requested wait. When it returns `Finished`, the runtime
-    /// reactivates an idle source and emits the final `MAX` watermark. Each
-    /// execution creates a new source with `source_factory`; the runtime calls
-    /// its `open` hook before polling and its `close` hook after completion or
-    /// failure. A record or watermark emitted after an idle status also
-    /// reactivates the source before forwarding that event.
+    /// When the source returns `Pending`, window and watermark processing-time
+    /// timers advance during the requested wait. When it returns `Finished`,
+    /// the runtime reactivates an idle source and emits the final `MAX`
+    /// watermark. Each execution creates a new source with `source_factory`;
+    /// the runtime calls its `open` hook before polling and its `close` hook
+    /// after completion or failure. Records and watermarks emitted after an
+    /// idle status reactivate the source before forwarding the event.
     ///
     /// Polling execution supports one or more polling sources, bounded sources,
     /// unions, single-input transforms, and one or more sinks. Paths can include

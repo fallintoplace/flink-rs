@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flink_rs_core::{
     GlobalWindow, SlidingEventTimeWindows, SlidingProcessingTimeWindows, StatusWatermarkValve,
     StreamElement, StreamRecord, TimeWindow, TumblingEventTimeWindows,
-    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WatermarkValveError,
-    WatermarkValveOutput, Window, WindowError, WindowStagger,
+    TumblingProcessingTimeWindows, Watermark, WatermarkGenerator, WatermarkGeneratorOutput,
+    WatermarkStatus, WatermarkValveError, WatermarkValveOutput, Window, WindowError, WindowStagger,
 };
 
 use crate::ExecutionPlan;
@@ -1795,6 +1795,27 @@ where
         })
     }
 
+    /// Assigns each record's timestamp and periodically generates watermarks.
+    ///
+    /// Each execution gets a fresh generator. Periodic callbacks run while
+    /// bounded source events are processed and during polling-source waits.
+    /// Bounded sources also forward their terminal `MAX` watermark.
+    pub fn assign_timestamps_and_watermarks<Assigner, Factory, Generator>(
+        &self,
+        timestamp_assigner: Assigner,
+        interval: Duration,
+        generator_factory: Factory,
+    ) -> Result<DataStream<T>, StreamBuildError>
+    where
+        Assigner: Fn(&T) -> i64 + Send + Sync + 'static,
+        Factory: Fn() -> Generator + Send + Sync + 'static,
+        Generator: WatermarkGenerator<T> + Send + 'static,
+    {
+        watermark_interval_millis(interval)?;
+        self.assign_timestamps(timestamp_assigner)
+            .with_watermark_generator(interval, generator_factory)
+    }
+
     fn assign_timestamps_with<F>(&self, timestamp_assigner: F) -> DataStream<T>
     where
         F: Fn(&T) -> Result<i64, String> + Send + Sync + 'static,
@@ -1812,6 +1833,48 @@ where
             .lock_graph()
             .add_timestamp_assigner::<T>(self.node_id, operator);
         self.stream_for_node(node_id)
+    }
+
+    /// Periodically generates watermarks from timestamps already on this stream.
+    ///
+    /// Use this after [`assign_timestamps`](Self::assign_timestamps) or another
+    /// operation that adds timestamps. Each execution gets a fresh generator.
+    /// Periodic callbacks run while bounded source events are processed and
+    /// during polling-source waits. Bounded sources forward their terminal
+    /// `MAX` watermark. Records without timestamps fail execution. Intervals are
+    /// truncated to whole milliseconds and must be at least one millisecond.
+    pub fn with_watermark_generator<Factory, Generator>(
+        &self,
+        interval: Duration,
+        generator_factory: Factory,
+    ) -> Result<DataStream<T>, StreamBuildError>
+    where
+        Factory: Fn() -> Generator + Send + Sync + 'static,
+        Generator: WatermarkGenerator<T> + Send + 'static,
+    {
+        let interval_millis = watermark_interval_millis(interval)?;
+
+        let generator_factory = Arc::new(generator_factory);
+        let processing_time = Arc::clone(&self.environment.processing_time);
+        let operator: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(WatermarkGeneratorOperator::<T, Generator> {
+                generator: generator_factory(),
+                interval_millis,
+                processing_time: Arc::clone(&processing_time),
+                current_processing_time: i64::MIN,
+                next_periodic_emit: None,
+                current_watermark: i64::MIN,
+                current_status: WatermarkStatus::Active,
+                watermarks_finished: false,
+                record_index: 0,
+                _value_type: PhantomData,
+            })
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_watermark_generator::<T>(self.node_id, operator);
+        Ok(self.stream_for_node(node_id))
     }
 
     /// Maps each input value to one output value and preserves its timestamp.
@@ -2281,6 +2344,16 @@ fn rich_input<T: 'static>(record: &RuntimeRecord, record_index: usize) -> Result
 
 type TimestampAssignerFn<T> = Arc<dyn Fn(&T) -> Result<i64, String> + Send + Sync>;
 
+fn watermark_interval_millis(interval: Duration) -> Result<i64, StreamBuildError> {
+    let milliseconds = interval.as_millis();
+    let interval_millis = i64::try_from(milliseconds)
+        .map_err(|_| StreamBuildError::InvalidWatermarkInterval { milliseconds })?;
+    if interval_millis == 0 {
+        return Err(StreamBuildError::InvalidWatermarkInterval { milliseconds });
+    }
+    Ok(interval_millis)
+}
+
 struct TimestampAssignerOperator<T> {
     timestamp_assigner: TimestampAssignerFn<T>,
     record_index: usize,
@@ -2324,6 +2397,222 @@ where
 
     fn next_processing_time_timer(&self) -> Option<i64> {
         None
+    }
+}
+
+struct WatermarkGeneratorOutputBuffer<'a> {
+    events: Vec<RuntimeEvent>,
+    current_watermark: &'a mut i64,
+    current_status: &'a mut WatermarkStatus,
+    watermarks_finished: &'a mut bool,
+}
+
+impl WatermarkGeneratorOutputBuffer<'_> {
+    fn forward_status(&mut self, status: WatermarkStatus) {
+        if *self.current_status != status {
+            *self.current_status = status;
+            self.events.push(RuntimeEvent::WatermarkStatus(status));
+        }
+    }
+}
+
+impl WatermarkGeneratorOutput for WatermarkGeneratorOutputBuffer<'_> {
+    fn emit_watermark(&mut self, watermark: Watermark) {
+        let timestamp = watermark.timestamp();
+        if timestamp > *self.current_watermark {
+            *self.current_watermark = timestamp;
+            self.events.push(RuntimeEvent::Watermark(watermark));
+        }
+        if timestamp == i64::MAX {
+            *self.watermarks_finished = true;
+        }
+    }
+
+    fn mark_idle(&mut self) {
+        self.forward_status(WatermarkStatus::Idle);
+    }
+
+    fn mark_active(&mut self) {
+        self.forward_status(WatermarkStatus::Active);
+    }
+}
+
+struct WatermarkGeneratorOperator<T, G> {
+    generator: G,
+    interval_millis: i64,
+    processing_time: Arc<dyn Fn() -> i64 + Send + Sync>,
+    current_processing_time: i64,
+    next_periodic_emit: Option<i64>,
+    current_watermark: i64,
+    current_status: WatermarkStatus,
+    watermarks_finished: bool,
+    record_index: usize,
+    _value_type: PhantomData<fn(&T)>,
+}
+
+impl<T, G> WatermarkGeneratorOperator<T, G>
+where
+    G: WatermarkGenerator<T>,
+{
+    fn output(&self, events: Vec<RuntimeEvent>) -> IncrementalOutput {
+        IncrementalOutput {
+            output: OperatorOutput::main(events),
+            current_processing_time: self.current_processing_time,
+            next_processing_time_timer: self.next_periodic_emit,
+        }
+    }
+
+    fn with_generator_output(
+        &mut self,
+        callback: impl FnOnce(&mut G, &mut WatermarkGeneratorOutputBuffer<'_>),
+    ) -> Vec<RuntimeEvent> {
+        let mut output = WatermarkGeneratorOutputBuffer {
+            events: Vec::new(),
+            current_watermark: &mut self.current_watermark,
+            current_status: &mut self.current_status,
+            watermarks_finished: &mut self.watermarks_finished,
+        };
+        callback(&mut self.generator, &mut output);
+        output.events
+    }
+
+    fn process_input_watermark(&mut self, watermark: Watermark) -> Vec<RuntimeEvent> {
+        let mut output = WatermarkGeneratorOutputBuffer {
+            events: Vec::new(),
+            current_watermark: &mut self.current_watermark,
+            current_status: &mut self.current_status,
+            watermarks_finished: &mut self.watermarks_finished,
+        };
+        output.emit_watermark(watermark);
+        output.events
+    }
+
+    fn process_input_status(&mut self, status: WatermarkStatus) -> Vec<RuntimeEvent> {
+        let mut output = WatermarkGeneratorOutputBuffer {
+            events: Vec::new(),
+            current_watermark: &mut self.current_watermark,
+            current_status: &mut self.current_status,
+            watermarks_finished: &mut self.watermarks_finished,
+        };
+        output.forward_status(status);
+        output.events
+    }
+
+    fn update_periodic_deadline(&mut self) {
+        if self.watermarks_finished {
+            self.next_periodic_emit = None;
+            return;
+        }
+
+        let deadline = self
+            .current_processing_time
+            .saturating_add(self.interval_millis);
+        self.next_periodic_emit = (deadline > self.current_processing_time).then_some(deadline);
+    }
+}
+
+impl<T, G> IncrementalOperator for WatermarkGeneratorOperator<T, G>
+where
+    T: Send + Sync + 'static,
+    G: WatermarkGenerator<T> + Send + 'static,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.current_processing_time = (self.processing_time)();
+        self.update_periodic_deadline();
+        Ok(())
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        let periodic = if self.watermarks_finished || self.next_periodic_emit.is_none() {
+            Vec::new()
+        } else {
+            self.on_processing_time()?.output.main
+        };
+        let output = match event {
+            RuntimeEvent::Record(record) => {
+                let value = rich_input::<T>(record, self.record_index)?;
+                let Some(timestamp) = record.timestamp else {
+                    return Err(BatchError {
+                        record_index: Some(self.record_index),
+                        message: "watermark generation requires a record timestamp".to_owned(),
+                    });
+                };
+                let generated = if self.watermarks_finished {
+                    Vec::new()
+                } else {
+                    self.with_generator_output(|generator, output| {
+                        generator.on_event(value, timestamp, output);
+                    })
+                };
+                if self.watermarks_finished {
+                    self.next_periodic_emit = None;
+                }
+                self.record_index += 1;
+
+                // Reactivate first, then forward the record before watermarks it generated.
+                let mut events = Vec::with_capacity(generated.len() + 1);
+                let mut after_record = Vec::with_capacity(generated.len());
+                for generated_event in generated {
+                    if matches!(
+                        generated_event,
+                        RuntimeEvent::WatermarkStatus(WatermarkStatus::Active)
+                    ) {
+                        events.push(generated_event);
+                    } else {
+                        after_record.push(generated_event);
+                    }
+                }
+                events.push(RuntimeEvent::Record(RuntimeRecord::new(
+                    Arc::clone(&record.value),
+                    record.timestamp,
+                )));
+                events.extend(after_record);
+                events
+            }
+            RuntimeEvent::Watermark(watermark) => {
+                let output = self.process_input_watermark(*watermark);
+                if self.watermarks_finished {
+                    self.next_periodic_emit = None;
+                }
+                output
+            }
+            RuntimeEvent::WatermarkStatus(status) => self.process_input_status(*status),
+            event => vec![event.clone()],
+        };
+        let mut events = periodic;
+        events.extend(output);
+        Ok(self.output(events))
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.current_processing_time = self.current_processing_time.max((self.processing_time)());
+        let mut events = Vec::new();
+        if self.watermarks_finished {
+            self.next_periodic_emit = None;
+        } else if let Some(deadline) = self.next_periodic_emit {
+            if self.current_processing_time >= deadline {
+                events = self.with_generator_output(|generator, output| {
+                    generator.on_periodic_emit(output);
+                });
+                self.update_periodic_deadline();
+            }
+        } else {
+            self.update_periodic_deadline();
+        }
+        Ok(self.output(events))
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.next_periodic_emit = None;
+        Ok(self.output(Vec::new()))
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        self.current_processing_time
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        self.next_periodic_emit
     }
 }
 
@@ -4496,6 +4785,11 @@ pub enum StreamBuildError {
     DifferentEnvironments,
     /// A physical subpartition input configuration or event was invalid.
     WatermarkValve(WatermarkValveError),
+    /// A watermark emission interval is shorter than one millisecond or too large.
+    InvalidWatermarkInterval {
+        /// The interval truncated to milliseconds.
+        milliseconds: u128,
+    },
 }
 
 impl fmt::Display for StreamBuildError {
@@ -4510,6 +4804,10 @@ impl fmt::Display for StreamBuildError {
             Self::WatermarkValve(error) => {
                 write!(formatter, "invalid subpartition input: {error}")
             }
+            Self::InvalidWatermarkInterval { milliseconds } => write!(
+                formatter,
+                "watermark interval must be between 1 and i64::MAX milliseconds; got {milliseconds}"
+            ),
         }
     }
 }
@@ -4519,6 +4817,7 @@ impl std::error::Error for StreamBuildError {
         match self {
             Self::DifferentEnvironments => None,
             Self::WatermarkValve(error) => Some(error),
+            Self::InvalidWatermarkInterval { .. } => None,
         }
     }
 }
