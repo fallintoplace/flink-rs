@@ -173,6 +173,7 @@ pub(super) fn process_linear_single_event(
             }
             Operator::Reduce(_)
             | Operator::KeyedProcess(_)
+            | Operator::KeyedCoProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
             | Operator::RichFlatMap(_)
@@ -251,6 +252,7 @@ pub(super) fn process_linear_incremental_output(
             }
             Operator::Reduce(_)
             | Operator::KeyedProcess(_)
+            | Operator::KeyedCoProcess(_)
             | Operator::WindowReduce(_)
             | Operator::RichMap(_)
             | Operator::RichFlatMap(_)
@@ -296,6 +298,9 @@ pub(super) fn process_linear_incremental_output(
                 OperatorOutput::default()
             }
             Operator::Union
+            | Operator::CoMap { .. }
+            | Operator::CoFlatMap { .. }
+            | Operator::CoProcess(_)
             | Operator::Source(_)
             | Operator::IteratorSource(_)
             | Operator::PollingSource(_)

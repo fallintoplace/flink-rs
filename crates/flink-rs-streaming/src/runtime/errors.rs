@@ -67,7 +67,7 @@ pub enum ExecutionError {
     },
     /// A multi-input watermark valve rejected an input event.
     WatermarkValveFailed {
-        /// The union node whose input was rejected.
+        /// The multi-input node whose event was rejected.
         node_id: StreamNodeId,
         /// The valve error.
         message: String,

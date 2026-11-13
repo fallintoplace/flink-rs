@@ -41,7 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## What you can explore
 
-- **Typed pipelines:** sources, maps, filters, flat maps, unions, and sinks.
+- **Typed pipelines:** sources, maps, filters, flat maps, connected streams,
+  unions, and sinks.
 - **Keyed streams:** per-key reductions and rich user functions with lifecycle
   hooks.
 - **Time-based processing:** event-time and processing-time windows, sessions,

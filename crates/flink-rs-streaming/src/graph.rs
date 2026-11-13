@@ -102,6 +102,13 @@ pub(crate) trait IncrementalOperator: Send {
         Ok(())
     }
     fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError>;
+    fn process_input(
+        &mut self,
+        _input_index: usize,
+        event: &RuntimeEvent,
+    ) -> Result<IncrementalOutput, BatchError> {
+        self.process_event(event)
+    }
     fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError>;
     fn finish(&mut self) -> Result<IncrementalOutput, BatchError>;
     fn close(&mut self) -> Result<(), String> {
@@ -207,12 +214,22 @@ pub(crate) enum Operator {
     RichBoundedSource(RichSourceFn),
     Map(MapFn),
     FlatMap(FlatMapFn),
+    CoMap {
+        first: MapFn,
+        second: MapFn,
+    },
+    CoFlatMap {
+        first: FlatMapFn,
+        second: FlatMapFn,
+    },
     Filter(FilterFn),
     RichMap(IncrementalFactoryFn),
     RichFlatMap(IncrementalFactoryFn),
     RichFilter(IncrementalFactoryFn),
     Reduce(IncrementalFactoryFn),
     KeyedProcess(IncrementalFactoryFn),
+    CoProcess(IncrementalFactoryFn),
+    KeyedCoProcess(IncrementalFactoryFn),
     WindowReduce(IncrementalFactoryFn),
     SideOutput(String),
     Union,
@@ -269,6 +286,10 @@ pub enum StreamNodeKind {
     Map,
     /// A one-to-zero-or-more value transformation.
     FlatMap,
+    /// A two-input transformation with one output for each input record.
+    CoMap,
+    /// A two-input transformation with zero or more outputs for each input record.
+    CoFlatMap,
     /// A predicate that keeps or drops each input record.
     Filter,
     /// A key selector used to create a keyed stream.
@@ -279,6 +300,10 @@ pub enum StreamNodeKind {
     Reduce,
     /// A per-key process function with keyed state.
     KeyedProcess,
+    /// A two-input process function with operator-scoped timers.
+    CoProcess,
+    /// A two-input keyed process function with shared keyed state.
+    KeyedCoProcess,
     /// A keyed event-time window reduction.
     WindowReduce,
     /// A keyed window aggregation with a separate accumulator and result type.
@@ -298,11 +323,15 @@ impl StreamNodeKind {
             Self::Source => "Source",
             Self::Map => "Map",
             Self::FlatMap => "FlatMap",
+            Self::CoMap => "CoMap",
+            Self::CoFlatMap => "CoFlatMap",
             Self::Filter => "Filter",
             Self::KeyBy => "KeyBy",
             Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Reduce => "KeyedReduce",
             Self::KeyedProcess => "KeyedProcess",
+            Self::CoProcess => "CoProcess",
+            Self::KeyedCoProcess => "KeyedCoProcess",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
             Self::SideOutput => "SideOutput",
@@ -325,6 +354,9 @@ impl StreamNodeKind {
             | Self::WindowAggregate
             | Self::SideOutput
             | Self::Sink => InputArity::Exact(1),
+            Self::CoMap | Self::CoFlatMap | Self::CoProcess | Self::KeyedCoProcess => {
+                InputArity::Exact(2)
+            }
             Self::Union => InputArity::AtLeast(2),
         }
     }

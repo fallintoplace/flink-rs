@@ -11,7 +11,8 @@ backlog attributes, watermarks, watermark generators, and window types.
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
 
-- `map`, `flat_map`, `filter`, and fallible `try_` variants.
+- `map`, `flat_map`, `filter`, and fallible `try_` variants, including typed
+  connected-stream map and flat-map callbacks.
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, rich transforms, and
   process functions with typed value, list, and map state.
 - Window reductions and aggregations with separate input, accumulator, and
@@ -73,6 +74,18 @@ ends. While a polling source is pending, it waits up to the next timer deadline.
 Timer callbacks can read and update keyed state and return timestamped output.
 Both record and timer callbacks can emit typed side outputs with the current
 record or timer timestamp.
+
+`DataStream::connect` keeps two input types separate. `ConnectedStreams::map`
+and `flat_map` use one callback for each input and produce a common output
+type. They preserve record timestamps and combine input watermarks and backlog
+attributes. `ConnectedStreams::process` also calls `process_element1` or
+`process_element2` for each record. Its context provides timestamps, typed side
+outputs, and operator-scoped event-time and processing-time timers.
+`ConnectedStreams::key_by` accepts one selector per input, and
+`KeyedConnectedStreams::process` calls the same input-specific callbacks with
+per-key state, timers, and typed side outputs. Timers wait for the combined
+watermark from the active inputs. Bounded local executions interleave available
+input events round-robin.
 
 ## Event-time window example
 

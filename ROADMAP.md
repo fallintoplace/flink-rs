@@ -55,6 +55,14 @@ behavior, not just a similarly named API.
 - [x] Local keyed process functions with per-key value/list/map state,
       event-time and processing-time timers, typed side outputs, and lifecycle
       hooks; state and timers are scoped to one execution and are not checkpointed
+- [x] Two-input keyed co-process functions with separate key selectors,
+      shared per-key state and timers, typed side outputs, lifecycle hooks, and
+      event-time watermarks combined across active inputs
+- [x] Typed two-input map and flat-map transforms with per-input callbacks,
+      timestamp preservation, and combined control events
+- [x] Unkeyed two-input process functions with per-input callbacks,
+      operator-scoped event-time and processing-time timers, and typed side
+      outputs
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
 - [x] Window `min_by`/`max_by` selection with first/last tie policies,
