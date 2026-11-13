@@ -161,6 +161,7 @@ where
                 Box::new(ProcessWindowOperation {
                     function: ProcessWindowFunction::Rich(Mutex::new(Box::new(factory()))),
                     sequence: AtomicUsize::new(0),
+                    side_outputs: Mutex::new(HashMap::new()),
                 })
             },
             StreamNodeKind::WindowProcess,
@@ -392,6 +393,7 @@ where
                 Box::new(ProcessWindowOperation {
                     function: ProcessWindowFunction::Stateless(Arc::clone(&function)),
                     sequence: AtomicUsize::new(0),
+                    side_outputs: Mutex::new(HashMap::new()),
                 })
             },
             StreamNodeKind::WindowProcess,
@@ -657,6 +659,7 @@ where
                                                 window: &window,
                                                 current_watermark,
                                                 current_processing_time,
+                                                side_outputs: None,
                                             },
                                             process_operation.as_ref(),
                                             Some(record_index),
@@ -955,6 +958,7 @@ where
                                                 window: &merged_window,
                                                 current_watermark,
                                                 current_processing_time,
+                                                side_outputs: None,
                                             },
                                             process_operation.as_ref(),
                                             Some(record_index),
@@ -1025,7 +1029,6 @@ where
 
                                     if advanced {
                                         output.push(event.clone());
-                                        late_output.push(event.clone());
                                     }
                                 }
                             }
@@ -1033,7 +1036,6 @@ where
                             | RuntimeEvent::RecordAttributes(_)
                             | RuntimeEvent::WatermarkStatus(_) => {
                                 output.push(event.clone());
-                                late_output.push(event.clone());
                             }
                         }
 
@@ -1082,9 +1084,12 @@ where
                     }
                 }
 
-                let mut side_outputs = HashMap::new();
+                let mut side_outputs = process_operation.take_side_outputs();
                 if let Some(tag_id) = &late_output_tag {
-                    side_outputs.insert(tag_id.clone(), std::mem::take(&mut late_output));
+                    side_outputs
+                        .entry(tag_id.clone())
+                        .or_default()
+                        .append(&mut late_output);
                 }
                 Ok(IncrementalOutput {
                     output: OperatorOutput {

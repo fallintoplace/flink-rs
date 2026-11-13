@@ -229,6 +229,7 @@ pub(crate) struct OperatorNode {
     pub(crate) input_type_ids: Vec<TypeId>,
     pub(crate) output_type_id: Option<TypeId>,
     pub(crate) operator: Operator,
+    pub(crate) side_output_tags: Vec<String>,
 }
 
 struct NodeSpec {
@@ -653,6 +654,7 @@ impl GraphBuilder {
             input_type_ids: spec.input_type_ids,
             output_type_id: spec.output_type_id,
             operator: spec.operator,
+            side_output_tags: Vec::new(),
         });
         id
     }

@@ -15,7 +15,8 @@ record sources, rich bounded sources, and polling sources. It includes:
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
-- Keyed window `process` callbacks with borrowed records and zero-to-many output.
+- Keyed window `process` callbacks with borrowed records, typed side outputs,
+  and zero-to-many main output.
 - `union`, typed sinks, and validated execution plans.
 
 Rich transforms create fresh function state for each execution. Their `open`
@@ -63,7 +64,10 @@ records or emit multiple values. The callback receives the key, a
 `WindowContents` iterator in input order. It returns a `Vec` of outputs; each
 output receives the window's maximum timestamp. Window processing buffers all
 records until a trigger fires, and it follows the same trigger, purge, session
-merge, and allowed-lateness behavior as the other window operators.
+merge, and allowed-lateness behavior as the other window operators. Call
+`context.output(&tag, value)` to emit a value to a typed side output. Side
+output records use the same window timestamp, and their streams receive the
+operator's forwarded control events.
 
 Use `WindowedStream::process_rich(factory)` when processing needs mutable
 operator-wide state or lifecycle hooks. The factory creates a fresh

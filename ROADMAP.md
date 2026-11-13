@@ -55,7 +55,7 @@ behavior, not just a similarly named API.
 - [x] Window aggregations with distinct input, accumulator, and result types,
       including accumulator merging for session windows
 - [x] Keyed window process callbacks with borrowed input records, window clock
-      context, multiple outputs, session merge ordering, and fallible callbacks
+      context, typed side outputs, session merge ordering, and fallible callbacks
 - [x] Rich keyed window processing with per-execution factories and open/close
       lifecycle hooks
 - [x] Window `min_by`/`max_by` selection with first/last tie policies,

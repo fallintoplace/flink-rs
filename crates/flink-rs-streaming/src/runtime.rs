@@ -598,9 +598,36 @@ fn run_incremental_call_with_record_index(
     operation: impl FnOnce() -> Result<crate::graph::IncrementalOutput, BatchError>,
 ) -> Result<crate::graph::IncrementalOutput, ExecutionError> {
     match catch_unwind(AssertUnwindSafe(operation)) {
-        Ok(Ok(output)) => Ok(output),
+        Ok(Ok(mut output)) => {
+            forward_side_output_controls(node, &mut output.output);
+            Ok(output)
+        }
         Ok(Err(error)) => Err(operator_failure(node, error.record_index, error.message)),
         Err(payload) => Err(operator_failure(node, record_index, panic_message(payload))),
+    }
+}
+
+fn forward_side_output_controls(node: &OperatorNode, output: &mut OperatorOutput) {
+    if node.side_output_tags.is_empty() {
+        return;
+    }
+
+    let controls = output
+        .main
+        .iter()
+        .filter(|event| !matches!(event, RuntimeEvent::Record(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+    if controls.is_empty() {
+        return;
+    }
+
+    for tag_id in &node.side_output_tags {
+        output
+            .side_outputs
+            .entry(tag_id.clone())
+            .or_default()
+            .extend(controls.iter().cloned());
     }
 }
 

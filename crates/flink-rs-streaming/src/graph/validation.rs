@@ -175,10 +175,24 @@ impl GraphBuilder {
             graph,
             topological_order,
         };
-        let nodes = active_ids
+        let mut nodes: HashMap<StreamNodeId, OperatorNode> = active_ids
             .iter()
             .map(|node_id| (*node_id, self.nodes[node_id.0].clone()))
             .collect();
+
+        for node_id in &active_ids {
+            let node = &self.nodes[node_id.0];
+            let Operator::SideOutput(tag_id) = &node.operator else {
+                continue;
+            };
+            let producer = nodes
+                .get_mut(&node.parents[0])
+                .expect("active side output has an active producer");
+            if !producer.side_output_tags.contains(tag_id) {
+                producer.side_output_tags.push(tag_id.clone());
+            }
+        }
+
         Ok(ExecutableGraph { plan, nodes })
     }
 }
