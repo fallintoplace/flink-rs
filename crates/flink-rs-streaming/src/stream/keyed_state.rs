@@ -232,7 +232,179 @@ pub enum KeyedTimeDomain {
 }
 
 type KeyedTimerOwner<K> = (usize, Option<usize>, K);
-type KeyedTimerOwners<K> = hashbrown::HashMap<KeyedTimerOwner<K>, (), ahash::RandomState>;
+type KeyedTimerOwnerMap<K> = hashbrown::HashMap<KeyedTimerOwner<K>, (), ahash::RandomState>;
+
+/// Keeps common single-key deadlines inline and allocates a map only when shared.
+enum KeyedTimerOwners<K> {
+    /// Temporary state used while promoting or demoting the representation.
+    Empty,
+    Single(KeyedTimerOwner<K>),
+    Multiple(KeyedTimerOwnerMap<K>),
+}
+
+impl<K> KeyedTimerOwners<K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn register(
+        &mut self,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
+    ) {
+        match self {
+            Self::Empty => *self = Self::Single((subtask, key_group, key.clone())),
+            Self::Single((owner_subtask, owner_key_group, owner_key)) => {
+                if *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key {
+                    return;
+                }
+
+                let previous = match std::mem::replace(self, Self::Empty) {
+                    Self::Single(owner) => owner,
+                    Self::Empty | Self::Multiple(_) => unreachable!("timer owner changed"),
+                };
+                let mut owners =
+                    KeyedTimerOwnerMap::with_capacity_and_hasher(2, owner_hasher.clone());
+                owners.insert(previous, ());
+                let key_hash = *cached_key_hash
+                    .get_or_insert_with(|| owner_hasher.hash_one((subtask, key_group, key)));
+                match owners.raw_entry_mut().from_hash(
+                    key_hash,
+                    |(owner_subtask, owner_key_group, owner_key)| {
+                        *owner_subtask == subtask
+                            && *owner_key_group == key_group
+                            && owner_key == key
+                    },
+                ) {
+                    hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
+                    hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+                        entry.insert_hashed_nocheck(
+                            key_hash,
+                            (subtask, key_group, key.clone()),
+                            (),
+                        );
+                    }
+                }
+                *self = Self::Multiple(owners);
+            }
+            Self::Multiple(owners) => {
+                let key_hash = *cached_key_hash
+                    .get_or_insert_with(|| owner_hasher.hash_one((subtask, key_group, key)));
+                match owners.raw_entry_mut().from_hash(
+                    key_hash,
+                    |(owner_subtask, owner_key_group, owner_key)| {
+                        *owner_subtask == subtask
+                            && *owner_key_group == key_group
+                            && owner_key == key
+                    },
+                ) {
+                    hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
+                    hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
+                        entry.insert_hashed_nocheck(
+                            key_hash,
+                            (subtask, key_group, key.clone()),
+                            (),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whether removing this owner leaves the deadline empty.
+    fn delete(
+        &mut self,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
+    ) -> bool {
+        if let Self::Single((owner_subtask, owner_key_group, owner_key)) = self {
+            if *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key {
+                *self = Self::Empty;
+                return true;
+            }
+            return false;
+        }
+
+        let owners = match self {
+            Self::Multiple(owners) => owners,
+            Self::Empty => return true,
+            Self::Single(_) => unreachable!("single owner handled above"),
+        };
+        let key_hash = *cached_key_hash
+            .get_or_insert_with(|| owner_hasher.hash_one((subtask, key_group, key)));
+        let removed = if let hashbrown::hash_map::RawEntryMut::Occupied(entry) = owners
+            .raw_entry_mut()
+            .from_hash(key_hash, |(owner_subtask, owner_key_group, owner_key)| {
+                *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key
+            }) {
+            entry.remove_entry();
+            true
+        } else {
+            false
+        };
+        if !removed {
+            return false;
+        }
+
+        match owners.len() {
+            0 => {
+                *self = Self::Empty;
+                true
+            }
+            1 => {
+                let remaining = match std::mem::replace(self, Self::Empty) {
+                    Self::Multiple(owners) => {
+                        owners
+                            .into_iter()
+                            .next()
+                            .expect("one timer owner remains")
+                            .0
+                    }
+                    Self::Empty | Self::Single(_) => unreachable!("timer owners changed"),
+                };
+                *self = Self::Single(remaining);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+enum KeyedTimerOwnerIntoIter<K> {
+    Empty,
+    Single(std::iter::Once<KeyedTimerOwner<K>>),
+    Multiple(hashbrown::hash_map::IntoIter<KeyedTimerOwner<K>, ()>),
+}
+
+impl<K> Iterator for KeyedTimerOwnerIntoIter<K> {
+    type Item = KeyedTimerOwner<K>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(owners) => owners.next(),
+            Self::Multiple(owners) => owners.next().map(|(owner, ())| owner),
+        }
+    }
+}
+
+impl<K> IntoIterator for KeyedTimerOwners<K> {
+    type Item = KeyedTimerOwner<K>;
+    type IntoIter = KeyedTimerOwnerIntoIter<K>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => KeyedTimerOwnerIntoIter::Empty,
+            Self::Single(owner) => KeyedTimerOwnerIntoIter::Single(std::iter::once(owner)),
+            Self::Multiple(owners) => KeyedTimerOwnerIntoIter::Multiple(owners.into_iter()),
+        }
+    }
+}
 
 struct KeyedTimerQueue<K> {
     timers_by_timestamp: BTreeMap<i64, KeyedTimerOwners<K>>,
@@ -256,23 +428,17 @@ where
         subtask: usize,
         key_group: Option<usize>,
         key: &K,
-        key_hash: u64,
+        cached_key_hash: &mut Option<u64>,
         owner_hasher: &ahash::RandomState,
     ) {
-        let owners = self
-            .timers_by_timestamp
-            .entry(timestamp)
-            .or_insert_with(|| KeyedTimerOwners::with_hasher(owner_hasher.clone()));
-        // Check the borrowed key first so duplicate timers do not clone it.
-        match owners.raw_entry_mut().from_hash(
-            key_hash,
-            |(owner_subtask, owner_key_group, owner_key)| {
-                *owner_subtask == subtask && *owner_key_group == key_group && owner_key == key
-            },
-        ) {
-            hashbrown::hash_map::RawEntryMut::Occupied(_) => {}
-            hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
-                entry.insert_hashed_nocheck(key_hash, (subtask, key_group, key.clone()), ());
+        match self.timers_by_timestamp.entry(timestamp) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(KeyedTimerOwners::Single((subtask, key_group, key.clone())));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry
+                    .get_mut()
+                    .register(subtask, key_group, key, cached_key_hash, owner_hasher);
             }
         }
     }
@@ -283,23 +449,14 @@ where
         subtask: usize,
         key_group: Option<usize>,
         key: &K,
-        key_hash: u64,
+        cached_key_hash: &mut Option<u64>,
+        owner_hasher: &ahash::RandomState,
     ) {
         let remove_timestamp = self
             .timers_by_timestamp
             .get_mut(&timestamp)
             .is_some_and(|owners| {
-                if let hashbrown::hash_map::RawEntryMut::Occupied(entry) = owners
-                    .raw_entry_mut()
-                    .from_hash(key_hash, |(owner_subtask, owner_key_group, owner_key)| {
-                        *owner_subtask == subtask
-                            && *owner_key_group == key_group
-                            && owner_key == key
-                    })
-                {
-                    entry.remove_entry();
-                }
-                owners.is_empty()
+                owners.delete(subtask, key_group, key, cached_key_hash, owner_hasher)
             });
         if remove_timestamp {
             self.timers_by_timestamp.remove(&timestamp);
@@ -344,13 +501,6 @@ impl<K> Default for KeyedProcessTimers<K> {
 }
 
 impl<K> KeyedProcessTimers<K> {
-    fn owner_hash(&self, subtask: usize, key_group: Option<usize>, key: &K) -> u64
-    where
-        K: Hash,
-    {
-        self.owner_hasher.hash_one((subtask, key_group, key))
-    }
-
     fn queue_mut(&mut self, time_domain: KeyedTimeDomain) -> &mut KeyedTimerQueue<K> {
         match time_domain {
             KeyedTimeDomain::EventTime => &mut self.event_time,
@@ -374,18 +524,6 @@ impl<K> KeyedTimerService<'_, K>
 where
     K: Clone + Eq + Hash,
 {
-    fn key_hash(&mut self) -> u64 {
-        if let Some(hash) = self.cached_key_hash {
-            return hash;
-        }
-
-        let hash = self
-            .timers
-            .owner_hash(self.subtask, self.key_group, self.key);
-        self.cached_key_hash = Some(hash);
-        hash
-    }
-
     /// Returns the processing-time clock in milliseconds.
     pub fn current_processing_time(&self) -> i64 {
         self.current_processing_time
@@ -400,49 +538,55 @@ where
     ///
     /// Registration is deduplicated for the same key and timestamp.
     pub fn register_event_time_timer(&mut self, timestamp: i64) {
-        let key_hash = self.key_hash();
+        let cached_key_hash = &mut self.cached_key_hash;
         self.timers.event_time.register(
             timestamp,
             self.subtask,
             self.key_group,
             self.key,
-            key_hash,
+            cached_key_hash,
             &self.timers.owner_hasher,
         );
     }
 
     /// Deletes the event-time timer for the current key and timestamp.
     pub fn delete_event_time_timer(&mut self, timestamp: i64) {
-        let key_hash = self.key_hash();
-        self.timers
-            .event_time
-            .delete(timestamp, self.subtask, self.key_group, self.key, key_hash);
+        let cached_key_hash = &mut self.cached_key_hash;
+        self.timers.event_time.delete(
+            timestamp,
+            self.subtask,
+            self.key_group,
+            self.key,
+            cached_key_hash,
+            &self.timers.owner_hasher,
+        );
     }
 
     /// Registers one processing-time timer for the current key.
     ///
     /// Registration is deduplicated for the same key and timestamp.
     pub fn register_processing_time_timer(&mut self, timestamp: i64) {
-        let key_hash = self.key_hash();
+        let cached_key_hash = &mut self.cached_key_hash;
         self.timers.processing_time.register(
             timestamp,
             self.subtask,
             self.key_group,
             self.key,
-            key_hash,
+            cached_key_hash,
             &self.timers.owner_hasher,
         );
     }
 
     /// Deletes the processing-time timer for the current key and timestamp.
     pub fn delete_processing_time_timer(&mut self, timestamp: i64) {
-        let key_hash = self.key_hash();
+        let cached_key_hash = &mut self.cached_key_hash;
         self.timers.processing_time.delete(
             timestamp,
             self.subtask,
             self.key_group,
             self.key,
-            key_hash,
+            cached_key_hash,
+            &self.timers.owner_hasher,
         );
     }
 }
@@ -765,7 +909,7 @@ where
                 break;
             };
 
-            for ((subtask, key_group, key), ()) in owners {
+            for (subtask, key_group, key) in owners {
                 let state = keyed_process_state_get_or_insert_with(
                     &mut self.states,
                     subtask,
@@ -920,5 +1064,114 @@ where
 
     fn next_processing_time_timer(&self) -> Option<i64> {
         self.timers.processing_time.next_timestamp()
+    }
+}
+
+#[cfg(test)]
+mod keyed_timer_owner_tests {
+    use super::{KeyedTimerOwners, KeyedTimerQueue};
+    use std::hash::Hash;
+
+    fn register<K>(
+        queue: &mut KeyedTimerQueue<K>,
+        owner_hasher: &ahash::RandomState,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+    ) where
+        K: Clone + Eq + Hash,
+    {
+        let mut cached_key_hash = None;
+        queue.register(
+            timestamp,
+            subtask,
+            key_group,
+            key,
+            &mut cached_key_hash,
+            owner_hasher,
+        );
+    }
+
+    fn delete<K>(
+        queue: &mut KeyedTimerQueue<K>,
+        owner_hasher: &ahash::RandomState,
+        timestamp: i64,
+        subtask: usize,
+        key_group: Option<usize>,
+        key: &K,
+    ) where
+        K: Clone + Eq + Hash,
+    {
+        let mut cached_key_hash = None;
+        queue.delete(
+            timestamp,
+            subtask,
+            key_group,
+            key,
+            &mut cached_key_hash,
+            owner_hasher,
+        );
+    }
+
+    #[test]
+    fn one_owner_deadline_stays_inline_and_deduplicates() {
+        let owner_hasher = ahash::RandomState::new();
+        let mut queue = KeyedTimerQueue::default();
+
+        let alpha = "alpha".to_owned();
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+
+        assert!(matches!(
+            queue.timers_by_timestamp.get(&10),
+            Some(KeyedTimerOwners::Single((0, Some(1), key))) if key == "alpha"
+        ));
+        assert_eq!(queue.next_timestamp(), Some(10));
+    }
+
+    #[test]
+    fn shared_deadline_promotes_then_returns_inline_after_delete() {
+        let owner_hasher = ahash::RandomState::new();
+        let mut queue = KeyedTimerQueue::default();
+        let alpha = "alpha".to_owned();
+        let beta = "beta".to_owned();
+
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        register(&mut queue, &owner_hasher, 10, 1, Some(2), &beta);
+        register(&mut queue, &owner_hasher, 10, 1, Some(2), &beta);
+        assert!(matches!(
+            queue.timers_by_timestamp.get(&10),
+            Some(KeyedTimerOwners::Multiple(owners)) if owners.len() == 2
+        ));
+
+        delete(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        assert!(matches!(
+            queue.timers_by_timestamp.get(&10),
+            Some(KeyedTimerOwners::Single((1, Some(2), key))) if key == "beta"
+        ));
+
+        let (_, owners) = queue.pop_due(10).expect("the deadline is due");
+        assert_eq!(
+            owners.into_iter().collect::<Vec<_>>(),
+            vec![(1, Some(2), beta)]
+        );
+        assert_eq!(queue.next_timestamp(), None);
+    }
+
+    #[test]
+    fn deleting_the_last_shared_deadline_owner_removes_the_deadline() {
+        let owner_hasher = ahash::RandomState::new();
+        let mut queue = KeyedTimerQueue::default();
+        let alpha = "alpha".to_owned();
+        let beta = "beta".to_owned();
+
+        register(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        register(&mut queue, &owner_hasher, 10, 1, Some(1), &beta);
+
+        delete(&mut queue, &owner_hasher, 10, 0, Some(1), &alpha);
+        delete(&mut queue, &owner_hasher, 10, 1, Some(1), &beta);
+
+        assert_eq!(queue.next_timestamp(), None);
     }
 }

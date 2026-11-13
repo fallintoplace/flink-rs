@@ -855,7 +855,12 @@ impl KeyedProcessFunction<HashCountingKey, (HashCountingKey, usize), ()>
                 .timer_service()
                 .register_event_time_timer(timestamp as i64);
         }
-        assert_eq!(value.0.hash_count.load(Ordering::SeqCst), 1);
+        let expected_hashes = if value.0.value == 1 { 0 } else { 1 };
+        assert_eq!(
+            value.0.hash_count.load(Ordering::SeqCst),
+            expected_hashes,
+            "timer owner hashes should be skipped for unique deadlines and reused for shared deadlines"
+        );
         Ok(Vec::new())
     }
 
@@ -869,17 +874,27 @@ impl KeyedProcessFunction<HashCountingKey, (HashCountingKey, usize), ()>
 }
 
 #[test]
-fn keyed_timer_service_hashes_the_key_once_for_many_registrations() {
-    let hash_count = Arc::new(AtomicUsize::new(0));
+fn keyed_timer_service_skips_unique_owner_hashes_and_reuses_shared_owner_hashes() {
+    let first_hash_count = Arc::new(AtomicUsize::new(0));
+    let second_hash_count = Arc::new(AtomicUsize::new(0));
     let environment = ExecutionEnvironment::new();
     environment
-        .from_collection([(
-            HashCountingKey {
-                value: 1,
-                hash_count: Arc::clone(&hash_count),
-            },
-            64,
-        )])
+        .from_collection([
+            (
+                HashCountingKey {
+                    value: 1,
+                    hash_count: Arc::clone(&first_hash_count),
+                },
+                64,
+            ),
+            (
+                HashCountingKey {
+                    value: 2,
+                    hash_count: Arc::clone(&second_hash_count),
+                },
+                64,
+            ),
+        ])
         .key_by(|(key, _)| HashCountingKey {
             value: key.value,
             hash_count: Arc::clone(&key.hash_count),
