@@ -83,6 +83,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Local text output
+
+`DataStream::write_text_file` writes each `Display` value on its own line to a
+local path. The sink creates parent directories, truncates the output when an
+execution starts, omits event-time timestamps, and flushes when it closes. If
+upstream processing fails, records already written remain in the file. Use it
+for local bounded jobs; it does not provide checkpointed file commits or
+recovery.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection(["first", "second"])
+        .write_text_file("output/lines.txt");
+    environment.execute()?;
+    Ok(())
+}
+```
+
 ## Timestamps and control events
 
 Use `StreamRecord` to attach timestamps to values. Transformations preserve
