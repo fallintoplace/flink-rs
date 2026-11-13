@@ -60,6 +60,7 @@ behavior, not just a similarly named API.
 - [x] Polling-source open and close lifecycle hooks
 - [x] Typed local JSON Lines source with blank-line skipping
 - [x] Serde-encoded local JSON Lines sink
+- [x] Typed local CSV source with header and no-header modes
 - [x] Flink key-group hash mixing, owner ranges, and subtask assignment
       primitives; keyed reduce and window state carry their owner in the local
       executor
