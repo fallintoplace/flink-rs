@@ -35,12 +35,15 @@ mod assigner_impls;
 mod environment_sources;
 mod json_lines_file_sink;
 mod json_lines_file_source;
+mod keyed_sum;
 mod timer_index;
 mod trigger_context;
 mod window_timers;
 use self::timer_index::*;
 use self::window_timers::*;
 mod windowed_stream;
+
+pub use self::keyed_sum::SumValue;
 
 type ReducerFn<T> = Arc<dyn Fn(&T, &T) -> Result<T, String> + Send + Sync>;
 type WindowExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
