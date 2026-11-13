@@ -22,6 +22,36 @@ and `close` hooks wrap processing in bounded and polling pipelines. Rich
 bounded sources provide a `SourceContext` for records, timestamps, watermarks,
 and control events.
 
+## JSON Lines files
+
+`ExecutionEnvironment::from_json_lines_file` reads a local JSON Lines file and
+deserializes each nonblank line into a Serde type. Add `serde` with its `derive`
+feature to derive `Deserialize` for your row type. Blank lines are skipped,
+including whitespace-only lines. Each JSON value must fit on one line. CRLF
+files and a final line without a newline are supported. Records have no
+event-time timestamp. The source reopens the file on each execution, and parse
+errors stop the source with the file path and line number.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+#[derive(Clone, serde::Deserialize)]
+struct Click {
+    user_id: u64,
+    page: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    let clicks = environment
+        .from_json_lines_file::<Click>("input/clicks.jsonl")
+        .collect();
+    environment.execute()?;
+    println!("{} clicks read", clicks.len()?);
+    Ok(())
+}
+```
+
 ## Timestamps and control events
 
 Use `StreamRecord` to attach timestamps to values. Transformations preserve
