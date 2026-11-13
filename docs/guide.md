@@ -110,6 +110,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Gzip JSON Lines files
+
+`ExecutionEnvironment::from_gzip_json_lines_file` reads a gzip-compressed JSON
+Lines file one line at a time. Each nonblank line is deserialized into a Serde
+type. Blank and whitespace-only lines are skipped. Parse and decompression
+errors include the file path and line number. Records have no event-time
+timestamp.
+
+`DataStream::write_gzip_json_lines_file` serializes each value as compact JSON
+on one line. It creates parent directories, truncates the file for each
+execution, and finalizes the gzip member on close.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Event {
+    sequence: u64,
+    message: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_gzip_json_lines_file::<Event>("input/events.jsonl.gz")
+        .write_gzip_json_lines_file("output/events.jsonl.gz");
+    environment.execute()?;
+    Ok(())
+}
+```
+
 ## Timestamps and control events
 
 Use `StreamRecord` to attach timestamps to values. Transformations preserve
