@@ -10,13 +10,20 @@ use flink_rs_streaming::{
     SlidingEventTimeWindows, StreamRecord, TumblingEventTimeWindows,
 };
 
-/// One key/value record used by Flink's streaming window benchmark.
+/// One public key/value record for benchmark consumers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BenchmarkRecord {
     /// Grouping key.
     pub key: i64,
     /// Record value.
     pub value: i64,
+}
+
+/// Internal source layout matching Flink JMH's `int` key and `long` value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WindowBenchmarkRecord {
+    key: i32,
+    value: i64,
 }
 
 /// A selected workload from Apache Flink's `WindowBenchmarks` or `KeyByBenchmarks`.
@@ -30,9 +37,9 @@ pub enum FlinkJmhWorkload {
     SlidingWindow,
     /// Event-time sessions with a 500-second inactivity gap.
     SessionWindow,
-    /// Tuple key extraction with ten keys and a local per-key sink reducer.
+    /// Tuple key extraction with ten keys and a discarding sink.
     TupleKeyBy,
-    /// Array key extraction with ten keys and a local per-key sink reducer.
+    /// Array key extraction with ten keys and a discarding sink.
     ArrayKeyBy,
 }
 
@@ -82,51 +89,46 @@ fn run_window(
         .from_record_source(move || {
             (0..record_count).map(|counter| {
                 StreamRecord::with_timestamp(
-                    BenchmarkRecord {
-                        key: (counter % 1_000) as i64,
+                    WindowBenchmarkRecord {
+                        key: (counter % 1_000) as i32,
                         value: counter as i64,
                     },
                     counter as i64,
                 )
             })
         })
-        .map(|record| BenchmarkRecord {
+        .map(|record| WindowBenchmarkRecord {
             key: record.key,
             value: record.value.wrapping_mul(2),
         })
         .key_by(|record| record.key);
-    let output = match workload {
-        FlinkJmhWorkload::GlobalWindow => input
-            .window(GlobalWindows::new())
-            .reduce(sum_record)
-            .collect_records(),
+    let windowed = match workload {
+        FlinkJmhWorkload::GlobalWindow => input.window(GlobalWindows::new()).reduce(sum_record),
         FlinkJmhWorkload::TumblingWindow => input
             .window(TumblingEventTimeWindows::new(10_000_000, 0).map_err(|e| e.to_string())?)
-            .reduce(sum_record)
-            .collect_records(),
+            .reduce(sum_record),
         FlinkJmhWorkload::SlidingWindow => input
             .window(
                 SlidingEventTimeWindows::new(10_000_000, 1_000_000, 0)
                     .map_err(|e| e.to_string())?,
             )
-            .reduce(sum_record)
-            .collect_records(),
+            .reduce(sum_record),
         FlinkJmhWorkload::SessionWindow => input
             .window(
                 EventTimeSessionWindows::with_gap(Duration::from_millis(500_000))
                     .map_err(|e| e.to_string())?,
             )
-            .reduce(sum_record)
-            .collect_records(),
+            .reduce(sum_record),
         FlinkJmhWorkload::TupleKeyBy | FlinkJmhWorkload::ArrayKeyBy => {
             unreachable!("key-by workloads use their own record layouts")
         }
     };
     if verify_output {
-        finish_records(&environment, output, |record| {
+        finish_records(&environment, windowed.collect_records(), |record| {
             (record.key as u64, record.value as u64)
         })
     } else {
+        let _output = windowed.collect_records();
         environment.execute().map_err(|error| error.to_string())?;
         Ok(BenchmarkSummary {
             output_records: 0,
@@ -159,8 +161,11 @@ fn finish_records<T: Clone>(
     })
 }
 
-fn sum_record(previous: &BenchmarkRecord, current: &BenchmarkRecord) -> BenchmarkRecord {
-    BenchmarkRecord {
+fn sum_record(
+    previous: &WindowBenchmarkRecord,
+    current: &WindowBenchmarkRecord,
+) -> WindowBenchmarkRecord {
+    WindowBenchmarkRecord {
         key: previous.key,
         value: previous.value.wrapping_add(current.value),
     }

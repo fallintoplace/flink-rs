@@ -107,19 +107,174 @@ pub(super) fn execute_incremental_graph_with_dispatch(
     let has_polling_sources = sources
         .iter()
         .any(|source| matches!(&source.source, IncrementalSource::Polling(_)));
+    // from_record_source iterators emit records and a runtime final watermark only.
+    // They start active and cannot emit idle status events, so skip status normalization.
+    let direct_iterator_dispatch = single_event_dispatch
+        && sources.len() == 1
+        && matches!(&sources[0].source, IncrementalSource::Iterator { .. });
+    let direct_iterator_map_sink_dispatch = direct_iterator_dispatch
+        && order.len() == 3
+        && matches!(&ordered_nodes[1].operator, Operator::Map(_))
+        && matches!(&ordered_nodes[2].operator, Operator::Sink { .. });
+    let loop_config = IncrementalSourceLoopConfig {
+        graph: &graph,
+        order: &order,
+        ordered_nodes: &ordered_nodes,
+        linear_dispatch,
+        single_event_dispatch,
+        has_polling_sources,
+    };
+    let (execution, loop_operators) = if direct_iterator_map_sink_dispatch {
+        execute_incremental_source_loop::<DirectIteratorMapSinkDispatch>(
+            loop_config,
+            &mut sources,
+            operators,
+            &mut union_states,
+        )
+    } else if direct_iterator_dispatch {
+        execute_incremental_source_loop::<DirectIteratorEventDispatch>(
+            loop_config,
+            &mut sources,
+            operators,
+            &mut union_states,
+        )
+    } else {
+        execute_incremental_source_loop::<SourceStatusEventDispatch>(
+            loop_config,
+            &mut sources,
+            operators,
+            &mut union_states,
+        )
+    };
+    operators = loop_operators;
 
+    let execution = with_cleanup_failures(
+        execution,
+        close_incremental_sinks(&opened_sinks, &graph.nodes),
+    );
+    let execution = with_cleanup_failures(
+        execution,
+        close_incremental_operators(&opened_operators, &mut operators, &graph.nodes),
+    );
+    let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
+    let metrics = incremental_metrics(&order, &counters);
+
+    Ok(ExecutionReport {
+        plan: graph.plan,
+        node_metrics: metrics,
+    })
+}
+
+trait SingleEventSourceDispatch {
+    const DIRECT_ITERATOR: bool;
+
+    fn process_single_event(
+        event: RuntimeEvent,
+        status: &mut WatermarkStatus,
+        producer_index: usize,
+        order: &[StreamNodeId],
+        nodes: &[&OperatorNode],
+        operators: &mut IncrementalOperators,
+        counters: &mut ExecutionCounters,
+    ) -> Result<(), ExecutionError>;
+}
+
+#[derive(Clone, Copy)]
+struct IncrementalSourceLoopConfig<'a> {
+    graph: &'a ExecutableGraph,
+    order: &'a [StreamNodeId],
+    ordered_nodes: &'a [&'a OperatorNode],
+    linear_dispatch: bool,
+    single_event_dispatch: bool,
+    has_polling_sources: bool,
+}
+
+struct SourceStatusEventDispatch;
+impl SingleEventSourceDispatch for SourceStatusEventDispatch {
+    const DIRECT_ITERATOR: bool = false;
+
+    fn process_single_event(
+        event: RuntimeEvent,
+        status: &mut WatermarkStatus,
+        producer_index: usize,
+        order: &[StreamNodeId],
+        nodes: &[&OperatorNode],
+        operators: &mut IncrementalOperators,
+        counters: &mut ExecutionCounters,
+    ) -> Result<(), ExecutionError> {
+        process_linear_source_event(
+            event,
+            status,
+            producer_index,
+            order,
+            nodes,
+            operators,
+            counters,
+        )
+    }
+}
+struct DirectIteratorEventDispatch;
+impl SingleEventSourceDispatch for DirectIteratorEventDispatch {
+    const DIRECT_ITERATOR: bool = true;
+
+    fn process_single_event(
+        event: RuntimeEvent,
+        _status: &mut WatermarkStatus,
+        producer_index: usize,
+        order: &[StreamNodeId],
+        nodes: &[&OperatorNode],
+        operators: &mut IncrementalOperators,
+        counters: &mut ExecutionCounters,
+    ) -> Result<(), ExecutionError> {
+        process_linear_single_event(event, producer_index, order, nodes, operators, counters)
+    }
+}
+
+struct DirectIteratorMapSinkDispatch;
+impl SingleEventSourceDispatch for DirectIteratorMapSinkDispatch {
+    const DIRECT_ITERATOR: bool = true;
+
+    fn process_single_event(
+        event: RuntimeEvent,
+        _status: &mut WatermarkStatus,
+        producer_index: usize,
+        order: &[StreamNodeId],
+        nodes: &[&OperatorNode],
+        _operators: &mut IncrementalOperators,
+        counters: &mut ExecutionCounters,
+    ) -> Result<(), ExecutionError> {
+        process_linear_map_sink_event(event, producer_index, order, nodes, counters)
+    }
+}
+
+fn execute_incremental_source_loop<D: SingleEventSourceDispatch>(
+    config: IncrementalSourceLoopConfig<'_>,
+    sources: &mut [IncrementalSourceState],
+    mut operators: IncrementalOperators,
+    union_states: &mut HashMap<StreamNodeId, UnionEventMerger>,
+) -> (
+    Result<ExecutionCounters, ExecutionError>,
+    IncrementalOperators,
+) {
+    let IncrementalSourceLoopConfig {
+        graph,
+        order,
+        ordered_nodes,
+        linear_dispatch,
+        single_event_dispatch,
+        has_polling_sources,
+    } = config;
     let execution = (|| {
-        run_rich_bounded_sources(&mut sources, &graph.nodes)?;
+        run_rich_bounded_sources(sources, &graph.nodes)?;
         let mut counters = ExecutionCounters::default();
         let mut next_source_index = 0;
-
         loop {
             let (max_wait, timer_snapshots) = if has_polling_sources {
                 prepare_polling_source_wait(
-                    &order,
+                    order,
                     &graph.nodes,
                     &mut operators,
-                    &mut union_states,
+                    union_states,
                     &mut counters,
                 )?
             } else {
@@ -130,7 +285,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                 let result = poll_incremental_source(source, &graph.nodes, max_wait)?;
                 (0, result, max_wait)
             } else {
-                poll_multi_source(&mut sources, &graph.nodes, max_wait, &mut next_source_index)?
+                poll_multi_source(sources, &graph.nodes, max_wait, &mut next_source_index)?
             };
             let source_node_id = sources[source_index].node_id;
             let source_order_index = sources[source_index].order_index;
@@ -144,23 +299,22 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                 process_polling_source_wait(
                     Duration::ZERO,
                     &timer_snapshots,
-                    &order,
+                    order,
                     &graph.nodes,
                     &mut operators,
-                    &mut union_states,
+                    union_states,
                     &mut counters,
                 )?;
             }
-
             match result {
                 RuntimeSourcePoll::Event(event) => {
-                    if single_event_dispatch {
-                        process_linear_source_event(
+                    if D::DIRECT_ITERATOR || single_event_dispatch {
+                        D::process_single_event(
                             event,
                             &mut sources[source_index].status,
                             source_order_index,
-                            &order,
-                            &ordered_nodes,
+                            order,
+                            ordered_nodes,
                             &mut operators,
                             &mut counters,
                         )?;
@@ -175,8 +329,8 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                                 process_linear_incremental_output(
                                     output,
                                     source_order_index,
-                                    &order,
-                                    &ordered_nodes,
+                                    order,
+                                    ordered_nodes,
                                     &mut operators,
                                     &mut counters,
                                 )?;
@@ -184,10 +338,10 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                                 process_incremental_output(
                                     output,
                                     source_order_index,
-                                    &order,
+                                    order,
                                     &graph.nodes,
                                     &mut operators,
-                                    &mut union_states,
+                                    union_states,
                                     &mut counters,
                                 )?;
                             }
@@ -209,10 +363,10 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     process_polling_source_wait(
                         waited,
                         &timer_snapshots,
-                        &order,
+                        order,
                         &graph.nodes,
                         &mut operators,
-                        &mut union_states,
+                        union_states,
                         &mut counters,
                     )?;
                 }
@@ -225,10 +379,10 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                                 WatermarkStatus::Active,
                             )]),
                             source_order_index,
-                            &order,
+                            order,
                             &graph.nodes,
                             &mut operators,
-                            &mut union_states,
+                            union_states,
                             &mut counters,
                         )?;
                     }
@@ -238,20 +392,18 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                                 flink_rs_core::Watermark::MAX,
                             )]),
                             source_order_index,
-                            &order,
+                            order,
                             &graph.nodes,
                             &mut operators,
-                            &mut union_states,
+                            union_states,
                             &mut counters,
                         )?;
                     }
-
                     sources[source_index].finished = true;
                     close_source(&mut sources[source_index], &graph.nodes)?;
                     if !sources.iter().all(|source| source.finished) {
                         continue;
                     }
-
                     for (index, node_id) in order.iter().enumerate() {
                         let Some(operator) = operators.get_mut(node_id.index()) else {
                             continue;
@@ -261,10 +413,10 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                         emit_incremental_output(
                             output,
                             index,
-                            &order,
+                            order,
                             &graph.nodes,
                             &mut operators,
-                            &mut union_states,
+                            union_states,
                             &mut counters,
                         )?;
                     }
@@ -273,24 +425,8 @@ pub(super) fn execute_incremental_graph_with_dispatch(
             }
         }
     })();
-
-    let execution = with_cleanup_failures(
-        execution,
-        close_incremental_sinks(&opened_sinks, &graph.nodes),
-    );
-    let execution = with_cleanup_failures(
-        execution,
-        close_incremental_operators(&opened_operators, &mut operators, &graph.nodes),
-    );
-    let counters = with_cleanup_failures(execution, close_sources(&mut sources, &graph.nodes))?;
-    let metrics = incremental_metrics(&order, &counters);
-
-    Ok(ExecutionReport {
-        plan: graph.plan,
-        node_metrics: metrics,
-    })
+    (execution, operators)
 }
-
 fn incremental_metrics(order: &[StreamNodeId], counters: &ExecutionCounters) -> Vec<NodeMetrics> {
     order
         .iter()

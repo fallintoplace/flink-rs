@@ -12,9 +12,9 @@ fn workloads(c: &mut Criterion) {
     let array_key_by_records = record_count("FLINK_RS_JMH_ARRAY_KEYBY_RECORDS", window_records);
     let filter = std::env::var("FLINK_RS_JMH_FILTER").unwrap_or_default();
     let mut group = c.benchmark_group("apache_flink_jmh_port");
-    group.sample_size(10);
-    group.warm_up_time(Duration::from_millis(100));
-    group.measurement_time(Duration::from_millis(500));
+    group.sample_size(30);
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(4));
 
     for (name, workload, records) in [
         (
