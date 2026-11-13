@@ -201,6 +201,165 @@ fn rich_window_process_can_emit_side_outputs() {
     );
 }
 
+struct ClearingRichWindowProcess {
+    tag: Option<OutputTag<String>>,
+    clear_events: Arc<Mutex<Vec<(i64, i64)>>>,
+}
+
+impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32> for ClearingRichWindowProcess {
+    fn process(
+        &mut self,
+        _key: &char,
+        _context: WindowProcessContext<'_, W>,
+        contents: WindowContents<'_, (char, i32)>,
+    ) -> Result<Vec<i32>, String> {
+        Ok(vec![contents.map(|(_, value)| *value).sum()])
+    }
+
+    fn clear(&mut self, context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        self.clear_events.lock().unwrap().push((
+            context.window().max_timestamp(),
+            context.current_watermark(),
+        ));
+        if let Some(tag) = &self.tag {
+            context.output(
+                tag,
+                format!(
+                    "{}:{}",
+                    context.window().max_timestamp(),
+                    context.current_watermark()
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+struct ProcessingTimeClearingRichWindowProcess {
+    clear_events: Arc<Mutex<Vec<(i64, i64)>>>,
+}
+
+impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32>
+    for ProcessingTimeClearingRichWindowProcess
+{
+    fn process(
+        &mut self,
+        _key: &char,
+        _context: WindowProcessContext<'_, W>,
+        contents: WindowContents<'_, (char, i32)>,
+    ) -> Result<Vec<i32>, String> {
+        Ok(vec![contents.map(|(_, value)| *value).sum()])
+    }
+
+    fn clear(&mut self, context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        self.clear_events.lock().unwrap().push((
+            context.window().max_timestamp(),
+            context.current_processing_time(),
+        ));
+        Ok(())
+    }
+}
+
+#[test]
+fn rich_window_process_clears_purged_windows_and_emits_side_outputs() {
+    let environment = ExecutionEnvironment::new();
+    let tag = OutputTag::<String>::new("window-clear");
+    let function_tag = tag.clone();
+    let clear_events = Arc::new(Mutex::new(Vec::new()));
+    let function_clear_events = Arc::clone(&clear_events);
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 5), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .trigger(FireAndPurge)
+        .unwrap()
+        .process_rich(move || ClearingRichWindowProcess {
+            tag: Some(function_tag.clone()),
+            clear_events: Arc::clone(&function_clear_events),
+        });
+    let main = processed.collect_records();
+    let cleared = processed.get_side_output(&tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main.values().unwrap(),
+        vec![StreamRecord::with_timestamp(5, 9)]
+    );
+    assert_eq!(
+        cleared.values().unwrap(),
+        vec![StreamRecord::with_timestamp("9:9".to_owned(), 9)]
+    );
+    assert_eq!(*clear_events.lock().unwrap(), vec![(9, 9)]);
+}
+
+#[test]
+fn rich_window_process_clears_after_allowed_lateness() {
+    let environment = ExecutionEnvironment::new();
+    let tag = OutputTag::<String>::new("window-clear");
+    let function_tag = tag.clone();
+    let clear_events = Arc::new(Mutex::new(Vec::new()));
+    let function_clear_events = Arc::clone(&clear_events);
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 2)),
+            StreamElement::Watermark(Watermark::new(14)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .process_rich(move || ClearingRichWindowProcess {
+            tag: Some(function_tag.clone()),
+            clear_events: Arc::clone(&function_clear_events),
+        });
+    let cleared = processed.get_side_output(&tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        cleared.values().unwrap(),
+        vec![StreamRecord::with_timestamp("9:14".to_owned(), 9)]
+    );
+    assert_eq!(*clear_events.lock().unwrap(), vec![(9, 14)]);
+}
+
+#[test]
+fn rich_window_process_clears_processing_time_windows() {
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let clock = Arc::clone(&clock_calls);
+    let environment = ExecutionEnvironment::with_processing_time_provider(move || {
+        if clock.fetch_add(1, Ordering::SeqCst) < 2 {
+            5
+        } else {
+            20
+        }
+    });
+    let clear_events = Arc::new(Mutex::new(Vec::new()));
+    let function_clear_events = Arc::clone(&clear_events);
+    let processed = environment
+        .from_records([StreamRecord::with_timestamp(('x', 7), 1)])
+        .key_by(|(key, _)| *key)
+        .processing_time_window(TumblingProcessingTimeWindows::new(10, 0).unwrap())
+        .process_rich(move || ProcessingTimeClearingRichWindowProcess {
+            clear_events: Arc::clone(&function_clear_events),
+        })
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(*clear_events.lock().unwrap(), vec![(9, 20)]);
+    assert_eq!(
+        processed.values().unwrap(),
+        vec![StreamRecord::with_timestamp(7, 9)]
+    );
+}
+
 #[test]
 fn window_process_side_outputs_keep_watermarks_before_their_first_record() {
     let environment = ExecutionEnvironment::new();
@@ -687,4 +846,71 @@ fn rich_window_process_closes_after_a_timer_callback_fails() {
         }) if node_id == process_node && message == "rich window timer failed"
     ));
     assert_eq!(*events.lock().unwrap(), vec!["open", "process", "close"]);
+}
+
+struct FailingClearRichWindowProcess {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32>
+    for FailingClearRichWindowProcess
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("open");
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        _key: &char,
+        _context: WindowProcessContext<'_, W>,
+        contents: WindowContents<'_, (char, i32)>,
+    ) -> Result<Vec<i32>, String> {
+        self.events.lock().unwrap().push("process");
+        Ok(vec![contents.map(|(_, value)| *value).sum()])
+    }
+
+    fn clear(&mut self, _context: WindowProcessContext<'_, W>) -> Result<(), String> {
+        self.events.lock().unwrap().push("clear");
+        Err("rich window clear failed".to_owned())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events.lock().unwrap().push("close");
+        Ok(())
+    }
+}
+
+#[test]
+fn rich_window_process_closes_after_clear_fails() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let function_events = Arc::clone(&events);
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .process_rich(move || FailingClearRichWindowProcess {
+            events: Arc::clone(&function_events),
+        });
+    let process_node = processed.node_id();
+    processed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: None,
+            message,
+            ..
+        }) if node_id == process_node && message == "rich window clear failed"
+    ));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["open", "process", "clear", "close"]
+    );
 }

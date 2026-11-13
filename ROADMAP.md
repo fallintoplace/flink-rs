@@ -57,7 +57,7 @@ behavior, not just a similarly named API.
 - [x] Keyed window process callbacks with borrowed input records, window clock
       context, typed side outputs, session merge ordering, and fallible callbacks
 - [x] Rich keyed window processing with per-execution factories and open/close
-      lifecycle hooks
+      lifecycle hooks plus per-window cleanup callbacks
 - [x] Window `min_by`/`max_by` selection with first/last tie policies,
       fallible selectors, and stable tie order across session merges
 - [x] Fallible window aggregation with record-indexed callback errors

@@ -113,6 +113,18 @@ where
                         message,
                     })?;
             }
+            timer_context
+                .operation
+                .clear(WindowProcessContext {
+                    window: &window,
+                    current_watermark: timer_context.current_watermark,
+                    current_processing_time: timer_context.current_processing_time,
+                    side_outputs: None,
+                })
+                .map_err(|message| BatchError {
+                    record_index: None,
+                    message,
+                })?;
             if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
                 remove_window_from_index(windows_by_key, &key, &window);
             }
@@ -257,6 +269,18 @@ where
                             message,
                         })?;
                 }
+                timer_context
+                    .operation
+                    .clear(WindowProcessContext {
+                        window: &window,
+                        current_watermark: timer_context.current_watermark,
+                        current_processing_time: timer_context.current_processing_time,
+                        side_outputs: None,
+                    })
+                    .map_err(|message| BatchError {
+                        record_index: None,
+                        message,
+                    })?;
                 if let Some(windows_by_key) = windows_by_key.as_deref_mut() {
                     remove_window_from_index(windows_by_key, &key, &window);
                 }
