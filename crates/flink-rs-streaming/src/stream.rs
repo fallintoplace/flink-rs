@@ -296,22 +296,44 @@ trait WindowOperation<K: 'static, T, W: Window, ACC, OUT>: Send + Sync + 'static
         false
     }
 
+    fn side_output_buffer(&self) -> Option<&WindowSideOutputBuffer> {
+        None
+    }
+
+    fn take_side_outputs(&self) -> WindowSideOutputMap {
+        HashMap::new()
+    }
+
     fn needs_processing_time_context(&self) -> bool {
         false
     }
 }
+
+type WindowSideOutputMap = HashMap<String, Vec<RuntimeEvent>>;
+type WindowSideOutputBuffer = Mutex<WindowSideOutputMap>;
 
 enum WindowResults<OUT> {
     One(Arc<OUT>),
     Many(Vec<Arc<OUT>>),
 }
 
-/// Read-only information available while a keyed window is processed.
-#[derive(Debug)]
+/// Window metadata and side-output access available while a keyed window is processed.
 pub struct WindowProcessContext<'a, W: Window> {
     window: &'a W,
     current_watermark: i64,
     current_processing_time: i64,
+    side_outputs: Option<&'a WindowSideOutputBuffer>,
+}
+
+impl<W: Window + fmt::Debug> fmt::Debug for WindowProcessContext<'_, W> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WindowProcessContext")
+            .field("window", &self.window)
+            .field("current_watermark", &self.current_watermark)
+            .field("current_processing_time", &self.current_processing_time)
+            .finish()
+    }
 }
 
 impl<W: Window> Copy for WindowProcessContext<'_, W> {}
@@ -336,6 +358,25 @@ impl<W: Window> WindowProcessContext<'_, W> {
     /// Returns the current processing time in milliseconds.
     pub fn current_processing_time(&self) -> i64 {
         self.current_processing_time
+    }
+
+    /// Emits a value to a typed side output.
+    ///
+    /// Side-output records use the maximum timestamp of the window being processed.
+    pub fn output<T>(&self, tag: &OutputTag<T>, value: T)
+    where
+        T: Send + Sync + 'static,
+    {
+        let side_outputs = self
+            .side_outputs
+            .expect("window process context has a side-output buffer");
+        lock_rich_function(side_outputs)
+            .entry(tag.id().to_owned())
+            .or_default()
+            .push(RuntimeEvent::Record(RuntimeRecord::new(
+                Arc::new(value) as SharedValue,
+                Some(self.window.max_timestamp()),
+            )));
     }
 }
 
@@ -411,6 +452,7 @@ struct ProcessWindowAccumulator<K, T> {
 struct ProcessWindowOperation<K, T, W: Window, OUT> {
     function: ProcessWindowFunction<K, T, W, OUT>,
     sequence: AtomicUsize,
+    side_outputs: WindowSideOutputBuffer,
 }
 
 impl<K, T, W: Window, OUT> WindowOperation<K, T, W, ProcessWindowAccumulator<K, T>, OUT>
@@ -497,6 +539,14 @@ where
         Ok(WindowResults::Many(
             outputs.into_iter().map(Arc::new).collect(),
         ))
+    }
+
+    fn side_output_buffer(&self) -> Option<&WindowSideOutputBuffer> {
+        Some(&self.side_outputs)
+    }
+
+    fn take_side_outputs(&self) -> WindowSideOutputMap {
+        std::mem::take(&mut *lock_rich_function(&self.side_outputs))
     }
 
     fn open(&self) -> Result<(), String> {
@@ -4563,7 +4613,13 @@ where
     if result.should_fire() {
         if let Some(value) = &accumulator.value {
             let outputs = operation
-                .get_results(value, context)
+                .get_results(
+                    value,
+                    WindowProcessContext {
+                        side_outputs: operation.side_output_buffer(),
+                        ..context
+                    },
+                )
                 .map_err(|message| BatchError {
                     record_index,
                     message,

@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flink_rs_streaming::{
-    EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, OperatorStage, PollingSource,
-    PollingSourcePoll, RichWindowProcessFunction, StreamElement, StreamNodeKind, StreamRecord,
-    TriggerContext, TriggerResult, TumblingEventTimeWindows, TumblingProcessingTimeWindows,
-    Watermark, Window, WindowContents, WindowProcessContext, WindowTrigger,
+    EventTimeSessionWindows, ExecutionEnvironment, ExecutionError, OperatorStage, OutputTag,
+    PollingSource, PollingSourcePoll, RichWindowProcessFunction, StreamElement, StreamNodeKind,
+    StreamRecord, TriggerContext, TriggerResult, TumblingEventTimeWindows,
+    TumblingProcessingTimeWindows, Watermark, Window, WindowContents, WindowProcessContext,
+    WindowTrigger,
 };
 
 struct Reading {
@@ -94,6 +95,179 @@ fn window_process_receives_key_and_context_and_emits_many_borrowed_values() {
             .unwrap()
             .kind(),
         StreamNodeKind::WindowProcess
+    );
+}
+
+#[test]
+fn window_process_emits_multiple_typed_side_outputs_with_window_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let summary_tag = OutputTag::<String>::new("summary");
+    let count_tag = OutputTag::<usize>::new("count");
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(
+                Reading {
+                    site: 'a',
+                    value: 2,
+                },
+                1,
+            )),
+            StreamElement::Record(StreamRecord::with_timestamp(
+                Reading {
+                    site: 'a',
+                    value: 4,
+                },
+                2,
+            )),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|reading| reading.site)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .process({
+            let summary_tag = summary_tag.clone();
+            let count_tag = count_tag.clone();
+            move |key, context, readings| {
+                let readings = readings.collect::<Vec<_>>();
+                let total = readings.iter().map(|reading| reading.value).sum::<i32>();
+                context.output(&summary_tag, format!("{key}:{total}"));
+                context.output(&count_tag, readings.len());
+                vec![total]
+            }
+        });
+    let main = processed.collect_records();
+    let summaries = processed.get_side_output(&summary_tag).collect_records();
+    let counts = processed.get_side_output(&count_tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main.values().unwrap(),
+        vec![StreamRecord::with_timestamp(6, 9)]
+    );
+    assert_eq!(
+        summaries.values().unwrap(),
+        vec![StreamRecord::with_timestamp("a:6".to_owned(), 9)]
+    );
+    assert_eq!(
+        counts.values().unwrap(),
+        vec![StreamRecord::with_timestamp(2, 9)]
+    );
+}
+
+#[test]
+fn rich_window_process_can_emit_side_outputs() {
+    struct RichFunction {
+        tag: OutputTag<String>,
+    }
+
+    impl<W: Window> RichWindowProcessFunction<char, (char, i32), W, i32> for RichFunction {
+        fn process(
+            &mut self,
+            key: &char,
+            context: WindowProcessContext<'_, W>,
+            contents: WindowContents<'_, (char, i32)>,
+        ) -> Result<Vec<i32>, String> {
+            let total = contents.map(|(_, value)| *value).sum::<i32>();
+            context.output(&self.tag, format!("{key}:{total}"));
+            Ok(vec![total])
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let tag = OutputTag::<String>::new("rich-summary");
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 5), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .process_rich({
+            let tag = tag.clone();
+            move || RichFunction { tag: tag.clone() }
+        });
+    let main = processed.collect_records();
+    let side = processed.get_side_output(&tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main.values().unwrap(),
+        vec![StreamRecord::with_timestamp(5, 9)]
+    );
+    assert_eq!(
+        side.values().unwrap(),
+        vec![StreamRecord::with_timestamp("x:5".to_owned(), 9)]
+    );
+}
+
+#[test]
+fn window_process_side_outputs_keep_watermarks_before_their_first_record() {
+    let environment = ExecutionEnvironment::new();
+    let tag = OutputTag::<i32>::new("late-summary");
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 2), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(100))
+        .unwrap()
+        .process({
+            let tag = tag.clone();
+            move |_, context, values| {
+                let values = values.collect::<Vec<_>>();
+                if values.len() > 1 {
+                    context.output(&tag, values.iter().map(|(_, value)| *value).sum());
+                }
+                Vec::<i32>::new()
+            }
+        });
+    let downstream = processed
+        .get_side_output(&tag)
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|left, right| left + right)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(downstream.values().unwrap().is_empty());
+}
+
+#[test]
+fn window_process_side_outputs_merge_with_late_data_for_the_same_tag() {
+    let environment = ExecutionEnvironment::new();
+    let tag = OutputTag::<(char, i32)>::new("combined");
+    let processed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 3), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('x', 7), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .side_output_late_data(&tag)
+        .process({
+            let tag = tag.clone();
+            move |_, context, values| {
+                let total = values.map(|(_, value)| *value).sum::<i32>();
+                context.output(&tag, ('x', total));
+                vec![total]
+            }
+        });
+    let side = processed.get_side_output(&tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        side.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('x', 3), 9),
+            StreamRecord::with_timestamp(('x', 7), 2),
+        ]
     );
 }
 

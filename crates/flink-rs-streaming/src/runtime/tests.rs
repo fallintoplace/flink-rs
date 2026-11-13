@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::{
     ExecutionError, NodeTable, NodeTableSlots, OperatorStage, RecordAttributesCombiner,
-    execute_incremental_graph_with_dispatch, incremental_graph_order,
+    execute_incremental_graph_with_dispatch, forward_side_output_controls, incremental_graph_order,
     is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
     side_output_events,
 };
@@ -75,6 +75,33 @@ fn side_output_projection_checks_the_selected_port_and_keeps_control_events() {
     assert_eq!(absent.len(), 1);
     assert!(
         matches!(absent[0], RuntimeEvent::Watermark(watermark) if watermark == Watermark::new(5))
+    );
+}
+
+#[test]
+fn selected_side_outputs_receive_all_forwarded_control_events() {
+    let (graph, side) = side_output_graph();
+    let producer_id = graph.nodes[&side].parents[0];
+    let producer = &graph.nodes[&producer_id];
+    let marker = LatencyMarker::new(123, 456, 7);
+    let attributes = RecordAttributes::new(true);
+    let mut output = OperatorOutput::main(vec![
+        RuntimeEvent::Record(RuntimeRecord::new(Arc::new(42_i32), Some(1))),
+        RuntimeEvent::LatencyMarker(marker),
+        RuntimeEvent::RecordAttributes(attributes),
+        RuntimeEvent::Watermark(Watermark::new(5)),
+        RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle),
+    ]);
+
+    forward_side_output_controls(producer, &mut output);
+
+    let selected = side_output_events(&graph.nodes[&side], &output, "side").unwrap();
+    assert_eq!(selected.len(), 4);
+    assert!(matches!(&selected[0], RuntimeEvent::LatencyMarker(value) if *value == marker));
+    assert!(matches!(&selected[1], RuntimeEvent::RecordAttributes(value) if *value == attributes));
+    assert!(matches!(&selected[2], RuntimeEvent::Watermark(value) if *value == Watermark::new(5)));
+    assert!(
+        matches!(&selected[3], RuntimeEvent::WatermarkStatus(value) if *value == WatermarkStatus::Idle)
     );
 }
 
