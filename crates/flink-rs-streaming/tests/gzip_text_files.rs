@@ -97,6 +97,23 @@ fn gzip_text_source_reads_concatenated_members_and_supported_line_endings() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn gzip_text_source_follows_symlinks_to_regular_files() {
+    let temp = TempDir::new();
+    let target = temp.path().join("events.data.gz");
+    let link = temp.path().join("events.txt.gz");
+    fs::write(&target, gzip_member(b"first\nsecond\n")).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let environment = ExecutionEnvironment::new();
+    let records = environment.from_gzip_text_file(link).collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(records.values().unwrap(), vec!["first", "second"]);
+}
+
 #[test]
 fn gzip_text_source_reopens_the_file_for_each_execution() {
     let temp = TempDir::new();

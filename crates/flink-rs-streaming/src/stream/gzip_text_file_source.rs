@@ -45,13 +45,13 @@ impl PollingSource<String> for GzipTextFileSource {
         self.lines = None;
         self.line_number = 0;
 
-        let metadata = fs::symlink_metadata(&self.path).map_err(|error| {
+        let metadata = fs::metadata(&self.path).map_err(|error| {
             format!(
                 "failed to inspect gzip text file {}: {error}",
                 self.path.display()
             )
         })?;
-        if !metadata.file_type().is_file() {
+        if !metadata.is_file() {
             return Err(format!(
                 "gzip text source path {} is not a regular file",
                 self.path.display()
