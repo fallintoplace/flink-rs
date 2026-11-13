@@ -167,11 +167,11 @@ fn csv_file_source_reports_directory_paths_during_open() {
 }
 
 #[test]
-fn csv_file_source_keeps_valid_rows_before_a_malformed_record() {
+fn csv_file_source_keeps_valid_rows_before_a_deserialization_error() {
     let temp = TempDir::new();
     let path = temp.write(
-        "malformed.csv",
-        "item,quantity,note\ngood,1,ok\nbad,2,\"unterminated\n",
+        "invalid_value.csv",
+        "item,quantity,note\ngood,1,ok\nbad,not-a-number,no\n",
     );
     let environment = ExecutionEnvironment::new();
     let records = environment.from_csv_file::<Sale>(path).collect();
@@ -185,6 +185,26 @@ fn csv_file_source_keeps_valid_rows_before_a_malformed_record() {
             ..
         }
     ));
-    assert!(error.to_string().contains("malformed.csv"));
+    assert!(error.to_string().contains("invalid_value.csv"));
+    assert_eq!(records.values().unwrap()[0].item, "good");
+}
+
+#[test]
+fn csv_file_source_rejects_rows_with_different_field_counts() {
+    let temp = TempDir::new();
+    let path = temp.write("uneven.csv", "item,quantity,note\ngood,1,ok\nshort,2\n");
+    let environment = ExecutionEnvironment::new();
+    let records = environment.from_csv_file::<Sale>(path).collect();
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        &error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("uneven.csv"));
     assert_eq!(records.values().unwrap()[0].item, "good");
 }
