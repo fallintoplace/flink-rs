@@ -37,6 +37,8 @@ behavior, not just a similarly named API.
 
 ## DataStream API and execution
 
+- [x] Event-time, global, and processing-time windows across all input values
+      without an explicit key selector
 - [x] Bounded collection, event, and polling sources; typed map, try-map,
       flat-map, try-flat-map, filter, and try-filter on ordinary and keyed
       streams; union and sinks

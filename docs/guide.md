@@ -101,6 +101,10 @@ Keyed streams support tumbling and sliding event-time windows, as well as
 processing-time windows. Event-time and processing-time sessions can use fixed
 or value-dependent gaps.
 
+For a window over the full stream, use `window_all` or
+`processing_time_window_all`. These methods assign one shared key so values
+from different records are combined in the same window.
+
 Window triggers can hold named per-window state, register event-time and
 processing-time timers, and return fire or purge results. Merging session
 triggers can combine state and re-register timers in `on_merge`. Custom window
@@ -170,8 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let environment = ExecutionEnvironment::new();
     let result = environment
         .from_collection([1, 2, 3])
-        .key_by(|_| ())
-        .window(GlobalWindows::with_end_of_stream_trigger())
+        .window_all(GlobalWindows::with_end_of_stream_trigger())
         .reduce(|left, right| left + right)
         .collect_records();
 
