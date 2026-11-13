@@ -83,6 +83,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`DataStream::write_csv_file` writes Serde values as CSV records. Struct values
+write their field names as a header; tuple values are written by position.
+Use `write_csv_file_without_headers` when the output should not include a
+header. The sink creates parent directories, truncates the file on each
+execution, ignores event-time timestamps, and flushes on close. An empty stream
+creates an empty file.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+#[derive(serde::Serialize)]
+struct Sale {
+    item: String,
+    quantity: u32,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([Sale {
+            item: "tea".to_owned(),
+            quantity: 3,
+        }])
+        .write_csv_file("output/sales.csv");
+    environment.execute()?;
+    Ok(())
+}
+```
+
 ## Writing JSON Lines files
 
 `DataStream::write_json_lines_file` serializes each value as one JSON value per
