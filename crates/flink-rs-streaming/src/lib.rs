@@ -31,5 +31,6 @@ pub use stream::{
     RichAggregateFunction, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
     RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext, StreamBuildError,
     TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction, WindowAssigner,
-    WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+    WindowConfigurationError, WindowContents, WindowProcessContext, WindowTimeDomain,
+    WindowTrigger, WindowedStream,
 };

@@ -120,4 +120,19 @@ impl GraphBuilder {
             Operator::WindowReduce(aggregate),
         )
     }
+
+    pub(crate) fn add_window_process<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        input_type_name: &'static str,
+        process: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_stateful_unary::<I, O>(
+            parent,
+            "WindowProcess",
+            StreamNodeKind::WindowProcess,
+            input_type_name,
+            Operator::WindowReduce(process),
+        )
+    }
 }

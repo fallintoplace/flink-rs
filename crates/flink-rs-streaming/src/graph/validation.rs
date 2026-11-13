@@ -238,6 +238,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))
+            | (StreamNodeKind::WindowProcess, Operator::WindowReduce(_))
             | (StreamNodeKind::SideOutput, Operator::SideOutput(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })

@@ -99,6 +99,50 @@ where
         self
     }
 
+    /// Processes all records in each keyed window when its trigger fires.
+    ///
+    /// The callback receives the key, window context, and borrowed records in
+    /// input order. It can return zero or more output values. Each output is
+    /// timestamped with the window's maximum timestamp. Window processing
+    /// buffers every record until a trigger fires.
+    pub fn process<OUT, F>(&self, function: F) -> DataStream<OUT>
+    where
+        OUT: Send + Sync + 'static,
+        F: for<'a> Fn(&K, WindowProcessContext<'a, W>, WindowContents<'a, T>) -> Vec<OUT>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let function: Arc<ProcessWindowFn<K, T, W, OUT>> =
+            Arc::new(move |key, context, contents| Ok(function(key, context, contents)));
+        self.process_with_function(function)
+    }
+
+    /// Fallibly processes all records in each keyed window when its trigger fires.
+    ///
+    /// Callback errors fail the operator. Errors from a trigger firing on an
+    /// input record include that input's record index; timer callback errors do
+    /// not. Each output is timestamped with the window's maximum timestamp.
+    pub fn try_process<OUT, F, E>(&self, function: F) -> DataStream<OUT>
+    where
+        OUT: Send + Sync + 'static,
+        E: fmt::Display,
+        F: for<'a> Fn(
+                &K,
+                WindowProcessContext<'a, W>,
+                WindowContents<'a, T>,
+            ) -> Result<Vec<OUT>, E>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let function: Arc<ProcessWindowFn<K, T, W, OUT>> =
+            Arc::new(move |key, context, contents| {
+                function(key, context, contents).map_err(|error| error.to_string())
+            });
+        self.process_with_function(function)
+    }
+
     /// Reduces each key and window, emitting results when its
     /// configured trigger fires. Window state is local to one execution.
     pub fn reduce<F>(&self, reducer: F) -> DataStream<T>
@@ -312,6 +356,24 @@ where
         )
     }
 
+    fn process_with_function<OUT>(
+        &self,
+        function: Arc<ProcessWindowFn<K, T, W, OUT>>,
+    ) -> DataStream<OUT>
+    where
+        OUT: Send + Sync + 'static,
+    {
+        self.window_with_operation_factory(
+            move || {
+                Box::new(ProcessWindowOperation {
+                    function: Arc::clone(&function),
+                    sequence: AtomicUsize::new(0),
+                })
+            },
+            StreamNodeKind::WindowProcess,
+        )
+    }
+
     fn window_with_operation_factory<ACC, OUT, Factory>(
         &self,
         operation_factory: Factory,
@@ -320,14 +382,14 @@ where
     where
         ACC: Send + 'static,
         OUT: Send + Sync + 'static,
-        Factory: Fn() -> Box<dyn WindowOperation<T, ACC, OUT>> + Send + Sync + 'static,
+        Factory: Fn() -> Box<dyn WindowOperation<K, T, W, ACC, OUT>> + Send + Sync + 'static,
     {
         let assigner = Arc::clone(&self.assigner);
         let trigger = Arc::clone(&self.trigger);
         let stagger = self.stagger;
         let processing_time = Arc::clone(&self.stream.environment.processing_time);
         let time_domain = self.assigner.time_domain();
-        let requires_processing_time_updates = trigger.requires_processing_time_updates()
+        let trigger_requires_processing_time_updates = trigger.requires_processing_time_updates()
             || time_domain == WindowTimeDomain::ProcessingTime
             || stagger != WindowStagger::Aligned;
         let allowed_lateness = self.allowed_lateness;
@@ -337,7 +399,10 @@ where
             let assigner = Arc::clone(&assigner);
             let trigger = Arc::clone(&trigger);
             let processing_time = Arc::clone(&processing_time);
-            let operation: Arc<dyn WindowOperation<T, ACC, OUT>> = Arc::from(operation_factory());
+            let operation: Arc<dyn WindowOperation<K, T, W, ACC, OUT>> =
+                Arc::from(operation_factory());
+            let requires_processing_time_updates = trigger_requires_processing_time_updates
+                || operation.needs_processing_time_context();
             let has_lifecycle = operation.has_lifecycle();
             let process_operation = Arc::clone(&operation);
             let open_operation = Arc::clone(&operation);
@@ -528,7 +593,11 @@ where
                                         };
                                         accumulator.value = Some(
                                             process_operation
-                                                .add(accumulator.value.take(), &keyed.value)
+                                                .add(
+                                                    accumulator.value.take(),
+                                                    &keyed.key,
+                                                    &keyed.value,
+                                                )
                                                 .map_err(|message| BatchError {
                                                     record_index: Some(record_index),
                                                     message,
@@ -560,7 +629,11 @@ where
                                         apply_trigger_result(
                                             accumulator,
                                             result,
-                                            &window,
+                                            WindowProcessContext {
+                                                window: &window,
+                                                current_watermark,
+                                                current_processing_time,
+                                            },
                                             process_operation.as_ref(),
                                             Some(record_index),
                                             &mut output,
@@ -790,7 +863,7 @@ where
                                     }
 
                                     let value = process_operation
-                                        .add(value, &keyed.value)
+                                        .add(value, &keyed.key, &keyed.value)
                                         .map_err(|message| BatchError {
                                             record_index: Some(record_index),
                                             message,
@@ -854,7 +927,11 @@ where
                                         apply_trigger_result(
                                             accumulator,
                                             result,
-                                            &merged_window,
+                                            WindowProcessContext {
+                                                window: &merged_window,
+                                                current_watermark,
+                                                current_processing_time,
+                                            },
                                             process_operation.as_ref(),
                                             Some(record_index),
                                             &mut output,
@@ -1020,6 +1097,11 @@ where
                         type_name::<KeyedValue<K, T>>(),
                         window_reduce,
                     ),
+                StreamNodeKind::WindowProcess => graph.add_window_process::<KeyedValue<K, T>, OUT>(
+                    self.stream.node_id,
+                    type_name::<KeyedValue<K, T>>(),
+                    window_reduce,
+                ),
                 _ => unreachable!("window operation must use a window node kind"),
             };
             if let Some(tag_id) = &self.late_output_tag {
