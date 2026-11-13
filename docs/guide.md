@@ -52,6 +52,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Writing JSON Lines files
+
+`DataStream::write_json_lines_file` serializes each value as one JSON value per
+line. Add `serde` with its `derive` feature to derive `Serialize` for your row
+type. The sink creates parent directories, truncates the output file at the
+start of each execution, and flushes it when the sink closes. Event-time
+timestamps are not written. Records already written remain in the file if an
+upstream operation fails.
+
+```rust
+use flink_rs_streaming::ExecutionEnvironment;
+
+#[derive(serde::Serialize)]
+struct Click {
+    user_id: u64,
+    page: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([Click {
+            user_id: 7,
+            page: "/home".to_owned(),
+        }])
+        .write_json_lines_file("output/clicks.jsonl");
+    environment.execute()?;
+    Ok(())
+}
+```
+
 ## Timestamps and control events
 
 Use `StreamRecord` to attach timestamps to values. Transformations preserve
