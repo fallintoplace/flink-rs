@@ -1262,7 +1262,10 @@ mod tests {
 
     #[test]
     fn rejects_topologies_that_exceed_the_supported_size() {
-        let route = |_, _, _| Ok::<_, Infallible>(TaskEdgeRoute::single(0));
+        fn route(_: usize, _: &String, _: usize) -> Result<TaskEdgeRoute, Infallible> {
+            Ok(TaskEdgeRoute::single(0))
+        }
+
         assert_eq!(
             new_edge(usize::MAX, 1, 1, route).err().unwrap(),
             TaskEdgeConfigurationError::TopologyTooLarge
