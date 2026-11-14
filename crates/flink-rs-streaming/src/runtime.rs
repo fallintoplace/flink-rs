@@ -377,6 +377,7 @@ struct IncrementalSourceState {
     source: IncrementalSource,
     status: WatermarkStatus,
     finished: bool,
+    open_attempted: bool,
     closed: bool,
 }
 

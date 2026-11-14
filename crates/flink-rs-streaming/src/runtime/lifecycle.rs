@@ -26,6 +26,7 @@ pub(super) fn open_sources(
         let node = nodes
             .get(&source.node_id)
             .expect("validated incremental source node");
+        source.open_attempted = true;
         callback(node, OperatorStage::Open, None, || source.source.open())?;
     }
     Ok(())
@@ -115,6 +116,9 @@ pub(super) fn close_source(
         return Ok(());
     }
     source.closed = true;
+    if !source.open_attempted {
+        return Ok(());
+    }
     let node = nodes
         .get(&source.node_id)
         .expect("validated incremental source node");
@@ -344,6 +348,7 @@ mod tests {
                 })),
                 status: WatermarkStatus::Active,
                 finished: false,
+                open_attempted: false,
                 closed: false,
             })
             .collect::<Vec<_>>();
@@ -379,6 +384,47 @@ mod tests {
 
         assert!(close_sources(&mut sources, &graph.nodes).is_empty());
         assert_eq!(*closed.lock().unwrap(), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn source_open_failure_does_not_close_sources_that_were_not_attempted() {
+        let (graph, source_ids) = source_graph(3);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let mut sources = source_ids
+            .iter()
+            .enumerate()
+            .map(|(id, node_id)| IncrementalSourceState {
+                node_id: *node_id,
+                order_index: id,
+                source: IncrementalSource::RichBounded(Box::new(RecordingSource {
+                    id,
+                    opened: Arc::clone(&opened),
+                    closed: Arc::clone(&closed),
+                    fail_open: id == 1,
+                    fail_close: false,
+                })),
+                status: WatermarkStatus::Active,
+                finished: false,
+                open_attempted: false,
+                closed: false,
+            })
+            .collect::<Vec<_>>();
+
+        let open_error = open_sources(&mut sources, &graph.nodes).unwrap_err();
+        assert!(matches!(
+            open_error,
+            ExecutionError::OperatorFailed {
+                node_id,
+                stage: OperatorStage::Open,
+                ..
+            } if node_id == source_ids[1]
+        ));
+
+        let close_errors = close_sources(&mut sources, &graph.nodes);
+        assert!(close_errors.is_empty());
+        assert_eq!(*opened.lock().unwrap(), vec![0, 1]);
+        assert_eq!(*closed.lock().unwrap(), vec![1, 0]);
     }
 
     #[test]

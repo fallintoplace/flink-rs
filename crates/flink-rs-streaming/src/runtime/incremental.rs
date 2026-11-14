@@ -49,6 +49,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     source,
                     status: WatermarkStatus::Active,
                     finished: false,
+                    open_attempted: false,
                     closed: false,
                 });
             }
