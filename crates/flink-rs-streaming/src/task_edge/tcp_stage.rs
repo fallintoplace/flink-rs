@@ -549,9 +549,11 @@ mod tests {
                 |_, _, _| Ok::<_, Infallible>(TaskEdgeRoute::single(0)),
             )
             .unwrap();
-            run_tcp_task_edge_stage(input, output, |_| -> Result<_, Infallible> {
-                panic!("stage panic")
-            })
+            run_tcp_task_edge_stage(
+                input,
+                output,
+                |_| -> Result<Vec<StreamElement<String>>, Infallible> { panic!("stage panic") },
+            )
         });
 
         let mut source =
