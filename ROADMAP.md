@@ -63,12 +63,14 @@ behavior, not just a similarly named API.
 - [x] Flink key-group hash mixing, owner ranges, and subtask assignment
       primitives; keyed reduce and window state carry their owner in the local
       executor
-- [ ] Physical key routing between separate operator subtasks and network
-      shuffle
+- [ ] Physical key routing for operators scheduled on separate worker
+      subtasks and network shuffle
 - [x] Versioned stream-element framing with caller-provided value serializers
 - [x] Bounded serialized local task-edge buffers with record routing,
       control-event broadcast, completion markers, and backpressure
-- [ ] Graph-executor integration, remote network shuffle, and side-output
+- [x] Opt-in graph integration for serialized local keyed reductions, with
+      independent state per destination subtask
+- [ ] General graph-edge scheduling, remote network shuffle, and side-output
       task-edge routing
 - [x] Incremental input processing for bounded and polling graphs, including
       unions, keyed and window reductions, and tagged side outputs

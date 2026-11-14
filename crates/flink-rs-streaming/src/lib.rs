@@ -12,8 +12,8 @@ pub mod task_edge;
 pub use flink_rs_core::{
     GlobalWindow, LatencyMarker, RecordAttributes, SlidingEventTimeWindows,
     SlidingProcessingTimeWindows, StreamElement, StreamRecord, TimeWindow,
-    TumblingEventTimeWindows, TumblingProcessingTimeWindows, Watermark, WatermarkStatus,
-    WatermarkValveError, Window, WindowError, WindowStagger,
+    TumblingEventTimeWindows, TumblingProcessingTimeWindows, ValueSerializer, Watermark,
+    WatermarkStatus, WatermarkValveError, Window, WindowError, WindowStagger,
 };
 pub use graph::{
     ExecutionPlan, GraphValidationError, StreamEdge, StreamGraph, StreamNode, StreamNodeId,
