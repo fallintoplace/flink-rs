@@ -54,7 +54,16 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                 });
             }
             if matches!(node.operator, Operator::Union) {
-                union_states.insert(*node_id, UnionEventMerger::new(node.parents.len()));
+                let input_parallelisms = node
+                    .parents
+                    .iter()
+                    .map(|parent_id| subtasks_by_node.get(parent_id).copied().unwrap_or(1))
+                    .collect();
+                let output_parallelism = subtasks_by_node.get(node_id).copied().unwrap_or(1);
+                union_states.insert(
+                    *node_id,
+                    UnionEventMerger::with_parallelism(input_parallelisms, output_parallelism),
+                );
             }
             let factory = match &node.operator {
                 Operator::Reduce(factory)
