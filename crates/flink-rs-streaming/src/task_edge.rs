@@ -797,6 +797,24 @@ fn validate_route(
         };
     }
 
+    let route_len = route.target_subtasks.len();
+    if route_len.saturating_mul(route_len) < target_parallelism {
+        for (index, target_subtask) in route.target_subtasks.iter().enumerate() {
+            if *target_subtask >= target_parallelism {
+                return Err(TaskEdgeSendError::InvalidTarget {
+                    target_subtask: *target_subtask,
+                    target_parallelism,
+                });
+            }
+            if route.target_subtasks[..index].contains(target_subtask) {
+                return Err(TaskEdgeSendError::DuplicateTarget {
+                    target_subtask: *target_subtask,
+                });
+            }
+        }
+        return Ok(());
+    }
+
     let mut seen = vec![false; target_parallelism];
     for target_subtask in &route.target_subtasks {
         let Some(target_seen) = seen.get_mut(*target_subtask) else {
@@ -1237,13 +1255,28 @@ mod tests {
     }
 
     #[test]
-    fn validates_single_target_routes_without_parallelism_sized_state() {
+    fn validates_sparse_routes_without_parallelism_sized_state() {
         assert_eq!(
             validate_route(&TaskEdgeRoute::single(0), usize::MAX),
             Ok(())
         );
         assert_eq!(
             validate_route(&TaskEdgeRoute::single(usize::MAX), usize::MAX),
+            Err(TaskEdgeSendError::InvalidTarget {
+                target_subtask: usize::MAX,
+                target_parallelism: usize::MAX,
+            })
+        );
+        assert_eq!(
+            validate_route(&TaskEdgeRoute::new(vec![0, 1]), usize::MAX),
+            Ok(())
+        );
+        assert_eq!(
+            validate_route(&TaskEdgeRoute::new(vec![0, 0]), usize::MAX),
+            Err(TaskEdgeSendError::DuplicateTarget { target_subtask: 0 })
+        );
+        assert_eq!(
+            validate_route(&TaskEdgeRoute::new(vec![0, usize::MAX]), usize::MAX),
             Err(TaskEdgeSendError::InvalidTarget {
                 target_subtask: usize::MAX,
                 target_parallelism: usize::MAX,
