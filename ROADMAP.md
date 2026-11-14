@@ -68,6 +68,9 @@ behavior, not just a similarly named API.
 - [x] Versioned stream-element framing with caller-provided value serializers
 - [x] Bounded serialized local task-edge buffers with record routing,
       control-event broadcast, completion markers, and backpressure
+- [x] TCP task-edge senders, bounded consumers, and routed producers with
+      validated handshakes, key-group metadata, fair fan-in, and completion
+      and error propagation
 - [x] Opt-in graph integration for serialized local keyed reductions, with
       independent state per destination subtask
 - [x] Opt-in rich task-edge keyed reductions with independent reducer state
