@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use flink_rs_streaming::{
-    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, RichReduceFunction,
-    StreamRecord, TaskEdgeConfigurationError, ValueSerializer,
+    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, RichMapFunction,
+    RichReduceFunction, StreamRecord, TaskEdgeConfigurationError, ValueSerializer,
 };
 
 #[derive(Clone, Copy)]
@@ -157,6 +157,46 @@ impl RichReduceFunction<(i32, i32)> for TaskEdgeRichReducer {
         if self.fail_close {
             return Err(format!("close error {}", self.id));
         }
+        Ok(())
+    }
+}
+
+struct TaskEdgeRichMapper {
+    id: usize,
+    maps: usize,
+    events: Arc<Mutex<Vec<String>>>,
+    fail_open: bool,
+}
+
+impl RichMapFunction<(i32, i32), (i32, i32)> for TaskEdgeRichMapper {
+    fn open(&mut self) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("open-map:{}", self.id));
+        if self.fail_open {
+            return Err(format!("open map error {}", self.id));
+        }
+        Ok(())
+    }
+
+    fn map(&mut self, value: &(i32, i32)) -> Result<(i32, i32), String> {
+        self.maps += 1;
+        self.events.lock().unwrap().push(format!("map:{}", self.id));
+        if value.1 == -1 {
+            return Err("map error".to_owned());
+        }
+        Ok((
+            value.0,
+            value.1 + (self.id % 3) as i32 * 100 + self.maps as i32,
+        ))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("close-map:{}", self.id));
         Ok(())
     }
 }
@@ -693,4 +733,186 @@ fn rich_task_edge_reducer_closes_subtasks_after_a_reduce_error() {
         "close:0".to_owned(),
     ];
     assert_eq!(*events.lock().unwrap(), expected);
+}
+
+#[test]
+fn rich_task_edge_mapper_has_independent_state_and_lifecycle_per_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_for_subtask = |subtask| {
+        (0..1_000)
+            .find(|key| partitioning.subtask_for_hash(*key) == subtask)
+            .unwrap()
+    };
+    let key_a = key_for_subtask(0);
+    let key_b = (0..1_000)
+        .find(|key| *key != key_a && partitioning.subtask_for_hash(*key) == 0)
+        .unwrap();
+    let key_c = key_for_subtask(1);
+    let key_d = key_for_subtask(2);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let mapper_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp((key_a, 1), 10),
+            StreamRecord::with_timestamp((key_c, 2), 20),
+            StreamRecord::with_timestamp((key_d, 3), 30),
+            StreamRecord::with_timestamp((key_b, 10), 40),
+            StreamRecord::with_timestamp((key_a, 4), 50),
+            StreamRecord::with_timestamp((key_c, 5), 60),
+            StreamRecord::with_timestamp((key_d, 6), 70),
+            StreamRecord::with_timestamp((key_b, 20), 80),
+        ])
+        .key_by(|(key, _)| *key)
+        .map_rich_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            move || TaskEdgeRichMapper {
+                id: mapper_factory_calls.fetch_add(1, Ordering::SeqCst),
+                maps: 0,
+                events: Arc::clone(&factory_events),
+                fail_open: false,
+            },
+        )
+        .unwrap()
+        .collect_records();
+    let expected = vec![
+        StreamRecord::with_timestamp((key_a, 2), 10),
+        StreamRecord::with_timestamp((key_c, 103), 20),
+        StreamRecord::with_timestamp((key_d, 204), 30),
+        StreamRecord::with_timestamp((key_b, 12), 40),
+        StreamRecord::with_timestamp((key_a, 7), 50),
+        StreamRecord::with_timestamp((key_c, 107), 60),
+        StreamRecord::with_timestamp((key_d, 208), 70),
+        StreamRecord::with_timestamp((key_b, 24), 80),
+    ];
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(collected.values().unwrap(), expected);
+    environment.execute().unwrap();
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(collected.values().unwrap(), expected);
+
+    let expected_lifecycle = [0, 3]
+        .into_iter()
+        .flat_map(|base| {
+            [
+                format!("open-map:{base}"),
+                format!("open-map:{}", base + 1),
+                format!("open-map:{}", base + 2),
+                format!("map:{base}"),
+                format!("map:{}", base + 1),
+                format!("map:{}", base + 2),
+                format!("map:{base}"),
+                format!("map:{base}"),
+                format!("map:{}", base + 1),
+                format!("map:{}", base + 2),
+                format!("map:{base}"),
+                format!("close-map:{}", base + 2),
+                format!("close-map:{}", base + 1),
+                format!("close-map:{base}"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(*events.lock().unwrap(), expected_lifecycle);
+}
+
+#[test]
+fn rich_task_edge_mapper_cleans_up_subtasks_when_open_fails() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let mapper_factory_calls = Arc::clone(&factory_calls);
+    environment
+        .from_collection([(1, 2)])
+        .key_by(|(key, _)| *key)
+        .map_rich_with_task_edge(
+            KeyGroupPartitioning::new(3, 12).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            move || {
+                let id = mapper_factory_calls.fetch_add(1, Ordering::SeqCst);
+                TaskEdgeRichMapper {
+                    id,
+                    maps: 0,
+                    events: Arc::clone(&factory_events),
+                    fail_open: id == 1,
+                }
+            },
+        )
+        .unwrap()
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if message.contains("open map error 1")
+    ));
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["open-map:0", "open-map:1", "close-map:1", "close-map:0"]
+    );
+}
+
+#[test]
+fn rich_task_edge_mapper_closes_subtasks_after_a_map_error() {
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let mapper_factory_calls = Arc::clone(&factory_calls);
+    environment
+        .from_collection([(1, 2), (1, -1)])
+        .key_by(|(key, _)| *key)
+        .map_rich_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            move || TaskEdgeRichMapper {
+                id: mapper_factory_calls.fetch_add(1, Ordering::SeqCst),
+                maps: 0,
+                events: Arc::clone(&factory_events),
+                fail_open: false,
+            },
+        )
+        .unwrap()
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("map error")
+    ));
+    let owner = KeyGroupPartitioning::new(2, 4).unwrap().subtask_for_hash(1);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open-map:0".to_owned(),
+            "open-map:1".to_owned(),
+            format!("map:{owner}"),
+            format!("map:{owner}"),
+            "close-map:1".to_owned(),
+            "close-map:0".to_owned(),
+        ]
+    );
 }

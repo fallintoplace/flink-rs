@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Keyed reductions that route records through serialized local task edges.
+//! Keyed transformations that route records through serialized local task edges.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use crate::task_edge::{
     TaskEdge, TaskEdgeConfigurationError, TaskEdgeReceiver, TaskEdgeRoute, TaskEdgeSender,
 };
 
-use super::{DataStream, KeyedStream, KeyedValue, ReducerFn, RichReduceFunction};
+use super::{DataStream, KeyedStream, KeyedValue, ReducerFn, RichMapFunction, RichReduceFunction};
 
 impl<K, T> KeyedStream<K, T>
 where
@@ -148,6 +148,53 @@ where
             },
         )
     }
+
+    /// Maps each keyed value after routing it through a serialized local task
+    /// edge, using one rich mapper instance per destination subtask.
+    ///
+    /// `key_hash` must return the same 32-bit hash for equal keys. The supplied
+    /// serializers encode keys and values on the local task edge. `factory`
+    /// is called once per destination subtask for every execution. Each mapper
+    /// has its own mutable state, shared across records routed to that
+    /// subtask, and its own `open`/`close` lifecycle. The buffer capacity must
+    /// be positive. Mapped records preserve their timestamps, and control
+    /// events pass through the edge once. The local executor remains
+    /// single-threaded and does not provide network transport.
+    pub fn map_rich_with_task_edge<U, H, KS, VS, Factory, Function>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        factory: Factory,
+    ) -> Result<DataStream<U>, TaskEdgeConfigurationError>
+    where
+        U: Send + Sync + 'static,
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        Factory: Fn() -> Function + Send + Sync + 'static,
+        Function: RichMapFunction<T, U>,
+    {
+        let parallelism = partitioning.parallelism();
+        let factory = Arc::new(factory);
+        self.add_task_edge_map(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            move || {
+                (0..parallelism)
+                    .map(|_| RichTaskEdgeMapper {
+                        function: factory(),
+                        _types: PhantomData,
+                    })
+                    .collect()
+            },
+        )
+    }
 }
 
 impl<K, T> KeyedStream<K, T>
@@ -181,19 +228,17 @@ where
         let reducers = Arc::new(reducers);
         let reduce: IncrementalFactoryFn = Arc::new(move || {
             Box::new(KeyedTaskEdgeReduceOperator::<K, T, KS, VS, R> {
-                partitioning,
-                buffer_capacity,
-                key_serializer: Arc::clone(&key_serializer),
-                value_serializer: Arc::clone(&value_serializer),
+                task_edge: KeyedTaskEdgeRuntime::new(
+                    partitioning,
+                    buffer_capacity,
+                    Arc::clone(&key_serializer),
+                    Arc::clone(&value_serializer),
+                ),
                 reducers: reducers(),
-                sender: None,
-                receivers: Vec::new(),
                 state: std::iter::repeat_with(HashMap::new)
                     .take(partitioning.parallelism())
                     .collect(),
                 opened_reducer_count: 0,
-                record_index: 0,
-                finished: false,
                 _types: PhantomData,
             })
         });
@@ -209,20 +254,60 @@ where
 
         Ok(partitioned.stream.stream_for_node(node_id))
     }
+
+    fn add_task_edge_map<U, H, KS, VS, Mappers, M>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        mappers: Mappers,
+    ) -> Result<DataStream<U>, TaskEdgeConfigurationError>
+    where
+        U: Send + Sync + 'static,
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        Mappers: Fn() -> Vec<M> + Send + Sync + 'static,
+        M: TaskEdgeMapFunction<T, U> + 'static,
+    {
+        if buffer_capacity == 0 {
+            return Err(TaskEdgeConfigurationError::ZeroBufferCapacity);
+        }
+
+        let partitioned = self.partition_by_key_groups(partitioning, key_hash);
+        let key_serializer = Arc::new(key_serializer);
+        let value_serializer = Arc::new(value_serializer);
+        let mappers = Arc::new(mappers);
+        let map: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(KeyedTaskEdgeMapOperator::<K, T, U, KS, VS, M> {
+                task_edge: KeyedTaskEdgeRuntime::new(
+                    partitioning,
+                    buffer_capacity,
+                    Arc::clone(&key_serializer),
+                    Arc::clone(&value_serializer),
+                ),
+                mappers: mappers(),
+                opened_mapper_count: 0,
+                _types: PhantomData,
+            })
+        });
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_rich_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, map);
+
+        Ok(partitioned.stream.stream_for_node(node_id))
+    }
 }
 
 struct KeyedTaskEdgeReduceOperator<K, T, KS, VS, R> {
-    partitioning: KeyGroupPartitioning,
-    buffer_capacity: usize,
-    key_serializer: Arc<KS>,
-    value_serializer: Arc<VS>,
+    task_edge: KeyedTaskEdgeRuntime<K, T, KS, VS>,
     reducers: Vec<R>,
-    sender: Option<KeyedTaskEdgeSender<K, T, KS, VS>>,
-    receivers: Vec<KeyedTaskEdgeReceiver<K, T, KS, VS>>,
     state: Vec<HashMap<K, Arc<T>>>,
     opened_reducer_count: usize,
-    record_index: usize,
-    finished: bool,
     _types: PhantomData<fn() -> (K, T)>,
 }
 
@@ -231,14 +316,51 @@ type KeyedTaskEdgeSender<K, T, KS, VS> =
 type KeyedTaskEdgeReceiver<K, T, KS, VS> =
     TaskEdgeReceiver<KeyedValue<K, T>, KeyedValueSerializer<K, T, KS, VS>>;
 
-impl<K, T, KS, VS, R> IncrementalOperator for KeyedTaskEdgeReduceOperator<K, T, KS, VS, R>
+struct RoutedKeyedTaskRecord<K, T> {
+    keyed: KeyedValue<K, T>,
+    target_subtask: usize,
+    timestamp: Option<i64>,
+    record_index: usize,
+}
+
+struct KeyedTaskEdgeRuntime<K, T, KS, VS> {
+    partitioning: KeyGroupPartitioning,
+    buffer_capacity: usize,
+    key_serializer: Arc<KS>,
+    value_serializer: Arc<VS>,
+    sender: Option<KeyedTaskEdgeSender<K, T, KS, VS>>,
+    receivers: Vec<KeyedTaskEdgeReceiver<K, T, KS, VS>>,
+    record_index: usize,
+    finished: bool,
+    _types: PhantomData<fn() -> (K, T)>,
+}
+
+impl<K, T, KS, VS> KeyedTaskEdgeRuntime<K, T, KS, VS>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
     KS: ValueSerializer<K> + Send + Sync + 'static,
     VS: ValueSerializer<T> + Send + Sync + 'static,
-    R: TaskEdgeReduceFunction<T> + 'static,
 {
+    fn new(
+        partitioning: KeyGroupPartitioning,
+        buffer_capacity: usize,
+        key_serializer: Arc<KS>,
+        value_serializer: Arc<VS>,
+    ) -> Self {
+        Self {
+            partitioning,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            sender: None,
+            receivers: Vec::new(),
+            record_index: 0,
+            finished: false,
+            _types: PhantomData,
+        }
+    }
+
     fn open(&mut self) -> Result<(), String> {
         let partitioning = self.partitioning;
         let edge = TaskEdge::new(
@@ -273,87 +395,13 @@ where
             return Err("task-edge created an invalid local topology".to_owned());
         }
         self.receivers = receivers;
-        if self.reducers.len() != partitioning.parallelism() {
-            return Err(format!(
-                "task-edge reducer has {} instances for parallelism {}",
-                self.reducers.len(),
-                partitioning.parallelism()
-            ));
-        }
-        self.opened_reducer_count = open_task_edge_reducers(&mut self.reducers)?;
         Ok(())
     }
 
-    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
-        match event {
-            RuntimeEvent::Record(record) => self.process_record(record),
-            _ => self.process_control_event(event),
-        }
-    }
-
-    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
-        Ok(empty_output())
-    }
-
-    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
-        if self.finished {
-            return Ok(empty_output());
-        }
-        self.sender
-            .as_mut()
-            .ok_or_else(|| batch_error(None, "task-edge reducer is not open"))?
-            .finish()
-            .map_err(|error| batch_error(None, format!("task-edge finish failed: {error}")))?;
-
-        for receiver in &mut self.receivers {
-            match receiver
-                .recv()
-                .map_err(|error| batch_error(None, format!("task-edge drain failed: {error}")))?
-            {
-                None => {}
-                Some(_) => {
-                    return Err(batch_error(
-                        None,
-                        "task-edge receiver returned an event after producer completion",
-                    ));
-                }
-            }
-        }
-        self.finished = true;
-        Ok(empty_output())
-    }
-
-    fn current_processing_time(&self) -> i64 {
-        i64::MIN
-    }
-
-    fn next_processing_time_timer(&self) -> Option<i64> {
-        None
-    }
-
-    fn close(&mut self) -> Result<(), String> {
-        let opened_count = std::mem::replace(&mut self.opened_reducer_count, 0);
-        let errors = close_task_edge_reducers(&mut self.reducers[..opened_count]);
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "task-edge reducer close failed: {}",
-                errors.join("; ")
-            ))
-        }
-    }
-}
-
-impl<K, T, KS, VS, R> KeyedTaskEdgeReduceOperator<K, T, KS, VS, R>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    T: Send + Sync + 'static,
-    KS: ValueSerializer<K> + Send + Sync + 'static,
-    VS: ValueSerializer<T> + Send + Sync + 'static,
-    R: TaskEdgeReduceFunction<T> + 'static,
-{
-    fn process_record(&mut self, record: &RuntimeRecord) -> Result<IncrementalOutput, BatchError> {
+    fn receive_record(
+        &mut self,
+        record: &RuntimeRecord,
+    ) -> Result<RoutedKeyedTaskRecord<K, T>, BatchError> {
         let index = self.record_index;
         let keyed = record
             .value
@@ -371,11 +419,10 @@ where
             Some(timestamp) => StreamRecord::with_timestamp(clone_keyed_value(keyed), timestamp),
             None => StreamRecord::new(clone_keyed_value(keyed)),
         };
-        let element = StreamElement::Record(stream_record);
         self.sender
             .as_mut()
-            .ok_or_else(|| batch_error(Some(index), "task-edge reducer is not open"))?
-            .send(&element)
+            .ok_or_else(|| batch_error(Some(index), "keyed task-edge operator is not open"))?
+            .send(&StreamElement::Record(stream_record))
             .map_err(|error| batch_error(Some(index), format!("task-edge send failed: {error}")))?;
 
         let received = self
@@ -411,50 +458,32 @@ where
             ));
         }
         let timestamp = decoded.timestamp();
-        let keyed = decoded.into_value();
-        let target_state = self
-            .state
-            .get_mut(received_target)
-            .ok_or_else(|| batch_error(Some(index), "keyed subtask has no state partition"))?;
-        let reducer = self
-            .reducers
-            .get_mut(received_target)
-            .ok_or_else(|| batch_error(Some(index), "keyed subtask has no reducer instance"))?;
-        let aggregate = match target_state.entry(keyed.key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let next = Arc::new(
-                    reducer
-                        .reduce(entry.get().as_ref(), keyed.value.as_ref())
-                        .map_err(|message| batch_error(Some(index), message))?,
-                );
-                entry.insert(Arc::clone(&next));
-                next
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let initial = Arc::clone(&keyed.value);
-                entry.insert(Arc::clone(&initial));
-                initial
-            }
-        };
+        Ok(RoutedKeyedTaskRecord {
+            keyed: decoded.into_value(),
+            target_subtask: received_target,
+            timestamp,
+            record_index: index,
+        })
+    }
+
+    fn record_succeeded(&mut self) {
         self.record_index += 1;
-        Ok(output(vec![RuntimeEvent::Record(RuntimeRecord::new(
-            aggregate, timestamp,
-        ))]))
     }
 
     fn process_control_event(
         &mut self,
         event: &RuntimeEvent,
+        function_name: &str,
     ) -> Result<IncrementalOutput, BatchError> {
         let element = control_element(event).ok_or_else(|| {
             batch_error(
                 None,
-                "task-edge reducer received an unsupported runtime event",
+                format!("task-edge {function_name} received an unsupported runtime event"),
             )
         })?;
         self.sender
             .as_mut()
-            .ok_or_else(|| batch_error(None, "task-edge reducer is not open"))?
+            .ok_or_else(|| batch_error(None, "keyed task-edge operator is not open"))?
             .send(&element)
             .map_err(|error| {
                 batch_error(None, format!("task-edge control send failed: {error}"))
@@ -480,21 +509,265 @@ where
 
         Ok(output(vec![event.clone()]))
     }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        if self.finished {
+            return Ok(empty_output());
+        }
+        self.sender
+            .as_mut()
+            .ok_or_else(|| batch_error(None, "keyed task-edge operator is not open"))?
+            .finish()
+            .map_err(|error| batch_error(None, format!("task-edge finish failed: {error}")))?;
+
+        for receiver in &mut self.receivers {
+            match receiver
+                .recv()
+                .map_err(|error| batch_error(None, format!("task-edge drain failed: {error}")))?
+            {
+                None => {}
+                Some(_) => {
+                    return Err(batch_error(
+                        None,
+                        "task-edge receiver returned an event after producer completion",
+                    ));
+                }
+            }
+        }
+        self.finished = true;
+        Ok(empty_output())
+    }
 }
 
-trait TaskEdgeReduceFunction<T>: Send {
+impl<K, T, KS, VS, R> IncrementalOperator for KeyedTaskEdgeReduceOperator<K, T, KS, VS, R>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    KS: ValueSerializer<K> + Send + Sync + 'static,
+    VS: ValueSerializer<T> + Send + Sync + 'static,
+    R: TaskEdgeReduceFunction<T> + 'static,
+{
     fn open(&mut self) -> Result<(), String> {
+        self.task_edge.open()?;
+        if self.reducers.len() != self.task_edge.partitioning.parallelism() {
+            return Err(format!(
+                "task-edge reducer has {} instances for parallelism {}",
+                self.reducers.len(),
+                self.task_edge.partitioning.parallelism()
+            ));
+        }
+        self.opened_reducer_count = open_task_edge_functions(&mut self.reducers)?;
         Ok(())
     }
 
-    fn reduce(&mut self, previous: &T, current: &T) -> Result<T, String>;
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        match event {
+            RuntimeEvent::Record(record) => self.process_record(record),
+            _ => self.process_control_event(event),
+        }
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(empty_output())
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.task_edge.finish()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        let opened_count = std::mem::replace(&mut self.opened_reducer_count, 0);
+        let errors = close_task_edge_functions(&mut self.reducers[..opened_count]);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "task-edge reducer close failed: {}",
+                errors.join("; ")
+            ))
+        }
+    }
+}
+
+impl<K, T, KS, VS, R> KeyedTaskEdgeReduceOperator<K, T, KS, VS, R>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    KS: ValueSerializer<K> + Send + Sync + 'static,
+    VS: ValueSerializer<T> + Send + Sync + 'static,
+    R: TaskEdgeReduceFunction<T> + 'static,
+{
+    fn process_record(&mut self, record: &RuntimeRecord) -> Result<IncrementalOutput, BatchError> {
+        let RoutedKeyedTaskRecord {
+            keyed,
+            target_subtask,
+            timestamp,
+            record_index: index,
+        } = self.task_edge.receive_record(record)?;
+        let target_state = self
+            .state
+            .get_mut(target_subtask)
+            .ok_or_else(|| batch_error(Some(index), "keyed subtask has no state partition"))?;
+        let reducer = self
+            .reducers
+            .get_mut(target_subtask)
+            .ok_or_else(|| batch_error(Some(index), "keyed subtask has no reducer instance"))?;
+        let aggregate = match target_state.entry(keyed.key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let next = Arc::new(
+                    reducer
+                        .reduce(entry.get().as_ref(), keyed.value.as_ref())
+                        .map_err(|message| batch_error(Some(index), message))?,
+                );
+                entry.insert(Arc::clone(&next));
+                next
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let initial = Arc::clone(&keyed.value);
+                entry.insert(Arc::clone(&initial));
+                initial
+            }
+        };
+        self.task_edge.record_succeeded();
+        Ok(output(vec![RuntimeEvent::Record(RuntimeRecord::new(
+            aggregate, timestamp,
+        ))]))
+    }
+
+    fn process_control_event(
+        &mut self,
+        event: &RuntimeEvent,
+    ) -> Result<IncrementalOutput, BatchError> {
+        self.task_edge.process_control_event(event, "reducer")
+    }
+}
+
+struct KeyedTaskEdgeMapOperator<K, T, U, KS, VS, M> {
+    task_edge: KeyedTaskEdgeRuntime<K, T, KS, VS>,
+    mappers: Vec<M>,
+    opened_mapper_count: usize,
+    _types: PhantomData<fn(&T) -> U>,
+}
+
+impl<K, T, U, KS, VS, M> IncrementalOperator for KeyedTaskEdgeMapOperator<K, T, U, KS, VS, M>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    KS: ValueSerializer<K> + Send + Sync + 'static,
+    VS: ValueSerializer<T> + Send + Sync + 'static,
+    M: TaskEdgeMapFunction<T, U> + 'static,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.task_edge.open()?;
+        if self.mappers.len() != self.task_edge.partitioning.parallelism() {
+            return Err(format!(
+                "task-edge mapper has {} instances for parallelism {}",
+                self.mappers.len(),
+                self.task_edge.partitioning.parallelism()
+            ));
+        }
+        self.opened_mapper_count = open_task_edge_functions(&mut self.mappers)?;
+        Ok(())
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        match event {
+            RuntimeEvent::Record(record) => self.process_record(record),
+            _ => self.task_edge.process_control_event(event, "mapper"),
+        }
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(empty_output())
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.task_edge.finish()
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        let opened_count = std::mem::replace(&mut self.opened_mapper_count, 0);
+        let errors = close_task_edge_functions(&mut self.mappers[..opened_count]);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "task-edge mapper close failed: {}",
+                errors.join("; ")
+            ))
+        }
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}
+
+impl<K, T, U, KS, VS, M> KeyedTaskEdgeMapOperator<K, T, U, KS, VS, M>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    KS: ValueSerializer<K> + Send + Sync + 'static,
+    VS: ValueSerializer<T> + Send + Sync + 'static,
+    M: TaskEdgeMapFunction<T, U> + 'static,
+{
+    fn process_record(&mut self, record: &RuntimeRecord) -> Result<IncrementalOutput, BatchError> {
+        let RoutedKeyedTaskRecord {
+            keyed,
+            target_subtask,
+            timestamp,
+            record_index: index,
+        } = self.task_edge.receive_record(record)?;
+        let mapper = self
+            .mappers
+            .get_mut(target_subtask)
+            .ok_or_else(|| batch_error(Some(index), "keyed subtask has no mapper instance"))?;
+        let mapped = mapper
+            .map(keyed.value.as_ref())
+            .map_err(|message| batch_error(Some(index), message))?;
+        self.task_edge.record_succeeded();
+        Ok(output(vec![RuntimeEvent::Record(RuntimeRecord::new(
+            Arc::new(mapped),
+            timestamp,
+        ))]))
+    }
+}
+
+trait TaskEdgeFunctionLifecycle<T>: Send {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     fn close(&mut self) -> Result<(), String> {
         Ok(())
     }
 }
 
+trait TaskEdgeReduceFunction<T>: TaskEdgeFunctionLifecycle<T> {
+    fn reduce(&mut self, previous: &T, current: &T) -> Result<T, String>;
+}
+
+trait TaskEdgeMapFunction<T, U>: TaskEdgeFunctionLifecycle<T> {
+    fn map(&mut self, value: &T) -> Result<U, String>;
+}
+
 struct SharedTaskEdgeReducer<T>(ReducerFn<T>);
+
+impl<T> TaskEdgeFunctionLifecycle<T> for SharedTaskEdgeReducer<T> where T: Send + Sync + 'static {}
 
 impl<T> TaskEdgeReduceFunction<T> for SharedTaskEdgeReducer<T>
 where
@@ -507,7 +780,7 @@ where
 
 struct RichTaskEdgeReducer<F>(F);
 
-impl<T, F> TaskEdgeReduceFunction<T> for RichTaskEdgeReducer<F>
+impl<T, F> TaskEdgeFunctionLifecycle<T> for RichTaskEdgeReducer<F>
 where
     T: Send + Sync + 'static,
     F: RichReduceFunction<T>,
@@ -516,21 +789,58 @@ where
         self.0.open()
     }
 
-    fn reduce(&mut self, previous: &T, current: &T) -> Result<T, String> {
-        self.0.reduce(previous, current)
-    }
-
     fn close(&mut self) -> Result<(), String> {
         self.0.close()
     }
 }
 
-fn open_task_edge_reducers<T, R>(reducers: &mut [R]) -> Result<usize, String>
+impl<T, F> TaskEdgeReduceFunction<T> for RichTaskEdgeReducer<F>
 where
-    R: TaskEdgeReduceFunction<T>,
+    T: Send + Sync + 'static,
+    F: RichReduceFunction<T>,
 {
-    for index in 0..reducers.len() {
-        let result = catch_unwind(AssertUnwindSafe(|| reducers[index].open()));
+    fn reduce(&mut self, previous: &T, current: &T) -> Result<T, String> {
+        self.0.reduce(previous, current)
+    }
+}
+
+struct RichTaskEdgeMapper<T, U, F> {
+    function: F,
+    _types: PhantomData<fn(&T) -> U>,
+}
+
+impl<T, U, F> TaskEdgeFunctionLifecycle<T> for RichTaskEdgeMapper<T, U, F>
+where
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: RichMapFunction<T, U>,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.function.open()
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.function.close()
+    }
+}
+
+impl<T, U, F> TaskEdgeMapFunction<T, U> for RichTaskEdgeMapper<T, U, F>
+where
+    T: Send + Sync + 'static,
+    U: Send + Sync + 'static,
+    F: RichMapFunction<T, U>,
+{
+    fn map(&mut self, value: &T) -> Result<U, String> {
+        self.function.map(value)
+    }
+}
+
+fn open_task_edge_functions<T, R>(functions: &mut [R]) -> Result<usize, String>
+where
+    R: TaskEdgeFunctionLifecycle<T>,
+{
+    for index in 0..functions.len() {
+        let result = catch_unwind(AssertUnwindSafe(|| functions[index].open()));
         let failure = match result {
             Ok(Ok(())) => continue,
             Ok(Err(message)) => format!("subtask {index} open failed: {message}"),
@@ -539,7 +849,7 @@ where
                 panic_payload_message(payload.as_ref())
             ),
         };
-        let cleanup_errors = close_task_edge_reducers(&mut reducers[..=index]);
+        let cleanup_errors = close_task_edge_functions(&mut functions[..=index]);
         return if cleanup_errors.is_empty() {
             Err(failure)
         } else {
@@ -549,16 +859,16 @@ where
             ))
         };
     }
-    Ok(reducers.len())
+    Ok(functions.len())
 }
 
-fn close_task_edge_reducers<T, R>(reducers: &mut [R]) -> Vec<String>
+fn close_task_edge_functions<T, R>(functions: &mut [R]) -> Vec<String>
 where
-    R: TaskEdgeReduceFunction<T>,
+    R: TaskEdgeFunctionLifecycle<T>,
 {
     let mut errors = Vec::new();
-    for (index, reducer) in reducers.iter_mut().enumerate().rev() {
-        match catch_unwind(AssertUnwindSafe(|| reducer.close())) {
+    for (index, function) in functions.iter_mut().enumerate().rev() {
+        match catch_unwind(AssertUnwindSafe(|| function.close())) {
             Ok(Ok(())) => {}
             Ok(Err(message)) => errors.push(format!("subtask {index}: {message}")),
             Err(payload) => errors.push(format!(
@@ -777,10 +1087,12 @@ mod tests {
     > {
         let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
         KeyedTaskEdgeReduceOperator {
-            partitioning,
-            buffer_capacity: 1,
-            key_serializer: Arc::new(I32Serializer),
-            value_serializer: Arc::new(I32Serializer),
+            task_edge: KeyedTaskEdgeRuntime::new(
+                partitioning,
+                1,
+                Arc::new(I32Serializer),
+                Arc::new(I32Serializer),
+            ),
             reducers: std::iter::repeat_with(|| {
                 SharedTaskEdgeReducer(Arc::new(|previous, current| {
                     Ok::<i32, String>(previous + current)
@@ -788,14 +1100,10 @@ mod tests {
             })
             .take(partitioning.parallelism())
             .collect(),
-            sender: None,
-            receivers: Vec::new(),
             state: std::iter::repeat_with(HashMap::new)
                 .take(partitioning.parallelism())
                 .collect(),
             opened_reducer_count: 0,
-            record_index: 0,
-            finished: false,
             _types: PhantomData,
         }
     }

@@ -20,9 +20,10 @@ assign key groups, encode keys and values with caller-provided
 state for each destination subtask. `reduce_rich_with_task_edge` also creates
 one rich reducer per destination subtask, with its own mutable state and
 `open`/`close` hooks for each execution. That mutable state is shared by the
-keys assigned to the same subtask. The local executor still processes those
-subtasks on one thread; remote network transport and general graph-edge
-scheduling are not provided.
+keys assigned to the same subtask. `map_rich_with_task_edge` creates one rich
+mapper per destination subtask and emits an unkeyed output stream. The local
+executor still processes those subtasks on one thread; remote network
+transport and general graph-edge scheduling are not provided.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
@@ -142,6 +143,8 @@ events across the bounded local edge.
 Use `reduce_rich_with_task_edge` when the reducer needs per-subtask mutable
 state or execution lifecycle hooks. Its factory creates fresh instances for
 each subtask on every execution.
+Use `map_rich_with_task_edge` when a keyed map needs separate mutable mapper
+state for each destination subtask.
 
 ## Event-time window example
 
