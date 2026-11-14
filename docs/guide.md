@@ -29,10 +29,12 @@ flat-map, and filter methods create one function per destination subtask, with
 independent mutable state and `open`/`close` hooks for every execution. These
 transforms preserve record timestamps and pass control events through the
 edge. The same methods are available on any `DataStream`, including streams
-projected from an `OutputTag`. Their route callback receives source subtask
-`0`, the input value, and target parallelism. `TaskEdgeRoute` selects the
-destination subtasks; key-group metadata is reserved for keyed task-edge
-operators. The local executor still processes these subtasks on one thread.
+projected from an `OutputTag`. A route callback receives the input record's
+source subtask, value, and target parallelism. Source records start at subtask
+`0`; records from a prior task-edge transform retain their destination
+subtask. `TaskEdgeRoute` selects the destination subtasks; key-group metadata
+is reserved for keyed task-edge operators. The local executor still processes
+these subtasks on one thread.
 
 The streaming crate also provides TCP task-edge senders, routed producers,
 bounded fan-in consumers, and `run_tcp_task_edge_stage` for running a callback
