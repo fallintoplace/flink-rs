@@ -29,9 +29,10 @@ where
 {
     /// Maps values through a serialized local task edge.
     ///
-    /// `route` receives the source subtask, input value, and target
-    /// parallelism. A single upstream local stream currently uses source
-    /// subtask `0`. Its returned targets are processed in route order, so a
+    /// `route` receives the input record's source subtask, value, and target
+    /// parallelism. Source records start at subtask `0`; records from an
+    /// upstream task-edge transform retain the destination subtask assigned
+    /// by that edge. Returned targets are processed in route order, so a
     /// route to multiple targets emits one mapped value per target. Control
     /// events are sent to every target and passed downstream once. The
     /// serializer encodes only input values. The buffer capacity must be
@@ -56,6 +57,7 @@ where
         let transform: TransformFn<T> =
             Arc::new(move |value| Ok(vec![Arc::new(mapper(value)) as SharedValue]));
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -69,10 +71,11 @@ where
                     .collect()
             },
         )?;
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_task_edge_map::<T, U>(self.node_id, operator);
+        let node_id = self.environment.lock_graph().add_task_edge_map::<T, U>(
+            self.node_id,
+            target_parallelism,
+            operator,
+        );
         Ok(self.stream_for_node(node_id))
     }
 
@@ -105,6 +108,7 @@ where
                 .map_err(|error| error.to_string())
         });
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -118,10 +122,11 @@ where
                     .collect()
             },
         )?;
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_task_edge_map::<T, U>(self.node_id, operator);
+        let node_id = self.environment.lock_graph().add_task_edge_map::<T, U>(
+            self.node_id,
+            target_parallelism,
+            operator,
+        );
         Ok(self.stream_for_node(node_id))
     }
 
@@ -155,6 +160,7 @@ where
                 .collect())
         });
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -171,7 +177,7 @@ where
         let node_id = self
             .environment
             .lock_graph()
-            .add_task_edge_flat_map::<T, U>(self.node_id, operator);
+            .add_task_edge_flat_map::<T, U>(self.node_id, target_parallelism, operator);
         Ok(self.stream_for_node(node_id))
     }
 
@@ -211,6 +217,7 @@ where
                 .map_err(|error| error.to_string())
         });
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -227,7 +234,7 @@ where
         let node_id = self
             .environment
             .lock_graph()
-            .add_task_edge_flat_map::<T, U>(self.node_id, operator);
+            .add_task_edge_flat_map::<T, U>(self.node_id, target_parallelism, operator);
         Ok(self.stream_for_node(node_id))
     }
 
@@ -255,6 +262,7 @@ where
         let predicate = Arc::new(predicate);
         let predicate: FilterFn<T> = Arc::new(move |value| Ok(predicate(value)));
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -268,10 +276,11 @@ where
                     .collect()
             },
         )?;
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_task_edge_filter::<T>(self.node_id, operator);
+        let node_id = self.environment.lock_graph().add_task_edge_filter::<T>(
+            self.node_id,
+            target_parallelism,
+            operator,
+        );
         Ok(self.stream_for_node(node_id))
     }
 
@@ -300,6 +309,7 @@ where
         let fallible: FilterFn<T> =
             Arc::new(move |value| predicate(value).map_err(|error| error.to_string()));
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -313,10 +323,11 @@ where
                     .collect()
             },
         )?;
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_task_edge_filter::<T>(self.node_id, operator);
+        let node_id = self.environment.lock_graph().add_task_edge_filter::<T>(
+            self.node_id,
+            target_parallelism,
+            operator,
+        );
         Ok(self.stream_for_node(node_id))
     }
 
@@ -345,6 +356,7 @@ where
     {
         let factory = Arc::new(factory);
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -358,10 +370,11 @@ where
                     .collect()
             },
         )?;
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_task_edge_map::<T, U>(self.node_id, operator);
+        let node_id = self.environment.lock_graph().add_task_edge_map::<T, U>(
+            self.node_id,
+            target_parallelism,
+            operator,
+        );
         Ok(self.stream_for_node(node_id))
     }
 
@@ -389,6 +402,7 @@ where
     {
         let factory = Arc::new(factory);
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -405,7 +419,7 @@ where
         let node_id = self
             .environment
             .lock_graph()
-            .add_task_edge_flat_map::<T, U>(self.node_id, operator);
+            .add_task_edge_flat_map::<T, U>(self.node_id, target_parallelism, operator);
         Ok(self.stream_for_node(node_id))
     }
 
@@ -431,6 +445,7 @@ where
     {
         let factory = Arc::new(factory);
         let operator = build_task_edge_transform(
+            self.output_parallelism(),
             target_parallelism,
             buffer_capacity,
             serializer,
@@ -444,15 +459,17 @@ where
                     .collect()
             },
         )?;
-        let node_id = self
-            .environment
-            .lock_graph()
-            .add_task_edge_filter::<T>(self.node_id, operator);
+        let node_id = self.environment.lock_graph().add_task_edge_filter::<T>(
+            self.node_id,
+            target_parallelism,
+            operator,
+        );
         Ok(self.stream_for_node(node_id))
     }
 }
 
 fn build_task_edge_transform<T, S, Route, RouteError, Factory, Function>(
+    source_parallelism: usize,
     target_parallelism: usize,
     buffer_capacity: usize,
     serializer: S,
@@ -486,6 +503,7 @@ where
     Ok(Arc::new(move || {
         Box::new(DataTaskEdgeTransformOperator {
             runtime: DataTaskEdgeRuntime::new(
+                source_parallelism,
                 target_parallelism,
                 buffer_capacity,
                 Arc::clone(&serializer),
@@ -543,7 +561,11 @@ where
                         super::batch_error(Some(routed.record_index), message)
                     })?;
                     output.extend(transformed.into_iter().map(|value| {
-                        RuntimeEvent::Record(RuntimeRecord::new(value, routed.timestamp))
+                        RuntimeEvent::Record(RuntimeRecord::with_subtask(
+                            value,
+                            routed.timestamp,
+                            routed.target_subtask,
+                        ))
                     }));
                 }
                 self.runtime.record_succeeded();
@@ -761,11 +783,12 @@ struct RoutedRecord<T> {
 }
 
 struct DataTaskEdgeRuntime<T, S> {
+    source_parallelism: usize,
     target_parallelism: usize,
     buffer_capacity: usize,
     serializer: Arc<S>,
     route: Arc<RouteFn<T>>,
-    sender: Option<EdgeSender<T, S>>,
+    senders: Vec<EdgeSender<T, S>>,
     receivers: Vec<EdgeReceiver<T, S>>,
     record_index: usize,
     finished: bool,
@@ -777,17 +800,19 @@ where
     S: ValueSerializer<T> + Send + Sync + 'static,
 {
     fn new(
+        source_parallelism: usize,
         target_parallelism: usize,
         buffer_capacity: usize,
         serializer: Arc<S>,
         route: Arc<RouteFn<T>>,
     ) -> Self {
         Self {
+            source_parallelism,
             target_parallelism,
             buffer_capacity,
             serializer,
             route,
-            sender: None,
+            senders: Vec::new(),
             receivers: Vec::new(),
             record_index: 0,
             finished: false,
@@ -797,7 +822,7 @@ where
     fn open(&mut self) -> Result<(), String> {
         let route = Arc::clone(&self.route);
         let edge = TaskEdge::new(
-            1,
+            self.source_parallelism,
             self.target_parallelism,
             self.buffer_capacity,
             ArcValueSerializer {
@@ -809,11 +834,11 @@ where
             },
         )
         .map_err(|error| error.to_string())?;
-        let (mut senders, receivers) = edge.into_parts();
-        self.sender = senders.pop();
-        if self.sender.is_none() || receivers.len() != self.target_parallelism {
+        let (senders, receivers) = edge.into_parts();
+        if senders.len() != self.source_parallelism || receivers.len() != self.target_parallelism {
             return Err("task-edge created an invalid local topology".to_owned());
         }
+        self.senders = senders;
         self.receivers = receivers;
         Ok(())
     }
@@ -833,10 +858,17 @@ where
             Some(timestamp) => StreamRecord::with_timestamp(Arc::clone(&value), timestamp),
             None => StreamRecord::new(Arc::clone(&value)),
         };
-        let targets = self
-            .sender
-            .as_mut()
-            .ok_or_else(|| super::batch_error(Some(index), "task-edge operator is not open"))?
+        let source_parallelism = self.source_parallelism;
+        let sender = self.senders.get_mut(record.subtask).ok_or_else(|| {
+            super::batch_error(
+                Some(index),
+                format!(
+                    "source subtask {} is outside task-edge parallelism {}",
+                    record.subtask, source_parallelism
+                ),
+            )
+        })?;
+        let targets = sender
             .send_with_targets(&StreamElement::Record(stream_record))
             .map_err(|error| {
                 super::batch_error(Some(index), format!("task-edge send failed: {error}"))
@@ -869,7 +901,7 @@ where
                     ));
                 }
             };
-            if received_source != 0
+            if received_source != record.subtask
                 || received_target != target_subtask
                 || key_group.is_some()
                 || decoded.timestamp() != record.timestamp
@@ -901,8 +933,8 @@ where
             super::batch_error(None, "task-edge received an unsupported runtime event")
         })?;
         let targets = self
-            .sender
-            .as_mut()
+            .senders
+            .first_mut()
             .ok_or_else(|| super::batch_error(None, "task-edge operator is not open"))?
             .send_with_targets(&element)
             .map_err(|error| {
@@ -941,13 +973,14 @@ where
         if self.finished {
             return Ok(super::empty_output());
         }
-        self.sender
-            .as_mut()
-            .ok_or_else(|| super::batch_error(None, "task-edge operator is not open"))?
-            .finish()
-            .map_err(|error| {
+        if self.senders.len() != self.source_parallelism {
+            return Err(super::batch_error(None, "task-edge operator is not open"));
+        }
+        for sender in &mut self.senders {
+            sender.finish().map_err(|error| {
                 super::batch_error(None, format!("task-edge finish failed: {error}"))
             })?;
+        }
         for receiver in &mut self.receivers {
             match receiver.recv().map_err(|error| {
                 super::batch_error(None, format!("task-edge drain failed: {error}"))

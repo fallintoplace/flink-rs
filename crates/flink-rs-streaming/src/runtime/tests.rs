@@ -91,7 +91,7 @@ fn linear_map_graph(collected: CollectedRecords) -> ExecutableGraph {
         source,
         Arc::new(|record| {
             let value = record.value.downcast_ref::<i32>().unwrap();
-            Ok(Arc::new(value + 1) as SharedValue)
+            Ok(record.with_value(Arc::new(value + 1) as SharedValue))
         }),
     );
     builder.add_sink::<i32>(
@@ -137,8 +137,7 @@ fn linear_dispatch_matches_general_dispatch_for_records_and_control_events() {
 fn linear_dispatch_rejects_fanout_graphs() {
     let mut builder = GraphBuilder::new();
     let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-    let mapped =
-        builder.add_map::<i32, i32>(source, Arc::new(|record| Ok(Arc::clone(&record.value))));
+    let mapped = builder.add_map::<i32, i32>(source, Arc::new(|record| Ok(record.clone())));
     builder.add_sink::<i32>(
         mapped,
         Arc::new(|| Ok(())),
@@ -248,7 +247,7 @@ fn map_preserves_latency_and_record_attribute_events() {
         source,
         Arc::new(|record| {
             let value = record.value.downcast_ref::<i32>().unwrap();
-            Ok(Arc::new(value + 1) as SharedValue)
+            Ok(record.with_value(Arc::new(value + 1) as SharedValue))
         }),
     );
     builder.add_sink::<i32>(

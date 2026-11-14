@@ -9,6 +9,7 @@ use flink_rs_core::ValueSerializer;
 fn new_window_accumulator<K, W, A>(
     retired: &mut HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
     key: &(K, W),
+    subtask: usize,
     insertion_order: &mut usize,
     record_index: usize,
 ) -> Result<WindowAccumulator<A>, BatchError>
@@ -31,6 +32,7 @@ where
         })?;
     Ok(WindowAccumulator {
         value: None,
+        subtask,
         insertion_order: insertion_order_for_window,
         trigger_state: WindowTriggerState::default(),
     })
@@ -540,6 +542,7 @@ where
                                                     let accumulator = new_window_accumulator(
                                                         &mut state.retired,
                                                         &key,
+                                                        keyed.subtask,
                                                         &mut insertion_order,
                                                         record_index,
                                                     )?;
@@ -567,6 +570,7 @@ where
                                                     let accumulator = new_window_accumulator(
                                                         &mut state.retired,
                                                         entry.key(),
+                                                        keyed.subtask,
                                                         &mut insertion_order,
                                                         record_index,
                                                     )?;
@@ -826,6 +830,7 @@ where
                                     {
                                         let retired = WindowAccumulator {
                                             value: None,
+                                            subtask: keyed.subtask,
                                             insertion_order,
                                             trigger_state,
                                         };
@@ -862,6 +867,7 @@ where
                                         key.clone(),
                                         WindowAccumulator {
                                             value: Some(value),
+                                            subtask: keyed.subtask,
                                             insertion_order,
                                             trigger_state,
                                         },
@@ -926,9 +932,10 @@ where
                                         {
                                             if late_output_tag.is_some() {
                                                 late_output.push(RuntimeEvent::Record(
-                                                    RuntimeRecord::new(
+                                                    RuntimeRecord::with_subtask(
                                                         Arc::clone(&keyed.value) as SharedValue,
                                                         record.timestamp,
+                                                        record.subtask,
                                                     ),
                                                 ));
                                             } else {

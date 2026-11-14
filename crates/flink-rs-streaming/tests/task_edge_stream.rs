@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use flink_rs_core::{StreamElement, Watermark};
 use flink_rs_streaming::{
-    ExecutionEnvironment, ExecutionError, OperatorStage, OutputTag, RichFilterFunction,
-    RichFlatMapFunction, RichMapFunction, StreamRecord, TaskEdgeConfigurationError, TaskEdgeRoute,
-    TumblingEventTimeWindows, ValueSerializer,
+    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, OutputTag,
+    RichFilterFunction, RichFlatMapFunction, RichMapFunction, StreamRecord,
+    TaskEdgeConfigurationError, TaskEdgeRoute, TumblingEventTimeWindows, ValueSerializer,
 };
 
 #[derive(Clone, Copy)]
@@ -99,6 +99,224 @@ fn data_stream_task_edge_map_routes_records_and_preserves_timestamps() {
         ]
     );
     assert_eq!(routes.lock().unwrap().as_slice(), &[(0, 2, 2), (0, 1, 2)]);
+}
+
+#[test]
+fn chained_task_edges_keep_destination_subtasks_through_standard_transforms() {
+    let environment = ExecutionEnvironment::new();
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let route_log = Arc::clone(&routes);
+    let result = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(3, 42)),
+            StreamElement::Watermark(Watermark::new(50)),
+        ])
+        .map_with_task_edge(
+            3,
+            1,
+            I32Serializer,
+            |_, _, parallelism| Ok::<_, Infallible>(TaskEdgeRoute::all(parallelism)),
+            |value| value * 10,
+        )
+        .unwrap()
+        .map(|value| value + 1)
+        .flat_map(|value| [*value, *value + 1])
+        .map_with_task_edge(
+            2,
+            1,
+            I32Serializer,
+            move |source_subtask, value, parallelism| {
+                route_log
+                    .lock()
+                    .unwrap()
+                    .push((source_subtask, *value, parallelism));
+                Ok::<_, Infallible>(TaskEdgeRoute::single(source_subtask % parallelism))
+            },
+            |value| value * 2,
+        )
+        .unwrap()
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(62, 42),
+            StreamRecord::with_timestamp(64, 42),
+            StreamRecord::with_timestamp(62, 42),
+            StreamRecord::with_timestamp(64, 42),
+            StreamRecord::with_timestamp(62, 42),
+            StreamRecord::with_timestamp(64, 42),
+        ]
+    );
+    assert_eq!(
+        routes.lock().unwrap().as_slice(),
+        &[
+            (0, 31, 2),
+            (0, 32, 2),
+            (1, 31, 2),
+            (1, 32, 2),
+            (2, 31, 2),
+            (2, 32, 2),
+        ]
+    );
+}
+
+#[test]
+fn chained_task_edges_keep_destination_subtasks_through_rich_transforms() {
+    struct Increment;
+
+    impl RichMapFunction<i32, i32> for Increment {
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(value + 1)
+        }
+    }
+
+    struct Duplicate;
+
+    impl RichFlatMapFunction<i32, i32> for Duplicate {
+        fn flat_map(&mut self, value: &i32) -> Result<Vec<i32>, String> {
+            Ok(vec![*value, *value + 1])
+        }
+    }
+
+    struct KeepEven;
+
+    impl RichFilterFunction<i32> for KeepEven {
+        fn filter(&mut self, value: &i32) -> Result<bool, String> {
+            Ok(value % 2 == 0)
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let route_log = Arc::clone(&routes);
+    let result = environment
+        .from_collection([3_i32])
+        .map_with_task_edge(
+            3,
+            1,
+            I32Serializer,
+            |_, _, parallelism| Ok::<_, Infallible>(TaskEdgeRoute::all(parallelism)),
+            |value| *value,
+        )
+        .unwrap()
+        .map_rich(|| Increment)
+        .flat_map_rich(|| Duplicate)
+        .filter_rich(|| KeepEven)
+        .map_with_task_edge(
+            2,
+            1,
+            I32Serializer,
+            move |source_subtask, value, parallelism| {
+                route_log.lock().unwrap().push((source_subtask, *value));
+                Ok::<_, Infallible>(TaskEdgeRoute::single(source_subtask % parallelism))
+            },
+            |value| value * 10,
+        )
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(result.values().unwrap(), vec![40, 40, 40]);
+    assert_eq!(routes.lock().unwrap().as_slice(), &[(0, 4), (1, 4), (2, 4)]);
+}
+
+#[test]
+fn task_edge_uses_key_group_subtasks_as_its_sources() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 9).unwrap();
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let route_log = Arc::clone(&routes);
+    let result = environment
+        .from_collection([1_i32, 2, 3])
+        .key_by(|value| *value)
+        .partition_by_key_groups(partitioning, |key| *key)
+        .map(|value| *value)
+        .map_with_task_edge(
+            2,
+            1,
+            I32Serializer,
+            move |source_subtask, value, parallelism| {
+                route_log.lock().unwrap().push((source_subtask, *value));
+                Ok::<_, Infallible>(TaskEdgeRoute::single(source_subtask % parallelism))
+            },
+            |value| *value,
+        )
+        .unwrap()
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::new(1),
+            StreamRecord::new(2),
+            StreamRecord::new(3)
+        ]
+    );
+    assert_eq!(
+        routes.lock().unwrap().as_slice(),
+        &[
+            (partitioning.subtask_for_hash(1), 1),
+            (partitioning.subtask_for_hash(2), 2),
+            (partitioning.subtask_for_hash(3), 3),
+        ]
+    );
+}
+
+#[test]
+fn task_edge_filter_outputs_use_their_destination_subtasks() {
+    let environment = ExecutionEnvironment::new();
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let route_log = Arc::clone(&routes);
+    let result = environment
+        .from_collection([1_i32])
+        .map_with_task_edge(
+            3,
+            1,
+            I32Serializer,
+            |_, _, parallelism| Ok::<_, Infallible>(TaskEdgeRoute::all(parallelism)),
+            |value| *value,
+        )
+        .unwrap()
+        .filter_with_task_edge(
+            2,
+            1,
+            I32Serializer,
+            |source_subtask, _, parallelism| {
+                Ok::<_, Infallible>(TaskEdgeRoute::single(source_subtask % parallelism))
+            },
+            |_| true,
+        )
+        .unwrap()
+        .map_with_task_edge(
+            4,
+            1,
+            I32Serializer,
+            move |source_subtask, value, _| {
+                route_log.lock().unwrap().push((source_subtask, *value));
+                Ok::<_, Infallible>(TaskEdgeRoute::single(source_subtask))
+            },
+            |value| *value,
+        )
+        .unwrap()
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        result.values().unwrap(),
+        vec![
+            StreamRecord::new(1),
+            StreamRecord::new(1),
+            StreamRecord::new(1)
+        ]
+    );
+    assert_eq!(routes.lock().unwrap().as_slice(), &[(0, 1), (1, 1), (0, 1)]);
 }
 
 #[test]
@@ -669,6 +887,9 @@ fn task_edge_transforms_work_on_side_outputs_and_forward_watermarks() {
 
     assert_eq!(
         result.values().unwrap(),
-        vec![StreamRecord::with_timestamp(28, 99)]
+        vec![
+            StreamRecord::with_timestamp(14, 99),
+            StreamRecord::with_timestamp(14, 99),
+        ]
     );
 }

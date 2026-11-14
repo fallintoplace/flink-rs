@@ -41,7 +41,10 @@ fn graph_with_a_cycle_is_rejected() {
     let mut builder = GraphBuilder::new();
     let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
     let union = builder.add_union::<i32>(vec![source, source]);
-    let map = builder.add_map::<i32, i32>(union, Arc::new(|_| Ok(Arc::new(0_i32))));
+    let map = builder.add_map::<i32, i32>(
+        union,
+        Arc::new(|record| Ok(record.with_value(Arc::new(0_i32)))),
+    );
     no_op_sink::<i32>(&mut builder, map);
     builder.nodes[union.index()].parents[1] = map;
 
@@ -52,7 +55,10 @@ fn graph_with_a_cycle_is_rejected() {
 fn graph_with_an_invalid_input_arity_is_rejected() {
     let mut builder = GraphBuilder::new();
     let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
-    let map = builder.add_map::<i32, i64>(source, Arc::new(|_| Ok(Arc::new(0_i64))));
+    let map = builder.add_map::<i32, i64>(
+        source,
+        Arc::new(|record| Ok(record.with_value(Arc::new(0_i64)))),
+    );
     no_op_sink::<i64>(&mut builder, map);
     builder.nodes[map.index()].parents.clear();
 
@@ -187,7 +193,8 @@ fn graph_with_a_mismatched_operator_implementation_is_rejected() {
     let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
     let filter = builder.add_filter::<i32>(source, Arc::new(|_| Ok(true)));
     no_op_sink::<i32>(&mut builder, filter);
-    builder.nodes[filter.index()].operator = Operator::Map(Arc::new(|_| Ok(Arc::new(2_i32))));
+    builder.nodes[filter.index()].operator =
+        Operator::Map(Arc::new(|record| Ok(record.with_value(Arc::new(2_i32)))));
 
     assert_eq!(
         validation_error(&builder),

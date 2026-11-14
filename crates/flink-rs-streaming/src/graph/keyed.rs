@@ -47,13 +47,15 @@ impl GraphBuilder {
         max_parallelism: usize,
         assign_subtask: MapFn,
     ) -> StreamNodeId {
-        self.add_key_routing::<I, O>(
+        let node_id = self.add_key_routing::<I, O>(
             parent,
             format!("KeyGroupPartition(p={parallelism}, max={max_parallelism})"),
             StreamNodeKind::KeyGroupPartition,
             output_type_name,
             assign_subtask,
-        )
+        );
+        self.set_output_parallelism(node_id, parallelism);
+        node_id
     }
 
     fn add_stateful_unary<I: 'static, O: 'static>(
