@@ -28,6 +28,7 @@ use super::{
 
 type TaskEdgeTransformFn<T> = Arc<dyn Fn(&T) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 type TaskEdgeFilterFn<T> = Arc<dyn Fn(&T) -> Result<bool, String> + Send + Sync>;
+type TaskEdgeExtremumSelector<T, Order> = Arc<dyn Fn(&T) -> Result<Order, String> + Send + Sync>;
 
 mod unkeyed;
 
@@ -154,6 +155,156 @@ where
                     .map(|_| RichTaskEdgeReducer(factory()))
                     .collect()
             },
+        )
+    }
+
+    /// Emits the current minimum for each key after serialized task-edge
+    /// routing.
+    ///
+    /// `first` keeps the earlier value when selected values compare equal;
+    /// `false` keeps the latest. The selector is called for every record.
+    /// Key hashing, serializers, buffer capacity, and local-executor behavior
+    /// match [`reduce_with_task_edge`](Self::reduce_with_task_edge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn min_by_with_task_edge<H, KS, VS, F, Order>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        selector: F,
+        first: bool,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Order + Send + Sync + 'static,
+        Order: Ord + Send + 'static,
+    {
+        self.try_min_by_with_task_edge(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            first,
+        )
+    }
+
+    /// Emits the current maximum for each key after serialized task-edge
+    /// routing.
+    ///
+    /// `first` keeps the earlier value when selected values compare equal;
+    /// `false` keeps the latest. The selector is called for every record.
+    /// Key hashing, serializers, buffer capacity, and local-executor behavior
+    /// match [`reduce_with_task_edge`](Self::reduce_with_task_edge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn max_by_with_task_edge<H, KS, VS, F, Order>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        selector: F,
+        first: bool,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Order + Send + Sync + 'static,
+        Order: Ord + Send + 'static,
+    {
+        self.try_max_by_with_task_edge(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            move |value| Ok::<Order, Infallible>(selector(value)),
+            first,
+        )
+    }
+
+    /// Emits the current minimum for each key after serialized routing,
+    /// returning an execution error if the selector fails.
+    ///
+    /// Selector errors identify the input record index. `first` keeps the
+    /// earlier value when selected values compare equal; `false` keeps the
+    /// latest. Other routing options match [`reduce_with_task_edge`](Self::reduce_with_task_edge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_min_by_with_task_edge<H, KS, VS, F, Order, E>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        selector: F,
+        first: bool,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+    {
+        let selector: TaskEdgeExtremumSelector<T, Order> =
+            Arc::new(move |value| selector(value).map_err(|error| error.to_string()));
+        self.extremum_by_with_task_edge(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            selector,
+            first,
+            false,
+        )
+    }
+
+    /// Emits the current maximum for each key after serialized routing,
+    /// returning an execution error if the selector fails.
+    ///
+    /// Selector errors identify the input record index. `first` keeps the
+    /// earlier value when selected values compare equal; `false` keeps the
+    /// latest. Other routing options match [`reduce_with_task_edge`](Self::reduce_with_task_edge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_max_by_with_task_edge<H, KS, VS, F, Order, E>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        selector: F,
+        first: bool,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Result<Order, E> + Send + Sync + 'static,
+        Order: Ord + Send + 'static,
+        E: fmt::Display,
+    {
+        let selector: TaskEdgeExtremumSelector<T, Order> =
+            Arc::new(move |value| selector(value).map_err(|error| error.to_string()));
+        self.extremum_by_with_task_edge(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            selector,
+            first,
+            true,
         )
     }
 
@@ -607,6 +758,61 @@ where
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn extremum_by_with_task_edge<H, KS, VS, Order>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        selector: TaskEdgeExtremumSelector<T, Order>,
+        first: bool,
+        maximum: bool,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        Order: Ord + Send + 'static,
+    {
+        if buffer_capacity == 0 {
+            return Err(TaskEdgeConfigurationError::ZeroBufferCapacity);
+        }
+
+        let partitioned = self.partition_by_key_groups(partitioning, key_hash);
+        let key_serializer = Arc::new(key_serializer);
+        let value_serializer = Arc::new(value_serializer);
+        let reduce: IncrementalFactoryFn = Arc::new(move || {
+            Box::new(KeyedTaskEdgeExtremumOperator::<K, T, KS, VS, Order> {
+                task_edge: KeyedTaskEdgeRuntime::new(
+                    partitioning,
+                    buffer_capacity,
+                    Arc::clone(&key_serializer),
+                    Arc::clone(&value_serializer),
+                ),
+                selector: Arc::clone(&selector),
+                state: std::iter::repeat_with(HashMap::new)
+                    .take(partitioning.parallelism())
+                    .collect(),
+                first,
+                maximum,
+                _order: PhantomData,
+            })
+        });
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_reduce::<KeyedValue<K, T>, T>(
+                partitioned.stream.node_id,
+                std::any::type_name::<KeyedValue<K, T>>(),
+                reduce,
+            );
+
+        Ok(partitioned.stream.stream_for_node(node_id))
+    }
+
     fn add_task_edge_reduce<H, KS, VS, Reducers, R>(
         &self,
         partitioning: KeyGroupPartitioning,
@@ -793,6 +999,15 @@ struct RoutedKeyedTaskRecord<K, T> {
     target_subtask: usize,
     timestamp: Option<i64>,
     record_index: usize,
+}
+
+struct KeyedTaskEdgeExtremumOperator<K, T, KS, VS, Order> {
+    task_edge: KeyedTaskEdgeRuntime<K, T, KS, VS>,
+    selector: TaskEdgeExtremumSelector<T, Order>,
+    state: Vec<HashMap<K, (Arc<T>, Order)>>,
+    first: bool,
+    maximum: bool,
+    _order: PhantomData<fn() -> Order>,
 }
 
 struct KeyedTaskEdgeRuntime<K, T, KS, VS> {
@@ -1063,6 +1278,99 @@ where
                 errors.join("; ")
             ))
         }
+    }
+}
+
+impl<K, T, KS, VS, Order> IncrementalOperator for KeyedTaskEdgeExtremumOperator<K, T, KS, VS, Order>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    KS: ValueSerializer<K> + Send + Sync + 'static,
+    VS: ValueSerializer<T> + Send + Sync + 'static,
+    Order: Ord + Send + 'static,
+{
+    fn open(&mut self) -> Result<(), String> {
+        self.task_edge.open()?;
+        if self.state.len() != self.task_edge.partitioning.parallelism() {
+            return Err(format!(
+                "task-edge extremum has {} state partitions for parallelism {}",
+                self.state.len(),
+                self.task_edge.partitioning.parallelism()
+            ));
+        }
+        Ok(())
+    }
+
+    fn process_event(&mut self, event: &RuntimeEvent) -> Result<IncrementalOutput, BatchError> {
+        match event {
+            RuntimeEvent::Record(record) => self.process_record(record),
+            _ => self.task_edge.process_control_event(event, "extremum"),
+        }
+    }
+
+    fn on_processing_time(&mut self) -> Result<IncrementalOutput, BatchError> {
+        Ok(empty_output())
+    }
+
+    fn finish(&mut self) -> Result<IncrementalOutput, BatchError> {
+        self.task_edge.finish()
+    }
+
+    fn current_processing_time(&self) -> i64 {
+        i64::MIN
+    }
+
+    fn next_processing_time_timer(&self) -> Option<i64> {
+        None
+    }
+}
+
+impl<K, T, KS, VS, Order> KeyedTaskEdgeExtremumOperator<K, T, KS, VS, Order>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    KS: ValueSerializer<K> + Send + Sync + 'static,
+    VS: ValueSerializer<T> + Send + Sync + 'static,
+    Order: Ord + Send + 'static,
+{
+    fn process_record(&mut self, record: &RuntimeRecord) -> Result<IncrementalOutput, BatchError> {
+        let RoutedKeyedTaskRecord {
+            keyed,
+            target_subtask,
+            timestamp,
+            record_index,
+            ..
+        } = self.task_edge.receive_record(record)?;
+        let order = (self.selector)(keyed.value.as_ref())
+            .map_err(|message| batch_error(Some(record_index), message))?;
+        let state = self.state.get_mut(target_subtask).ok_or_else(|| {
+            batch_error(Some(record_index), "keyed subtask has no state partition")
+        })?;
+        let value = match state.entry(keyed.key) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((Arc::clone(&keyed.value), order));
+                Arc::clone(&keyed.value)
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let ordering = order.cmp(&entry.get().1);
+                let select_current = if self.maximum {
+                    ordering.is_gt() || (ordering.is_eq() && !self.first)
+                } else {
+                    ordering.is_lt() || (ordering.is_eq() && !self.first)
+                };
+                if select_current {
+                    let value = Arc::clone(&keyed.value);
+                    entry.insert((Arc::clone(&value), order));
+                    value
+                } else {
+                    Arc::clone(&entry.get().0)
+                }
+            }
+        };
+        self.task_edge.record_succeeded();
+        Ok(output(vec![RuntimeEvent::Record(RuntimeRecord::new(
+            value, timestamp,
+        ))]))
     }
 }
 
