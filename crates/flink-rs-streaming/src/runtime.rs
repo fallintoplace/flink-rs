@@ -710,15 +710,15 @@ fn append_operator_output(target: &mut OperatorOutput, mut next: OperatorOutput)
 fn mapped_record(
     node: &OperatorNode,
     value: crate::graph::SharedValue,
-    timestamp: Option<i64>,
-    input_subtask: usize,
+    input: &RuntimeRecord,
 ) -> RuntimeRecord {
-    let subtask = if node.descriptor.kind == StreamNodeKind::KeyBy {
-        0
+    if node.descriptor.kind == StreamNodeKind::KeyBy {
+        RuntimeRecord::new(value, input.timestamp)
     } else {
-        input_subtask
+        RuntimeRecord::new(value, input.timestamp)
+            .with_subtask(input.subtask)
+            .with_key_group(input.key_group)
     };
-    RuntimeRecord::new(value, timestamp).with_subtask(subtask)
 }
 
 fn side_output_events(

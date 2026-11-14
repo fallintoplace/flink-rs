@@ -462,7 +462,7 @@ where
                                             // Hash the borrowed tuple so occupied windows do not
                                             // clone their key; misses use the same nested tuple.
                                             let hash = active.hasher().hash_one((
-                                                (&keyed.subtask, &keyed.key_group, &keyed.key),
+                                                (&record.subtask, &record.key_group, &keyed.key),
                                                 &window,
                                             ));
                                             match active.raw_entry_mut().from_hash(
@@ -471,8 +471,8 @@ where
                                                     (active_subtask, active_key_group, active_key),
                                                     active_window,
                                                 )| {
-                                                    active_subtask == &keyed.subtask
-                                                        && active_key_group == &keyed.key_group
+                                                    active_subtask == &record.subtask
+                                                        && active_key_group == &record.key_group
                                                         && active_key == &keyed.key
                                                         && active_window == &window
                                                 },
@@ -483,8 +483,8 @@ where
                                                 hashbrown::hash_map::RawEntryMut::Vacant(entry) => {
                                                     let key = (
                                                         (
-                                                            keyed.subtask,
-                                                            keyed.key_group,
+                                                            record.subtask,
+                                                            record.key_group,
                                                             keyed.key.clone(),
                                                         ),
                                                         window.clone(),
@@ -506,7 +506,11 @@ where
                                             }
                                         } else {
                                             let key = (
-                                                (keyed.subtask, keyed.key_group, keyed.key.clone()),
+                                                (
+                                                    record.subtask,
+                                                    record.key_group,
+                                                    keyed.key.clone(),
+                                                ),
                                                 window.clone(),
                                             );
                                             match state.active.entry(key) {
@@ -578,7 +582,7 @@ where
                                     }
 
                                     let keyed_key =
-                                        (keyed.subtask, keyed.key_group, keyed.key.clone());
+                                        (record.subtask, record.key_group, keyed.key.clone());
                                     let mut merged_windows = Vec::new();
                                     let mut merged_window = window.clone();
                                     if merging_assigner {

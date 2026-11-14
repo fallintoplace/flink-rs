@@ -22,6 +22,8 @@ pub(crate) struct RuntimeRecord {
     pub(crate) value: SharedValue,
     pub(crate) timestamp: Option<i64>,
     pub(crate) subtask: usize,
+    /// Stable key-group metadata travels with the record, not its user value.
+    pub(crate) key_group: Option<usize>,
 }
 
 impl RuntimeRecord {
@@ -30,11 +32,17 @@ impl RuntimeRecord {
             value,
             timestamp,
             subtask: 0,
+            key_group: None,
         }
     }
 
     pub(crate) fn with_subtask(mut self, subtask: usize) -> Self {
         self.subtask = subtask;
+        self
+    }
+
+    pub(crate) fn with_key_group(mut self, key_group: Option<usize>) -> Self {
+        self.key_group = key_group;
         self
     }
 }
@@ -90,8 +98,9 @@ pub(crate) trait RuntimeRichBoundedSource: Send {
 }
 
 pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
-pub(crate) type PartitionFn =
-    Arc<dyn Fn(&RuntimeRecord) -> Result<(SharedValue, usize), String> + Send + Sync>;
+pub(crate) type PartitionFn = Arc<
+    dyn Fn(&RuntimeRecord) -> Result<(SharedValue, usize, Option<usize>), String> + Send + Sync,
+>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;

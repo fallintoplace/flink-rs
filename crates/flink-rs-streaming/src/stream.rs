@@ -1979,12 +1979,7 @@ where
         let key_selector: MapFn = Arc::new(move |record| {
             let value = typed_arc::<T>(record)?;
             let key = selector(value.as_ref()).map_err(|error| error.to_string())?;
-            Ok(Arc::new(KeyedValue {
-                key,
-                value,
-                key_group: None,
-                subtask: 0,
-            }) as SharedValue)
+            Ok(Arc::new(KeyedValue { key, value }) as SharedValue)
         });
         let node_id = self
             .environment
@@ -2078,7 +2073,11 @@ where
         let assign_subtask: PartitionFn = Arc::new(move |record| {
             let value = typed_value::<T>(record)?;
             let key = key_selector(value);
-            Ok((Arc::clone(&record.value), partitioner(&key, parallelism)))
+            Ok((
+                Arc::clone(&record.value),
+                partitioner(&key, parallelism),
+                record.key_group,
+            ))
         });
         let node_id = self.environment.lock_graph().add_custom_partition::<T>(
             self.node_id,
@@ -2116,7 +2115,7 @@ where
             let value = typed_value::<T>(record)?;
             let key = key_selector(value).map_err(|error| error.to_string())?;
             let subtask = partitioner(&key, parallelism).map_err(|error| error.to_string())?;
-            Ok((Arc::clone(&record.value), subtask))
+            Ok((Arc::clone(&record.value), subtask, record.key_group))
         });
         let node_id = self.environment.lock_graph().add_custom_partition::<T>(
             self.node_id,
@@ -2504,8 +2503,6 @@ where
 struct KeyedValue<K, T> {
     key: K,
     value: Arc<T>,
-    key_group: Option<usize>,
-    subtask: usize,
 }
 
 struct KeyedRichMapAdapter<K, T, F> {
@@ -2603,7 +2600,7 @@ where
         let output = match event {
             RuntimeEvent::Record(record) => {
                 let keyed = rich_input::<KeyedValue<K, T>>(record, self.record_index)?;
-                let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                let state_key = (record.subtask, record.key_group, keyed.key.clone());
                 let aggregate = match self.state.get_mut(&state_key) {
                     Some(previous) => {
                         let aggregate = Arc::new(
@@ -2790,14 +2787,14 @@ where
     /// should send equal keys to the same subtask when downstream keyed state
     /// depends on per-key locality. The returned index must be in
     /// `0..parallelism`; an invalid index fails execution. Timestamps and
-    /// control events pass through unchanged.
+    /// control events pass through unchanged. Routing reuses the selected key,
+    /// so `K` does not need to implement `Clone`.
     pub fn partition_custom_to<Partitioner>(
         &self,
         parallelism: usize,
         partitioner: Partitioner,
     ) -> Result<Self, StreamBuildError>
     where
-        K: Clone,
         Partitioner: Fn(&K, usize) -> usize + Send + Sync + 'static,
     {
         if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
@@ -2807,15 +2804,7 @@ where
         let assign_subtask: PartitionFn = Arc::new(move |record| {
             let keyed = typed_value::<KeyedValue<K, T>>(record)?;
             let subtask = partitioner(&keyed.key, parallelism);
-            Ok((
-                Arc::new(KeyedValue {
-                    key: keyed.key.clone(),
-                    value: Arc::clone(&keyed.value),
-                    key_group: keyed.key_group,
-                    subtask,
-                }) as SharedValue,
-                subtask,
-            ))
+            Ok((Arc::clone(&record.value), subtask, record.key_group))
         });
         let node_id = self
             .stream
@@ -2836,14 +2825,14 @@ where
     /// The partitioner receives the selected key and output parallelism.
     /// Errors fail execution with the input record index. Successful results
     /// must be in `0..parallelism`. Equal keys should route to the same
-    /// subtask when downstream keyed state depends on per-key locality.
+    /// subtask when downstream keyed state depends on per-key locality. Routing
+    /// reuses the selected key, so `K` does not need to implement `Clone`.
     pub fn try_partition_custom_to<Partitioner, PartitionerError>(
         &self,
         parallelism: usize,
         partitioner: Partitioner,
     ) -> Result<Self, StreamBuildError>
     where
-        K: Clone,
         Partitioner: Fn(&K, usize) -> Result<usize, PartitionerError> + Send + Sync + 'static,
         PartitionerError: fmt::Display,
     {
@@ -2855,15 +2844,7 @@ where
             let keyed = typed_value::<KeyedValue<K, T>>(record)?;
             let subtask =
                 partitioner(&keyed.key, parallelism).map_err(|error| error.to_string())?;
-            Ok((
-                Arc::new(KeyedValue {
-                    key: keyed.key.clone(),
-                    value: Arc::clone(&keyed.value),
-                    key_group: keyed.key_group,
-                    subtask,
-                }) as SharedValue,
-                subtask,
-            ))
+            Ok((Arc::clone(&record.value), subtask, record.key_group))
         });
         let node_id = self
             .stream
@@ -2879,28 +2860,14 @@ where
         })
     }
 
-    /// Adds a terminal sink that receives both the selected key and its value.
-    pub fn sink<F, E>(&self, sink: F) -> DataStreamSink
-    where
-        F: Fn(&K, &T) -> Result<(), E> + Send + Sync + 'static,
-        E: fmt::Display,
-    {
-        self.stream
-            .sink(move |record| sink(&record.key, record.value.as_ref()))
-    }
-}
-
-impl<K, T> KeyedStream<K, T>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    T: Send + Sync + 'static,
-{
     /// Assigns each key group to a subtask for keyed state in the local runtime.
     ///
-    /// `key_hash` must return the same 32-bit hash for equal keys. The local
-    /// executor routes records and control events to separate local operator
-    /// instances for each subtask. It does not start worker threads or serialize
-    /// records across a network.
+    /// `key_hash` must return the same 32-bit hash for equal keys. This routing
+    /// step does not require the key type to implement `Clone`, `Eq`, or `Hash`;
+    /// downstream keyed state operations may have additional trait bounds.
+    /// The local executor routes records and control events to separate local
+    /// operator instances for each subtask. It does not start worker threads or
+    /// serialize records across a network.
     pub fn partition_by_key_groups<H>(
         &self,
         partitioning: KeyGroupPartitioning,
@@ -2914,13 +2881,9 @@ where
             let hash = key_hash(&keyed.key);
             let assignment = partitioning.assignment_for_hash(hash);
             Ok((
-                Arc::new(KeyedValue {
-                    key: keyed.key.clone(),
-                    value: Arc::clone(&keyed.value),
-                    key_group: Some(assignment.key_group()),
-                    subtask: assignment.subtask(),
-                }) as SharedValue,
+                Arc::clone(&record.value),
                 assignment.subtask(),
+                Some(assignment.key_group()),
             ))
         });
         let node_id = self
@@ -2939,6 +2902,22 @@ where
         }
     }
 
+    /// Adds a terminal sink that receives both the selected key and its value.
+    pub fn sink<F, E>(&self, sink: F) -> DataStreamSink
+    where
+        F: Fn(&K, &T) -> Result<(), E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        self.stream
+            .sink(move |record| sink(&record.key, record.value.as_ref()))
+    }
+}
+
+impl<K, T> KeyedStream<K, T>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
     /// Reduces values independently for each key.
     ///
     /// The reducer emits an updated aggregate for every input record. Its state
@@ -2981,7 +2960,7 @@ where
                                     message: "runtime value does not match keyed stream type"
                                         .to_owned(),
                                 })?;
-                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                            let state_key = (record.subtask, record.key_group, keyed.key.clone());
                             let aggregate = match state.get_mut(&state_key) {
                                 Some(previous) => {
                                     let aggregate = Arc::new(
@@ -3153,7 +3132,7 @@ where
                                     record_index: Some(record_index),
                                     message: error.to_string(),
                                 })?;
-                            let state_key = (keyed.subtask, keyed.key_group, keyed.key.clone());
+                            let state_key = (record.subtask, record.key_group, keyed.key.clone());
                             let value = match state.entry(state_key) {
                                 Entry::Vacant(entry) => {
                                     entry.insert((Arc::clone(&keyed.value), order));

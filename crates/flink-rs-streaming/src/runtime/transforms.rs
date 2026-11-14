@@ -18,12 +18,7 @@ pub(super) fn run_incremental_map(
                 let value = callback(node, OperatorStage::Process, Some(record_index), || {
                     mapper(record)
                 })?;
-                output.push(RuntimeEvent::Record(mapped_record(
-                    node,
-                    value,
-                    record.timestamp,
-                    record.subtask,
-                )));
+                output.push(RuntimeEvent::Record(mapped_record(node, value, record)));
                 record_index += 1;
             }
             event => output.push(event.clone()),
@@ -47,14 +42,11 @@ pub(super) fn run_incremental_flat_map(
                 let values = callback(node, OperatorStage::Process, Some(record_index), || {
                     mapper(record)
                 })?;
-                output.extend(values.into_iter().map(|value| {
-                    RuntimeEvent::Record(mapped_record(
-                        node,
-                        value,
-                        record.timestamp,
-                        record.subtask,
-                    ))
-                }));
+                output.extend(
+                    values
+                        .into_iter()
+                        .map(|value| RuntimeEvent::Record(mapped_record(node, value, record))),
+                );
                 record_index += 1;
             }
             event => output.push(event.clone()),
@@ -110,7 +102,7 @@ fn run_partition(
     for event in events {
         match event {
             RuntimeEvent::Record(record) => {
-                let (value, subtask) =
+                let (value, subtask, key_group) =
                     callback(node, OperatorStage::Process, Some(record_index), || {
                         assign(record)
                     })?;
@@ -124,7 +116,9 @@ fn run_partition(
                     ));
                 }
                 output.push(RuntimeEvent::Record(
-                    RuntimeRecord::new(value, record.timestamp).with_subtask(subtask),
+                    RuntimeRecord::new(value, record.timestamp)
+                        .with_subtask(subtask)
+                        .with_key_group(key_group),
                 ));
                 record_index += 1;
             }

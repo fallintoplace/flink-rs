@@ -79,6 +79,8 @@ the record index. The `DataStream` overload routes the stream edge but does not
 set a keyed state owner. For keyed state, call `key_by` and then use the
 `KeyedStream` overload; route equal keys to the same subtask. Both method pairs
 require a valid local subtask index and fail execution for an invalid target.
+Routing reuses the stored key, so the key type does not need `Clone` for these
+methods. Downstream keyed state operations may have additional trait bounds.
 Timestamps and control events pass through unchanged.
 
 ## Event-time window example

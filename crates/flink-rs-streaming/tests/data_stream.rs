@@ -9696,8 +9696,7 @@ fn keyed_custom_partition_keeps_reductions_on_selected_subtasks() {
 }
 
 #[test]
-fn keyed_custom_partition_supports_keys_without_equality_or_hash_traits() {
-    #[derive(Clone)]
+fn keyed_custom_partition_supports_non_clone_keys_without_equality_or_hash_traits() {
     struct LocalKey(i32);
 
     struct SubtaskMap {
@@ -9717,6 +9716,87 @@ fn keyed_custom_partition_supports_keys_without_equality_or_hash_traits() {
         .from_collection([0, 1, 2, 3])
         .key_by(|value| LocalKey(value % 2))
         .partition_custom_to(2, |key, parallelism| key.0 as usize % parallelism)
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_unstable();
+    assert_eq!(actual, vec![(0, 0), (1, 1), (2, 0), (3, 1)]);
+}
+
+#[test]
+fn key_group_partition_supports_non_clone_keys_without_equality_or_hash_traits() {
+    struct LocalKey(i32);
+
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let partitioning = KeyGroupPartitioning::new(3, 3).unwrap();
+    let collected = environment
+        .from_collection([0, 1, 2, 3])
+        .key_by(|value| LocalKey(value % 2))
+        .partition_by_key_groups(partitioning, |key| key.0)
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_unstable();
+    let mut expected = (0..4)
+        .map(|value| {
+            (
+                value,
+                partitioning
+                    .subtask_for_hash(value % 2)
+                    .expect("key group belongs to a configured subtask"),
+            )
+        })
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn keyed_fallible_custom_partition_supports_non_clone_keys() {
+    struct LocalKey(i32);
+
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let collected = environment
+        .from_collection([0, 1, 2, 3])
+        .key_by(|value| LocalKey(value % 2))
+        .try_partition_custom_to(2, |key, parallelism| {
+            Ok::<_, String>(key.0 as usize % parallelism)
+        })
         .unwrap()
         .map_rich(move || SubtaskMap {
             id: factory_ids.fetch_add(1, Ordering::SeqCst),
