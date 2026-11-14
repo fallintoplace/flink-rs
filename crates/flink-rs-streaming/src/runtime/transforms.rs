@@ -70,6 +70,41 @@ pub(super) fn run_key_group_partition(
     parallelism: usize,
     first_record_index: usize,
 ) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    run_partition(
+        node,
+        events,
+        assign,
+        parallelism,
+        first_record_index,
+        "key-group partition",
+    )
+}
+
+pub(super) fn run_custom_partition(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    assign: &PartitionFn,
+    parallelism: usize,
+    first_record_index: usize,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    run_partition(
+        node,
+        events,
+        assign,
+        parallelism,
+        first_record_index,
+        "custom partition",
+    )
+}
+
+fn run_partition(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    assign: &PartitionFn,
+    parallelism: usize,
+    first_record_index: usize,
+    partition_name: &str,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
     let mut record_index = first_record_index;
     let mut output = Vec::with_capacity(events.len());
     for event in events {
@@ -84,7 +119,7 @@ pub(super) fn run_key_group_partition(
                         node,
                         Some(record_index),
                         format!(
-                            "key-group partition selected subtask {subtask} outside 0..{parallelism}"
+                            "{partition_name} selected subtask {subtask} outside 0..{parallelism}"
                         ),
                     ));
                 }

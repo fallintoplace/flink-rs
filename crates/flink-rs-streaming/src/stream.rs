@@ -2048,6 +2048,44 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    /// Routes each value to a local subtask selected by a custom partitioner.
+    ///
+    /// `key_selector` extracts a key from each value. `partitioner` receives
+    /// that key and the requested output parallelism, and returns the target
+    /// subtask index. The index must be in `0..parallelism`; an invalid index
+    /// fails execution. Timestamps and control events pass through unchanged.
+    /// Local subtasks run serially; this method does not start worker threads or
+    /// send records over a network.
+    ///
+    /// `parallelism` must be in `1..=MAX_KEY_GROUP_COUNT`.
+    pub fn partition_custom_to<K, KeySelector, Partitioner>(
+        &self,
+        parallelism: usize,
+        key_selector: KeySelector,
+        partitioner: Partitioner,
+    ) -> Result<DataStream<T>, StreamBuildError>
+    where
+        K: Send + Sync + 'static,
+        KeySelector: Fn(&T) -> K + Send + Sync + 'static,
+        Partitioner: Fn(&K, usize) -> usize + Send + Sync + 'static,
+    {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let assign_subtask: PartitionFn = Arc::new(move |record| {
+            let value = typed_value::<T>(record)?;
+            let key = key_selector(value);
+            Ok((Arc::clone(&record.value), partitioner(&key, parallelism)))
+        });
+        let node_id = self.environment.lock_graph().add_custom_partition::<T>(
+            self.node_id,
+            assign_subtask,
+            parallelism,
+        );
+        Ok(self.stream_for_node(node_id))
+    }
+
     fn register_sink(
         &self,
         open: SinkOpenFn,
