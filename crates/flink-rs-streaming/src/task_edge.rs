@@ -252,6 +252,13 @@ where
     /// latency markers, and record attributes go to every target. The call
     /// blocks while any selected producer-consumer buffer is full.
     pub fn send(&mut self, element: &StreamElement<T>) -> Result<(), TaskEdgeSendError> {
+        self.send_with_targets(element).map(|_| ())
+    }
+
+    pub(crate) fn send_with_targets(
+        &mut self,
+        element: &StreamElement<T>,
+    ) -> Result<Vec<usize>, TaskEdgeSendError> {
         if self.finished {
             return Err(TaskEdgeSendError::ProducerFinished);
         }
@@ -286,7 +293,8 @@ where
             };
             frames.push(target_frame);
         }
-        self.enqueue_targets(&route.target_subtasks, frames)
+        self.enqueue_targets(&route.target_subtasks, frames)?;
+        Ok(route.target_subtasks)
     }
 
     /// Sends an end-of-partition marker to every target and closes this
@@ -778,6 +786,17 @@ fn validate_route(
     if route.target_subtasks.is_empty() {
         return Err(TaskEdgeSendError::NoTargets);
     }
+    if let [target_subtask] = route.target_subtasks.as_slice() {
+        return if *target_subtask < target_parallelism {
+            Ok(())
+        } else {
+            Err(TaskEdgeSendError::InvalidTarget {
+                target_subtask: *target_subtask,
+                target_parallelism,
+            })
+        };
+    }
+
     let mut seen = vec![false; target_parallelism];
     for target_subtask in &route.target_subtasks {
         let Some(target_seen) = seen.get_mut(*target_subtask) else {
@@ -1214,6 +1233,21 @@ mod tests {
         assert_eq!(
             senders[0].send(&record("value")),
             Err(TaskEdgeSendError::DuplicateTarget { target_subtask: 1 })
+        );
+    }
+
+    #[test]
+    fn validates_single_target_routes_without_parallelism_sized_state() {
+        assert_eq!(
+            validate_route(&TaskEdgeRoute::single(0), usize::MAX),
+            Ok(())
+        );
+        assert_eq!(
+            validate_route(&TaskEdgeRoute::single(usize::MAX), usize::MAX),
+            Err(TaskEdgeSendError::InvalidTarget {
+                target_subtask: usize::MAX,
+                target_parallelism: usize::MAX,
+            })
         );
     }
 

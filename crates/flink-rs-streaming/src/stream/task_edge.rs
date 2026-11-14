@@ -29,6 +29,8 @@ use super::{
 type TaskEdgeTransformFn<T> = Arc<dyn Fn(&T) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 type TaskEdgeFilterFn<T> = Arc<dyn Fn(&T) -> Result<bool, String> + Send + Sync>;
 
+mod unkeyed;
+
 impl<K, T> KeyedStream<K, T>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
@@ -1446,7 +1448,7 @@ where
     }
 }
 
-fn control_element<K, T>(event: &RuntimeEvent) -> Option<StreamElement<KeyedValue<K, T>>> {
+fn control_element<T>(event: &RuntimeEvent) -> Option<StreamElement<T>> {
     match event {
         RuntimeEvent::LatencyMarker(marker) => Some(StreamElement::LatencyMarker(*marker)),
         RuntimeEvent::RecordAttributes(attributes) => {
@@ -1458,10 +1460,7 @@ fn control_element<K, T>(event: &RuntimeEvent) -> Option<StreamElement<KeyedValu
     }
 }
 
-fn same_control_event<K, T>(
-    expected: &RuntimeEvent,
-    actual: &StreamElement<KeyedValue<K, T>>,
-) -> bool {
+fn same_control_event<T>(expected: &RuntimeEvent, actual: &StreamElement<T>) -> bool {
     match (expected, actual) {
         (RuntimeEvent::LatencyMarker(left), StreamElement::LatencyMarker(right)) => left == right,
         (RuntimeEvent::RecordAttributes(left), StreamElement::RecordAttributes(right)) => {

@@ -28,7 +28,11 @@ variants. These closures are shared across local subtasks. The rich map,
 flat-map, and filter methods create one function per destination subtask, with
 independent mutable state and `open`/`close` hooks for every execution. These
 transforms preserve record timestamps and pass control events through the
-edge. The local executor still processes subtasks on one thread; remote
+edge. The same methods are available on any `DataStream`, including streams
+projected from an `OutputTag`. Their route callback receives source subtask
+`0`, the input value, and target parallelism. `TaskEdgeRoute` selects the
+destination subtasks; key-group metadata is reserved for keyed task-edge
+operators. The local executor still processes subtasks on one thread; remote
 network transport and general graph-edge scheduling are not provided.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
@@ -154,7 +158,9 @@ state for each destination subtask. Use `map_with_task_edge`,
 `flat_map_with_task_edge`, or `filter_with_task_edge` when the keyed operation
 should pass through the serialized edge. Add the `try_` prefix to report
 callback failures with a record index. Rich variants create a separate
-stateful function for each destination subtask.
+stateful function for each destination subtask. The same task-edge transforms
+can be called on a plain `DataStream`, including a side-output stream. Supply a
+route callback to select one or more destinations for each record.
 
 ## Event-time window example
 
