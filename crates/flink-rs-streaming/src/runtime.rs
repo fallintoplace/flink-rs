@@ -718,7 +718,7 @@ fn mapped_record(
         RuntimeRecord::new(value, input.timestamp)
             .with_subtask(input.subtask)
             .with_key_group(input.key_group)
-    };
+    }
 }
 
 fn side_output_events(
