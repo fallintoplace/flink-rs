@@ -3,11 +3,15 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod serialization;
 pub mod stream;
 pub mod watermark_generator;
 pub mod watermark_valve;
 pub mod window;
 
+pub use serialization::{
+    StreamElementSerializationError, StreamElementSerializer, ValueSerializer,
+};
 pub use stream::{
     LatencyMarker, RecordAttributes, StreamElement, StreamRecord, Watermark, WatermarkStatus,
 };

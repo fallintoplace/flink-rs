@@ -7,6 +7,9 @@ pipelines. The API is split into core stream types and runtime operations.
 
 The `flink-rs-core` crate contains timestamped records, latency markers,
 backlog attributes, watermarks, watermark generators, and window types.
+It also provides `StreamElementSerializer` for versioned frames of records and
+control events. A caller-supplied `ValueSerializer<T>` defines the record value
+bytes; this frame format is specific to `flink-rs`.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
