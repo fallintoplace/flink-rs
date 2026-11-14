@@ -278,22 +278,8 @@ where
             .serializer
             .serialize(element)
             .map_err(TaskEdgeSendError::Serialization)?;
-        let mut frame = Some(encode_event_frame(&element_frame, route.key_group)?);
-        let mut frames = Vec::with_capacity(route.target_subtasks.len());
-        for index in 0..route.target_subtasks.len() {
-            let target_frame = if index + 1 == route.target_subtasks.len() {
-                frame
-                    .take()
-                    .expect("the final target owns the remaining frame")
-            } else {
-                frame
-                    .as_ref()
-                    .expect("a frame remains until the final target")
-                    .clone()
-            };
-            frames.push(target_frame);
-        }
-        self.enqueue_targets(&route.target_subtasks, frames)?;
+        let frame = Arc::from(encode_event_frame(&element_frame, route.key_group)?);
+        self.enqueue_targets(&route.target_subtasks, frame)?;
         Ok(route.target_subtasks)
     }
 
@@ -305,9 +291,8 @@ where
         }
 
         let targets = (0..self.shared.target_parallelism).collect::<Vec<_>>();
-        let end_frame = encode_end_of_partition_frame();
-        let frames = targets.iter().map(|_| end_frame.clone()).collect();
-        self.enqueue_targets(&targets, frames)?;
+        let end_frame = Arc::from(encode_end_of_partition_frame());
+        self.enqueue_targets(&targets, end_frame)?;
 
         let mut state = self.lock_state()?;
         if state.producers[self.source_subtask] != ProducerState::Active {
@@ -323,10 +308,8 @@ where
     fn enqueue_targets(
         &self,
         target_subtasks: &[usize],
-        frames: Vec<Vec<u8>>,
+        frame: Arc<[u8]>,
     ) -> Result<(), TaskEdgeSendError> {
-        debug_assert_eq!(target_subtasks.len(), frames.len());
-        let mut frames = Some(frames);
         let mut state = self.lock_state()?;
         loop {
             if state.producers[self.source_subtask] != ProducerState::Active {
@@ -343,12 +326,9 @@ where
                 state.queues[self.source_subtask][*target_subtask].len()
                     < self.shared.buffer_capacity
             }) {
-                for (target_subtask, frame) in target_subtasks
-                    .iter()
-                    .copied()
-                    .zip(frames.take().expect("frames are queued once"))
-                {
-                    state.queues[self.source_subtask][target_subtask].push_back(frame);
+                for target_subtask in target_subtasks {
+                    state.queues[self.source_subtask][*target_subtask]
+                        .push_back(Arc::clone(&frame));
                 }
                 self.shared.data_available.notify_all();
                 return Ok(());
@@ -538,7 +518,7 @@ struct SharedTaskEdge {
 }
 
 struct SharedTaskEdgeState {
-    queues: Vec<Vec<VecDeque<Vec<u8>>>>,
+    queues: Vec<Vec<VecDeque<Arc<[u8]>>>>,
     producers: Vec<ProducerState>,
     receivers_open: Vec<bool>,
 }
@@ -1059,6 +1039,23 @@ mod tests {
             }
             assert!(receiver.recv().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn shares_immutable_frames_across_broadcast_targets() {
+        let edge = new_edge(1, 2, 2, |_, _, parallelism| {
+            Ok(TaskEdgeRoute::all(parallelism))
+        })
+        .unwrap();
+        let (mut senders, receivers) = edge.into_parts();
+        senders[0].send(&record("shared")).unwrap();
+        senders[0].finish().unwrap();
+
+        let state = receivers[0].shared.state.lock().unwrap();
+        let first_queue = &state.queues[0][0];
+        let second_queue = &state.queues[0][1];
+        assert!(Arc::ptr_eq(&first_queue[0], &second_queue[0]));
+        assert!(Arc::ptr_eq(&first_queue[1], &second_queue[1]));
     }
 
     #[test]
