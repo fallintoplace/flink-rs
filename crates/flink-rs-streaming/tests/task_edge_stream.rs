@@ -170,7 +170,7 @@ fn task_edge_uses_key_group_subtasks_as_its_sources() {
     let routes = Arc::new(Mutex::new(Vec::new()));
     let route_log = Arc::clone(&routes);
     let result = environment
-        .from_elements([1_i32, 2, 3])
+        .from_collection([1_i32, 2, 3])
         .key_by(|value| *value)
         .partition_by_key_groups(partitioning, |key| *key)
         .map(|value| *value)
@@ -213,7 +213,7 @@ fn task_edge_filter_outputs_use_their_destination_subtasks() {
     let routes = Arc::new(Mutex::new(Vec::new()));
     let route_log = Arc::clone(&routes);
     let result = environment
-        .from_elements([1_i32])
+        .from_collection([1_i32])
         .map_with_task_edge(
             3,
             1,
