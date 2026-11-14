@@ -248,5 +248,6 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
             | (StreamNodeKind::SideOutput, Operator::SideOutput(_))
             | (StreamNodeKind::Union, Operator::Union)
             | (StreamNodeKind::Sink, Operator::Sink { .. })
+            | (StreamNodeKind::Sink, Operator::ParallelSink(_))
     )
 }

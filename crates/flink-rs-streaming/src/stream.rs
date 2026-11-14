@@ -25,8 +25,8 @@ use crate::graph::{
     BatchError, ClosureIncrementalOperator, FilterFn, FlatMapFn, GraphBuilder, IncrementalCommand,
     IncrementalFactoryFn, IncrementalOperator, IncrementalOutput, IteratorSourceFn, MapFn,
     OperatorOutput, PartitionFn, PollingSourceFn, RichSourceFn, RuntimeEvent, RuntimePollingSource,
-    RuntimeRecord, RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn,
-    SinkOpenFn, SourceFn, StreamNodeId, StreamNodeKind,
+    RuntimeRecord, RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCallbacks,
+    SinkCloseFn, SinkFactoryFn, SinkFn, SinkOpenFn, SourceFn, StreamNodeId, StreamNodeKind,
 };
 use crate::partitioning::{KeyGroupPartitioning, MAX_KEY_GROUP_COUNT};
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
@@ -2091,7 +2091,7 @@ where
     }
 
     /// Adds a stateful sink with `open`, per-record `invoke`, and `close`
-    /// callbacks.
+    /// callbacks. This instance is shared by the local sink node.
     pub fn sink_function<S>(&self, sink: S) -> DataStreamSink
     where
         S: SinkFunction<T>,
@@ -2105,6 +2105,36 @@ where
         let close_sink = Arc::clone(&sink);
         let close: SinkCloseFn = Arc::new(move || close_sink.close());
         self.register_sink(open, invoke, close)
+    }
+
+    /// Adds a sink with one fresh instance for each local input subtask.
+    ///
+    /// The factory receives the zero-based subtask index and runs for every
+    /// execution. Each instance gets `open`, its routed records, and `close`.
+    /// Local subtasks run serially and do not use network connections.
+    pub fn sink_function_per_subtask<F, S>(&self, factory: F) -> DataStreamSink
+    where
+        F: Fn(usize) -> S + Send + Sync + 'static,
+        S: SinkFunction<T>,
+    {
+        let factory: SinkFactoryFn = Arc::new(move |subtask| {
+            let sink = Arc::new(factory(subtask));
+            let open_sink = Arc::clone(&sink);
+            let invoke_sink = Arc::clone(&sink);
+            let close_sink = Arc::clone(&sink);
+            SinkCallbacks {
+                open: Arc::new(move || open_sink.open()),
+                invoke: Arc::new(move |record| {
+                    invoke_sink.invoke(typed_value::<T>(record)?, record.timestamp)
+                }),
+                close: Arc::new(move || close_sink.close()),
+            }
+        });
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_parallel_sink::<T>(self.node_id, factory);
+        DataStreamSink { node_id }
     }
 
     /// Adds a terminal sink for a callback that cannot return an error.
@@ -4466,9 +4496,10 @@ impl std::error::Error for StreamBuildError {
 
 /// Stateful user sink callbacks for the local runtime.
 ///
-/// A sink instance is shared by one local sink node. `open` runs once before
-/// that node consumes records, `invoke` runs once per input record, and `close`
-/// runs after processing, including when `invoke` returns an error.
+/// The selected sink API controls instance sharing. `sink_function` shares one
+/// instance for its node; `sink_function_per_subtask` creates one instance for
+/// each input subtask. Each opened instance receives `open`, its routed records,
+/// and `close`, including when record processing fails.
 pub trait SinkFunction<T>: Send + Sync + 'static {
     /// Prepares the sink before its first record in one execution.
     fn open(&self) -> Result<(), String> {

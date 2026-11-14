@@ -14,6 +14,7 @@ record sources, rich bounded sources, and polling sources. It includes:
 - `map`, `flat_map`, `filter`, and fallible `try_` variants.
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
 - `rebalance_to` for round-robin routing to local subtasks.
+- `sink_function_per_subtask` for separate local sink instances.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
 - `union`, typed sinks, and validated execution plans.
@@ -68,6 +69,11 @@ subtasks at the same time are merged in subtask index order.
 each input subtask cycles its records across the requested output subtasks.
 Each cursor starts at output subtask zero, so bounded local runs stay
 deterministic. Timestamps and control events pass through unchanged.
+
+`sink_function_per_subtask` creates a fresh sink for each input subtask in each
+execution. Each sink receives its subtask index when it is created and only
+invokes records routed to that subtask. The existing `sink_function` keeps one
+shared local sink instance.
 
 ## Event-time window example
 

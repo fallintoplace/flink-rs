@@ -16,7 +16,7 @@ use crate::graph::{
     BatchError, ExecutableGraph, IncrementalFactoryFn, IncrementalOperator, IncrementalOutput,
     Operator, OperatorNode, OperatorOutput, PartitionFn, ProcessingTimeSnapshots, RichSourceFn,
     RuntimeEvent, RuntimePollingSource, RuntimeRecord, RuntimeRichBoundedSource, RuntimeSourcePoll,
-    StreamNodeId, StreamNodeKind,
+    SinkCallbacks, SinkFactoryFn, StreamNodeId, StreamNodeKind,
 };
 use crate::stream::finish_bounded_source;
 use crate::{ExecutionPlan, GraphValidationError};
@@ -138,7 +138,8 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::WindowReduce(_)
         | Operator::SideOutput(_)
         | Operator::Union
-        | Operator::Sink { .. } => true,
+        | Operator::Sink { .. }
+        | Operator::ParallelSink(_) => true,
     })
 }
 
@@ -163,6 +164,7 @@ fn bounded_records_in(
 fn dispatch_bounded_operator(
     node: &OperatorNode,
     input_outputs: &[&OperatorOutput],
+    parallelism: usize,
 ) -> Result<OperatorOutput, ExecutionError> {
     let output = match &node.operator {
         Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
@@ -234,6 +236,10 @@ fn dispatch_bounded_operator(
             run_sink(node, &input_outputs[0].main, open, invoke, close)?;
             OperatorOutput::default()
         }
+        Operator::ParallelSink(factory) => {
+            run_parallel_sink_batch(node, &input_outputs[0].main, parallelism, factory)?;
+            OperatorOutput::default()
+        }
     };
     Ok(output)
 }
@@ -247,9 +253,77 @@ struct NodeCounters {
 
 type ExecutionCounters =
     HashMap<StreamNodeId, NodeCounters, BuildHasherDefault<ExecutionCounterHasher>>;
+
+struct ParallelSinkInstances {
+    instances: Vec<SinkCallbacks>,
+    opened: usize,
+}
+
+impl ParallelSinkInstances {
+    fn new(
+        node: &OperatorNode,
+        parallelism: usize,
+        factory: &SinkFactoryFn,
+    ) -> Result<Self, ExecutionError> {
+        let mut instances = Vec::with_capacity(parallelism);
+        for subtask in 0..parallelism {
+            instances.push(callback(node, OperatorStage::Process, None, || {
+                Ok(factory(subtask))
+            })?);
+        }
+        Ok(Self {
+            instances,
+            opened: 0,
+        })
+    }
+
+    fn open_next(&mut self, node: &OperatorNode) -> Result<(), ExecutionError> {
+        let instance = &self.instances[self.opened];
+        callback(node, OperatorStage::Open, None, || (instance.open)())?;
+        self.opened += 1;
+        Ok(())
+    }
+
+    fn invoke(
+        &self,
+        node: &OperatorNode,
+        record: &RuntimeRecord,
+        record_index: usize,
+    ) -> Result<(), ExecutionError> {
+        let Some(instance) = self.instances.get(record.subtask) else {
+            return Err(operator_failure(
+                node,
+                Some(record_index),
+                format!(
+                    "record routes to subtask {}, but this sink has {} subtasks",
+                    record.subtask,
+                    self.instances.len()
+                ),
+            ));
+        };
+        callback(node, OperatorStage::Process, Some(record_index), || {
+            (instance.invoke)(record)
+        })
+    }
+
+    fn close_opened(&mut self, node: &OperatorNode) -> Vec<ExecutionError> {
+        let mut errors = Vec::new();
+        while self.opened > 0 {
+            self.opened -= 1;
+            let instance = &self.instances[self.opened];
+            if let Err(error) = callback(node, OperatorStage::Close, None, || (instance.close)()) {
+                errors.push(error);
+            }
+        }
+        errors.reverse();
+        errors
+    }
+}
+
 struct IncrementalOperators {
     operators: NodeTable<Box<dyn IncrementalOperator>>,
     rebalance: NodeTable<RoundRobinPartitionState>,
+    sinks: NodeTable<ParallelSinkInstances>,
 }
 
 impl IncrementalOperators {
@@ -257,6 +331,7 @@ impl IncrementalOperators {
         Self {
             operators: NodeTable::for_order(order),
             rebalance: NodeTable::for_order(order),
+            sinks: NodeTable::for_order(order),
         }
     }
 
@@ -284,6 +359,14 @@ impl IncrementalOperators {
 
     fn rebalance_mut(&mut self, index: usize) -> Option<&mut RoundRobinPartitionState> {
         self.rebalance.get_mut(index)
+    }
+
+    fn insert_sinks(&mut self, index: usize, sinks: ParallelSinkInstances) {
+        self.sinks.insert(index, sinks);
+    }
+
+    fn sinks_mut(&mut self, index: usize) -> Option<&mut ParallelSinkInstances> {
+        self.sinks.get_mut(index)
     }
 }
 
@@ -513,7 +596,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             | Operator::WindowReduce(_)
             | Operator::SideOutput(_) => node.parents.len() == 1,
             Operator::Union => node.parents.len() >= 2,
-            Operator::Sink { .. } => {
+            Operator::Sink { .. } | Operator::ParallelSink(_) => {
                 sink_count += 1;
                 node.parents.len() == 1
             }

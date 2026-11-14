@@ -58,4 +58,21 @@ impl GraphBuilder {
             },
         })
     }
+
+    pub(crate) fn add_parallel_sink<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        factory: SinkFactoryFn,
+    ) -> StreamNodeId {
+        self.add_node(NodeSpec {
+            name: "Sink".to_owned(),
+            kind: StreamNodeKind::Sink,
+            parents: vec![parent],
+            input_type_ids: vec![TypeId::of::<T>()],
+            output_type_id: None,
+            input_types: vec![type_name::<T>()],
+            output_type: None,
+            operator: Operator::ParallelSink(factory),
+        })
+    }
 }

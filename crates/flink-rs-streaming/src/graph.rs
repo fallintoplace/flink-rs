@@ -265,6 +265,13 @@ pub(crate) struct BatchError {
 pub(crate) type SinkOpenFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub(crate) type SinkFn = Arc<dyn Fn(&RuntimeRecord) -> Result<(), String> + Send + Sync>;
 pub(crate) type SinkCloseFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+pub(crate) type SinkFactoryFn = Arc<dyn Fn(usize) -> SinkCallbacks + Send + Sync>;
+
+pub(crate) struct SinkCallbacks {
+    pub(crate) open: SinkOpenFn,
+    pub(crate) invoke: SinkFn,
+    pub(crate) close: SinkCloseFn,
+}
 
 #[derive(Clone)]
 pub(crate) enum Operator {
@@ -294,6 +301,7 @@ pub(crate) enum Operator {
         invoke: SinkFn,
         close: SinkCloseFn,
     },
+    ParallelSink(SinkFactoryFn),
 }
 
 #[derive(Clone)]
