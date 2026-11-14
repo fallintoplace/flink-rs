@@ -157,6 +157,52 @@ pub(super) fn close_incremental_sinks(
     errors
 }
 
+pub(super) fn combine_failures(
+    primary: ExecutionError,
+    mut additional: Vec<ExecutionError>,
+) -> ExecutionError {
+    if additional.is_empty() {
+        return primary;
+    }
+
+    match primary {
+        ExecutionError::MultipleFailures {
+            primary,
+            additional: mut previous,
+        } => {
+            previous.append(&mut additional);
+            ExecutionError::MultipleFailures {
+                primary,
+                additional: previous,
+            }
+        }
+        primary => ExecutionError::MultipleFailures {
+            primary: Box::new(primary),
+            additional,
+        },
+    }
+}
+
+pub(super) fn with_cleanup_failures<T>(
+    execution: Result<T, ExecutionError>,
+    cleanup_errors: Vec<ExecutionError>,
+) -> Result<T, ExecutionError> {
+    if cleanup_errors.is_empty() {
+        return execution;
+    }
+
+    match execution {
+        Ok(_) => {
+            let mut cleanup_errors = cleanup_errors.into_iter();
+            let primary = cleanup_errors
+                .next()
+                .expect("checked that cleanup errors are present");
+            Err(combine_failures(primary, cleanup_errors.collect()))
+        }
+        Err(primary) => Err(combine_failures(primary, cleanup_errors)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,51 +403,5 @@ mod tests {
                 ..
             } if node_id == sink_ids[2]
         ));
-    }
-}
-
-pub(super) fn combine_failures(
-    primary: ExecutionError,
-    mut additional: Vec<ExecutionError>,
-) -> ExecutionError {
-    if additional.is_empty() {
-        return primary;
-    }
-
-    match primary {
-        ExecutionError::MultipleFailures {
-            primary,
-            additional: mut previous,
-        } => {
-            previous.append(&mut additional);
-            ExecutionError::MultipleFailures {
-                primary,
-                additional: previous,
-            }
-        }
-        primary => ExecutionError::MultipleFailures {
-            primary: Box::new(primary),
-            additional,
-        },
-    }
-}
-
-pub(super) fn with_cleanup_failures<T>(
-    execution: Result<T, ExecutionError>,
-    cleanup_errors: Vec<ExecutionError>,
-) -> Result<T, ExecutionError> {
-    if cleanup_errors.is_empty() {
-        return execution;
-    }
-
-    match execution {
-        Ok(_) => {
-            let mut cleanup_errors = cleanup_errors.into_iter();
-            let primary = cleanup_errors
-                .next()
-                .expect("checked that cleanup errors are present");
-            Err(combine_failures(primary, cleanup_errors.collect()))
-        }
-        Err(primary) => Err(combine_failures(primary, cleanup_errors)),
     }
 }
