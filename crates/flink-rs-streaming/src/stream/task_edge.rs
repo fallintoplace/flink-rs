@@ -719,7 +719,17 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
-    pub(crate) fn partition_by_key_groups_with_task_edge<H, KS, VS>(
+    /// Assigns key groups and routes keyed records through a serialized local
+    /// task edge.
+    ///
+    /// The returned stream keeps each record's key and routes equal keys to
+    /// the same destination subtask. `key_hash` must return the same 32-bit
+    /// hash for equal keys. The supplied serializers encode keys and values
+    /// on the edge. Timestamps and control events are preserved. Subtasks are
+    /// logical in the current single-threaded executor; this does not start
+    /// worker threads or provide network transport. `buffer_capacity` must be
+    /// positive.
+    pub fn partition_by_key_groups_with_task_edge<H, KS, VS>(
         &self,
         partitioning: KeyGroupPartitioning,
         key_hash: H,
