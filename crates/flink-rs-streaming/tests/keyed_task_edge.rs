@@ -560,6 +560,199 @@ fn windowed_stream_task_edge_routes_keys_before_window_state() {
 }
 
 #[test]
+fn keyed_stream_task_edge_routes_keys_before_keyed_state_and_preserves_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_a = key_for_subtask(partitioning, 0);
+    let key_b = key_for_subtask(partitioning, 2);
+    let expected = vec![
+        StreamRecord::with_timestamp((key_a, 1), 10),
+        StreamRecord::with_timestamp((key_b, 10), 20),
+        StreamRecord::with_timestamp((key_a, 3), 30),
+        StreamRecord::with_timestamp((key_b, 13), 40),
+    ];
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp((key_a, 1), 10),
+            StreamRecord::with_timestamp((key_b, 10), 20),
+            StreamRecord::with_timestamp((key_a, 2), 30),
+            StreamRecord::with_timestamp((key_b, 3), 40),
+        ])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+        )
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), expected);
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), expected);
+}
+
+#[test]
+fn keyed_stream_task_edge_finishes_cleanly_without_records() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection(Vec::<(i32, i32)>::new())
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(3, 12).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+        )
+        .unwrap()
+        .map(|value| *value)
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
+fn keyed_stream_task_edge_forwards_watermarks_to_downstream_windows() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp((1, 1), 1)),
+            StreamElement::Record(StreamRecord::with_timestamp((1, 2), 2)),
+            StreamElement::Watermark(Watermark::new(9)),
+        ])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+        )
+        .unwrap()
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![StreamRecord::with_timestamp((1, 3), 9)]
+    );
+}
+
+#[test]
+fn keyed_stream_task_edge_rejects_zero_buffer_capacity_before_building() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([(1, 2)])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            0,
+            I32Serializer,
+            PairSerializer,
+        );
+
+    assert!(matches!(
+        result,
+        Err(TaskEdgeConfigurationError::ZeroBufferCapacity)
+    ));
+}
+
+#[test]
+fn keyed_stream_task_edge_reports_key_serialization_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([(1, 2), (7, 3)])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            RejectSevenKeySerializer,
+            PairSerializer,
+        )
+        .unwrap()
+        .map(|value| *value)
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("seven is not a serializable key")
+    ));
+}
+
+#[test]
+fn keyed_stream_task_edge_reports_value_serialization_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([(1, 2), (1, 7)])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            RejectSevenSerializer,
+        )
+        .unwrap()
+        .map(|value| *value)
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("seven is not serializable")
+    ));
+}
+
+#[test]
+fn keyed_stream_task_edge_reports_deserialization_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([(1, 7)])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            RejectDecodeSerializer,
+        )
+        .unwrap()
+        .map(|value| *value)
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        }) if message.contains("decode rejected")
+    ));
+}
+
+#[test]
 fn windowed_stream_task_edge_preserves_lateness_and_side_output_settings() {
     let environment = ExecutionEnvironment::new();
     let partitioning = KeyGroupPartitioning::new(2, 4).unwrap();
