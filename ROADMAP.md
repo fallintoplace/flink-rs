@@ -66,7 +66,10 @@ behavior, not just a similarly named API.
 - [ ] Physical key routing between separate operator subtasks and network
       shuffle
 - [x] Versioned stream-element framing with caller-provided value serializers
-- [ ] Network side-output routing and task-edge copy semantics
+- [x] Bounded serialized local task-edge buffers with record routing,
+      control-event broadcast, completion markers, and backpressure
+- [ ] Graph-executor integration, remote network shuffle, and side-output
+      task-edge routing
 - [x] Incremental input processing for bounded and polling graphs, including
       unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel

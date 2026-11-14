@@ -11,6 +11,11 @@ It also provides `StreamElementSerializer` for versioned frames of records and
 control events. A caller-supplied `ValueSerializer<T>` defines the record value
 bytes; this frame format is specific to `flink-rs`.
 
+`TaskEdge<T, S>` provides bounded serialized buffers between local producer and
+consumer subtasks, with record routing and control-event broadcast.
+Full buffers block their producer. The current graph executor does not use this
+in-process transport yet, and it does not provide remote network transport.
+
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
 
