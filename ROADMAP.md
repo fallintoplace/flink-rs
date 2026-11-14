@@ -74,8 +74,10 @@ behavior, not just a similarly named API.
       and lifecycle hooks per destination subtask
 - [x] Opt-in task-edge keyed maps, flat-maps, and filters with stateless,
       fallible, and rich callback support
+- [x] Opt-in serialized task-edge maps, flat-maps, and filters for unkeyed
+      streams, including side-output branches
 - [ ] General graph-edge scheduling, remote network shuffle, and side-output
-      task-edge routing
+      routing between independently scheduled tasks
 - [x] Incremental input processing for bounded and polling graphs, including
       unions, keyed and window reductions, and tagged side outputs
 - [ ] Operator lifecycle for every transform, task chaining, and parallel
