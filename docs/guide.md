@@ -71,9 +71,13 @@ Each cursor starts at output subtask zero, so bounded local runs stay
 deterministic. Timestamps and control events pass through unchanged.
 
 `DataStream::partition_custom_to` calls a key selector and then a partitioner
-with the selected key and output parallelism. The partitioner must return a
-valid local subtask index. Invalid indexes fail execution. Timestamps and
-control events pass through unchanged.
+with the selected key and output parallelism. `KeyedStream::partition_custom_to`
+uses the key already selected by `key_by` and records the selected subtask as
+the keyed state owner. The `DataStream` overload routes the stream edge but does
+not set a keyed state owner. For keyed state, call `key_by` and then use the
+`KeyedStream` overload; route equal keys to the same subtask. Both methods
+require a valid local subtask index and fail execution for an invalid target.
+Timestamps and control events pass through unchanged.
 
 ## Event-time window example
 

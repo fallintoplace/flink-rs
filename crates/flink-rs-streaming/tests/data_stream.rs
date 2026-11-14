@@ -9654,3 +9654,78 @@ fn custom_partition_to_one_keeps_every_record_on_the_only_subtask() {
 
     assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }
+
+#[test]
+fn keyed_custom_partition_keeps_reductions_on_selected_subtasks() {
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<(char, i32), ((char, i32), usize)> for SubtaskMap {
+        fn map(&mut self, value: &(char, i32)) -> Result<((char, i32), usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let collected = environment
+        .from_collection([('a', 1), ('b', 10), ('a', 2), ('b', 20)])
+        .key_by(|(key, _)| *key)
+        .partition_custom_to(3, |key, parallelism| match *key {
+            'a' => 0,
+            'b' => parallelism - 1,
+            _ => 1,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_by_key(|((key, value), subtask)| (*key, *value, *subtask));
+    assert_eq!(
+        actual,
+        vec![(('a', 1), 0), (('a', 3), 0), (('b', 10), 2), (('b', 30), 2),]
+    );
+}
+
+#[test]
+fn keyed_custom_partition_supports_keys_without_equality_or_hash_traits() {
+    #[derive(Clone)]
+    struct LocalKey(i32);
+
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let collected = environment
+        .from_collection([0, 1, 2, 3])
+        .key_by(|value| LocalKey(value % 2))
+        .partition_custom_to(2, |key, parallelism| key.0 as usize % parallelism)
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_unstable();
+    assert_eq!(actual, vec![(0, 0), (1, 1), (2, 0), (3, 1)]);
+}

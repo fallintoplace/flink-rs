@@ -2054,6 +2054,8 @@ where
     /// that key and the requested output parallelism, and returns the target
     /// subtask index. The index must be in `0..parallelism`; an invalid index
     /// fails execution. Timestamps and control events pass through unchanged.
+    /// Routing a plain `DataStream` does not set a keyed state owner; use the
+    /// `KeyedStream` overload after `key_by` for keyed state.
     /// Local subtasks run serially; this method does not start worker threads or
     /// send records over a network.
     ///
@@ -2742,6 +2744,53 @@ where
     /// Returns the graph node that applies the key selector.
     pub const fn node_id(&self) -> StreamNodeId {
         self.stream.node_id
+    }
+
+    /// Routes keyed records to local subtasks selected by their existing keys.
+    ///
+    /// The partitioner receives the selected key and output parallelism. It
+    /// should send equal keys to the same subtask when downstream keyed state
+    /// depends on per-key locality. The returned index must be in
+    /// `0..parallelism`; an invalid index fails execution. Timestamps and
+    /// control events pass through unchanged.
+    pub fn partition_custom_to<Partitioner>(
+        &self,
+        parallelism: usize,
+        partitioner: Partitioner,
+    ) -> Result<Self, StreamBuildError>
+    where
+        K: Clone,
+        Partitioner: Fn(&K, usize) -> usize + Send + Sync + 'static,
+    {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let assign_subtask: PartitionFn = Arc::new(move |record| {
+            let keyed = typed_value::<KeyedValue<K, T>>(record)?;
+            let subtask = partitioner(&keyed.key, parallelism);
+            Ok((
+                Arc::new(KeyedValue {
+                    key: keyed.key.clone(),
+                    value: Arc::clone(&keyed.value),
+                    key_group: keyed.key_group,
+                    subtask,
+                }) as SharedValue,
+                subtask,
+            ))
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_custom_partition::<KeyedValue<K, T>>(
+                self.stream.node_id,
+                assign_subtask,
+                parallelism,
+            );
+        Ok(Self {
+            stream: self.stream.stream_for_node(node_id),
+        })
     }
 
     /// Adds a terminal sink that receives both the selected key and its value.
