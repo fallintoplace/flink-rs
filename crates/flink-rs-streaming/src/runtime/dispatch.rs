@@ -65,6 +65,10 @@ pub(super) fn process_incremental_output(
                     first_record_index,
                 )?)
             }
+            Operator::GlobalPartition { .. } => {
+                add_incremental_records_in(counters, *node_id, record_count(&events))?;
+                OperatorOutput::main(run_global_partition(&events))
+            }
             Operator::FlatMap(mapper) => run_incremental_flat_map(node, &events, mapper, counters)?,
             Operator::Filter(predicate) => {
                 run_incremental_filter(node, &events, predicate, counters)?

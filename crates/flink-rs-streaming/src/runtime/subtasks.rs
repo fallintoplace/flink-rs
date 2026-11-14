@@ -21,6 +21,7 @@ pub(super) fn subtask_parallelism(
         let parallelism = match &node.operator {
             Operator::KeyGroupPartition { parallelism, .. } => *parallelism,
             Operator::RebalancePartition { parallelism } => *parallelism,
+            Operator::GlobalPartition { parallelism } => *parallelism,
             _ if node.descriptor.kind == StreamNodeKind::KeyBy => 1,
             _ => upstream_parallelism,
         };

@@ -2,8 +2,8 @@
 use super::{
     ExecutionError, NodeTable, NodeTableSlots, OperatorStage, RecordAttributesCombiner,
     execute_incremental_graph_with_dispatch, incremental_graph_order,
-    is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
-    side_output_events,
+    is_single_source_single_sink_chain, normalize_polling_source_event, run_global_partition,
+    run_map, run_union, side_output_events,
 };
 use crate::graph::{
     ExecutableGraph, GraphBuilder, Operator, OperatorOutput, RuntimeEvent, RuntimeRecord,
@@ -25,6 +25,31 @@ fn side_output_graph() -> (ExecutableGraph, StreamNodeId) {
         Arc::new(|| Ok(())),
     );
     (builder.executable_graph().unwrap(), side)
+}
+
+#[test]
+fn global_partition_routes_records_to_zero_and_passes_control_events_once() {
+    let input = vec![
+        RuntimeEvent::Record(RuntimeRecord::new(Arc::new(7_i32), Some(3)).with_subtask(2)),
+        RuntimeEvent::Watermark(Watermark::new(10)),
+        RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle),
+    ];
+
+    let output = run_global_partition(&input);
+
+    assert_eq!(output.len(), 3);
+    assert!(matches!(
+        &output[0],
+        RuntimeEvent::Record(record) if record.subtask == 0 && record.timestamp == Some(3)
+    ));
+    assert!(matches!(
+        &output[1],
+        RuntimeEvent::Watermark(watermark) if *watermark == Watermark::new(10)
+    ));
+    assert!(matches!(
+        &output[2],
+        RuntimeEvent::WatermarkStatus(WatermarkStatus::Idle)
+    ));
 }
 
 #[test]

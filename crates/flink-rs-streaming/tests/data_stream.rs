@@ -9410,3 +9410,143 @@ fn rebalance_to_one_keeps_every_record_on_the_only_subtask() {
 
     assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }
+
+struct GlobalRecordingMap {
+    subtask: usize,
+    records_seen: usize,
+}
+
+impl RichMapFunction<i32, (i32, usize, usize)> for GlobalRecordingMap {
+    fn map(&mut self, value: &i32) -> Result<(i32, usize, usize), String> {
+        let output = (*value, self.subtask, self.records_seen);
+        self.records_seen += 1;
+        Ok(output)
+    }
+}
+
+fn record_global_subtask(stream: DataStream<i32>) -> DataStream<(i32, usize, usize)> {
+    let next_subtask = Arc::new(AtomicUsize::new(0));
+    stream.map_rich(move || GlobalRecordingMap {
+        subtask: next_subtask.fetch_add(1, Ordering::SeqCst),
+        records_seen: 0,
+    })
+}
+
+#[test]
+fn global_routes_records_to_subtask_zero_and_preserves_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let collected = record_global_subtask(
+        environment
+            .from_records([
+                StreamRecord::with_timestamp(7, 10),
+                StreamRecord::with_timestamp(8, 20),
+            ])
+            .global_to(4)
+            .unwrap(),
+    )
+    .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((7, 0, 0), 10),
+            StreamRecord::with_timestamp((8, 0, 1), 20),
+        ]
+    );
+}
+
+#[test]
+fn global_routes_union_inputs_through_general_dag_dispatch() {
+    let environment = ExecutionEnvironment::new();
+    let left = environment.from_collection([7]).global_to(3).unwrap();
+    let right = environment.from_collection([8]).global_to(3).unwrap();
+    let collected = record_global_subtask(left.union([right]).unwrap()).collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable_by_key(|record| record.0);
+    assert_eq!(
+        values
+            .into_iter()
+            .map(|(value, subtask, _)| (value, subtask))
+            .collect::<Vec<_>>(),
+        vec![(7, 0), (8, 0)]
+    );
+}
+
+#[test]
+fn global_opens_and_closes_empty_output_subtasks() {
+    struct LifecycleMap {
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for LifecycleMap {
+        fn open(&mut self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let factory_opens = Arc::clone(&opens);
+    let factory_closes = Arc::clone(&closes);
+    let collected = environment
+        .from_collection(Vec::<i32>::new())
+        .global_to(4)
+        .unwrap()
+        .map_rich(move || LifecycleMap {
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+    assert_eq!(closes.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn global_rejects_invalid_parallelism_without_adding_a_node() {
+    let environment = ExecutionEnvironment::new();
+    let stream = environment.from_collection([1, 2]);
+
+    assert_eq!(
+        stream.global_to(0).err(),
+        Some(StreamBuildError::InvalidParallelism { parallelism: 0 })
+    );
+    assert_eq!(
+        stream.global_to(MAX_KEY_GROUP_COUNT + 1).err(),
+        Some(StreamBuildError::InvalidParallelism {
+            parallelism: MAX_KEY_GROUP_COUNT + 1,
+        })
+    );
+
+    let collected = stream.collect();
+    let plan = environment.execution_plan().unwrap();
+    assert!(
+        plan.graph()
+            .nodes()
+            .iter()
+            .all(|node| node.kind() != StreamNodeKind::Global)
+    );
+
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![1, 2]);
+}
