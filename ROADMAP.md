@@ -72,6 +72,8 @@ behavior, not just a similarly named API.
       independent state per destination subtask
 - [x] Opt-in rich task-edge keyed reductions with independent reducer state
       and lifecycle hooks per destination subtask
+- [x] Opt-in task-edge keyed maps, flat-maps, and filters with stateless,
+      fallible, and rich callback support
 - [ ] General graph-edge scheduling, remote network shuffle, and side-output
       task-edge routing
 - [x] Incremental input processing for bounded and polling graphs, including

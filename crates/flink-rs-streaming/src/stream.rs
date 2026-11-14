@@ -35,7 +35,7 @@ mod assigner_impls;
 mod environment_sources;
 mod json_lines_file_sink;
 mod json_lines_file_source;
-mod task_edge_reduce;
+mod task_edge;
 mod timer_index;
 mod trigger_context;
 mod window_timers;

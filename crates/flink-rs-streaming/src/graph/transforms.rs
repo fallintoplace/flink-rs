@@ -96,4 +96,43 @@ impl GraphBuilder {
             Operator::RichFilter(filter),
         )
     }
+
+    pub(crate) fn add_task_edge_map<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        map: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<I, O>(
+            parent,
+            "TaskEdgeMap",
+            StreamNodeKind::Map,
+            Operator::RichMap(map),
+        )
+    }
+
+    pub(crate) fn add_task_edge_flat_map<I: 'static, O: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        flat_map: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<I, O>(
+            parent,
+            "TaskEdgeFlatMap",
+            StreamNodeKind::FlatMap,
+            Operator::RichFlatMap(flat_map),
+        )
+    }
+
+    pub(crate) fn add_task_edge_filter<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        filter: IncrementalFactoryFn,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            "TaskEdgeFilter",
+            StreamNodeKind::Filter,
+            Operator::RichFilter(filter),
+        )
+    }
 }
