@@ -30,6 +30,9 @@ pub struct TaskEdge<T, S> {
     receivers: Vec<TaskEdgeReceiver<T, S>>,
 }
 
+/// Sender and receiver sets returned by [`TaskEdge::into_parts`].
+pub type TaskEdgeParts<T, S> = (Vec<TaskEdgeSender<T, S>>, Vec<TaskEdgeReceiver<T, S>>);
+
 impl<T, S> TaskEdge<T, S>
 where
     T: Send + Sync + 'static,
@@ -122,7 +125,7 @@ where
 
     /// Splits the edge into one sender per source subtask and one receiver per
     /// target subtask.
-    pub fn into_parts(self) -> (Vec<TaskEdgeSender<T, S>>, Vec<TaskEdgeReceiver<T, S>>) {
+    pub fn into_parts(self) -> TaskEdgeParts<T, S> {
         (self.senders, self.receivers)
     }
 }

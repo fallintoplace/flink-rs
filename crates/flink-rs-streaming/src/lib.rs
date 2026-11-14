@@ -35,6 +35,6 @@ pub use stream::{
     WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
 };
 pub use task_edge::{
-    ReceivedTaskEvent, TaskEdge, TaskEdgeConfigurationError, TaskEdgeFrameError,
+    ReceivedTaskEvent, TaskEdge, TaskEdgeConfigurationError, TaskEdgeFrameError, TaskEdgeParts,
     TaskEdgeReceiveError, TaskEdgeReceiver, TaskEdgeRoute, TaskEdgeSendError, TaskEdgeSender,
 };
