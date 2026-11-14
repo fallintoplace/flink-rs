@@ -32,8 +32,13 @@ edge. The same methods are available on any `DataStream`, including streams
 projected from an `OutputTag`. Their route callback receives source subtask
 `0`, the input value, and target parallelism. `TaskEdgeRoute` selects the
 destination subtasks; key-group metadata is reserved for keyed task-edge
-operators. The local executor still processes subtasks on one thread; remote
-network transport and general graph-edge scheduling are not provided.
+operators. The local executor still processes these subtasks on one thread.
+
+The streaming crate also provides TCP task-edge senders, routed producers,
+bounded fan-in consumers, and `run_tcp_task_edge_stage` for running a callback
+between TCP edges. Callers provide the listener addresses and value serializers.
+`ExecutionEnvironment::execute` remains local; it does not schedule graph nodes
+across worker processes or build a network shuffle.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
