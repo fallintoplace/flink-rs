@@ -22,6 +22,9 @@ and `close` hooks wrap processing in bounded and polling pipelines. Rich
 bounded sources provide a `SourceContext` for records, timestamps, watermarks,
 and control events.
 
+Use `DataStream::name` or `KeyedStream::name` to label an operator in execution
+plans and runtime errors. Cloned handles for one graph node share the same name.
+
 ## JSON Lines files
 
 `ExecutionEnvironment::from_json_lines_file` reads a local JSON Lines file and
