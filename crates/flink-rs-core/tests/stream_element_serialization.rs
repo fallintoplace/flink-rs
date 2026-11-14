@@ -96,6 +96,27 @@ fn keeps_event_tags_and_numeric_fields_in_the_versioned_layout() {
 }
 
 #[test]
+fn serialize_into_appends_each_event_without_changing_the_existing_prefix() {
+    let serializer = serializer();
+    let prefix = b"existing bytes";
+    for element in [
+        StreamElement::Record(StreamRecord::with_timestamp("value".to_owned(), -7)),
+        StreamElement::LatencyMarker(LatencyMarker::new(1, 2, 3)),
+        StreamElement::RecordAttributes(RecordAttributes::new(true)),
+        StreamElement::Watermark(Watermark::new(42)),
+        StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+    ] {
+        let expected = serializer.serialize(&element).unwrap();
+        let mut output = prefix.to_vec();
+        serializer.serialize_into(&element, &mut output).unwrap();
+
+        assert_eq!(&output[..prefix.len()], prefix);
+        assert_eq!(&output[prefix.len()..], expected);
+        assert_eq!(serializer.deserialize(&output[prefix.len()..]), Ok(element));
+    }
+}
+
+#[test]
 fn rejects_unknown_versions_and_event_tags() {
     let serializer = serializer();
     assert_eq!(
@@ -188,7 +209,8 @@ fn reports_value_serializer_errors_during_encoding_and_decoding() {
     impl ValueSerializer<String> for FailingSerializer {
         type Error = &'static str;
 
-        fn serialize(&self, _value: &String, _output: &mut Vec<u8>) -> Result<(), Self::Error> {
+        fn serialize(&self, _value: &String, output: &mut Vec<u8>) -> Result<(), Self::Error> {
+            output.extend_from_slice(b"partial value");
             Err("encode failed")
         }
 
@@ -198,6 +220,18 @@ fn reports_value_serializer_errors_during_encoding_and_decoding() {
     }
 
     let serializer = StreamElementSerializer::new(FailingSerializer);
+    let mut output = b"existing bytes".to_vec();
+    assert_eq!(
+        serializer.serialize_into(
+            &StreamElement::Record(StreamRecord::new("value".to_owned())),
+            &mut output
+        ),
+        Err(StreamElementSerializationError::Value(
+            "encode failed".to_owned()
+        ))
+    );
+    assert_eq!(output, b"existing bytes");
+
     assert_eq!(
         serializer.serialize(&StreamElement::Record(StreamRecord::new(
             "value".to_owned()
