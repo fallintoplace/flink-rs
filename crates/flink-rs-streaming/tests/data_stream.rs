@@ -9562,6 +9562,46 @@ fn per_subtask_sink_routes_union_records_through_general_dag_dispatch() {
 }
 
 #[test]
+fn per_subtask_sink_creates_fresh_instances_for_each_execution() {
+    struct RecordingSink {
+        subtask: usize,
+        instance: usize,
+        received: Arc<Mutex<Vec<(usize, usize, i32)>>>,
+    }
+
+    impl SinkFunction<i32> for RecordingSink {
+        fn invoke(&self, value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.received
+                .lock()
+                .unwrap()
+                .push((self.subtask, self.instance, *value));
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let factory_received = Arc::clone(&received);
+    let instances_created = Arc::new(AtomicUsize::new(0));
+    let factory_instances_created = Arc::clone(&instances_created);
+    environment
+        .from_collection([7])
+        .rebalance_to(2)
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| RecordingSink {
+            subtask,
+            instance: factory_instances_created.fetch_add(1, Ordering::SeqCst),
+            received: Arc::clone(&factory_received),
+        });
+
+    environment.execute().unwrap();
+    environment.execute().unwrap();
+
+    assert_eq!(instances_created.load(Ordering::SeqCst), 4);
+    assert_eq!(*received.lock().unwrap(), vec![(0, 0, 7), (0, 2, 7)]);
+}
+
+#[test]
 fn per_subtask_sink_opens_and_closes_subtasks_without_records() {
     struct LifecycleSink {
         subtask: usize,
