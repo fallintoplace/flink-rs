@@ -164,6 +164,67 @@ fn chained_task_edges_keep_destination_subtasks_through_standard_transforms() {
 }
 
 #[test]
+fn chained_task_edges_keep_destination_subtasks_through_rich_transforms() {
+    struct Increment;
+
+    impl RichMapFunction<i32, i32> for Increment {
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(value + 1)
+        }
+    }
+
+    struct Duplicate;
+
+    impl RichFlatMapFunction<i32, i32> for Duplicate {
+        fn flat_map(&mut self, value: &i32) -> Result<Vec<i32>, String> {
+            Ok(vec![*value, *value + 1])
+        }
+    }
+
+    struct KeepEven;
+
+    impl RichFilterFunction<i32> for KeepEven {
+        fn filter(&mut self, value: &i32) -> Result<bool, String> {
+            Ok(value % 2 == 0)
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let route_log = Arc::clone(&routes);
+    let result = environment
+        .from_collection([3_i32])
+        .map_with_task_edge(
+            3,
+            1,
+            I32Serializer,
+            |_, _, parallelism| Ok::<_, Infallible>(TaskEdgeRoute::all(parallelism)),
+            |value| *value,
+        )
+        .unwrap()
+        .map_rich(|| Increment)
+        .flat_map_rich(|| Duplicate)
+        .filter_rich(|| KeepEven)
+        .map_with_task_edge(
+            2,
+            1,
+            I32Serializer,
+            move |source_subtask, value, parallelism| {
+                route_log.lock().unwrap().push((source_subtask, *value));
+                Ok::<_, Infallible>(TaskEdgeRoute::single(source_subtask % parallelism))
+            },
+            |value| value * 10,
+        )
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(result.values().unwrap(), vec![40, 40, 40]);
+    assert_eq!(routes.lock().unwrap().as_slice(), &[(0, 4), (1, 4), (2, 4)]);
+}
+
+#[test]
 fn task_edge_uses_key_group_subtasks_as_its_sources() {
     let environment = ExecutionEnvironment::new();
     let partitioning = KeyGroupPartitioning::new(3, 9).unwrap();
