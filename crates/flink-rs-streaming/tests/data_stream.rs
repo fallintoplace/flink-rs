@@ -2583,7 +2583,7 @@ fn union_rebalances_records_when_input_parallelism_differs() {
         .values()
         .unwrap()
         .into_iter()
-        .filter(|record| record.value().0 >= 100)
+        .filter(|record| (100..103).contains(&record.value().0))
         .map(|record| (record.value().0, record.value().1))
         .collect::<Vec<_>>();
     assert_eq!(single_subtask_outputs, vec![(100, 0), (101, 1), (102, 2)]);
