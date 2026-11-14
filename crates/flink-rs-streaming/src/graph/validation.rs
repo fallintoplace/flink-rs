@@ -242,6 +242,7 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
                 StreamNodeKind::Rebalance,
                 Operator::RebalancePartition { .. }
             )
+            | (StreamNodeKind::Shuffle, Operator::ShufflePartition { .. })
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))

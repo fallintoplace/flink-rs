@@ -2048,6 +2048,27 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    /// Routes records to local subtasks using a deterministic pseudo-random sequence.
+    ///
+    /// The local executor uses a stable hash of the operator, input subtask, and
+    /// record index to choose a target. This keeps local runs reproducible while
+    /// spreading records uniformly across the requested subtasks. Timestamps
+    /// and control events pass through unchanged. Local subtasks run serially;
+    /// this method does not start worker threads or send records over a network.
+    ///
+    /// `parallelism` must be in `1..=MAX_KEY_GROUP_COUNT`.
+    pub fn shuffle_to(&self, parallelism: usize) -> Result<DataStream<T>, StreamBuildError> {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_shuffle::<T>(self.node_id, parallelism);
+        Ok(self.stream_for_node(node_id))
+    }
+
     fn register_sink(
         &self,
         open: SinkOpenFn,

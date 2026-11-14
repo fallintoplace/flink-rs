@@ -130,6 +130,48 @@ pub(super) fn run_round_robin_partition(
     Ok(output)
 }
 
+pub(super) fn run_shuffle_partition(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    parallelism: usize,
+    first_record_index: usize,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    if parallelism == 0 {
+        return Err(operator_failure(
+            node,
+            None,
+            "shuffle parallelism must be positive",
+        ));
+    }
+
+    let parallelism = parallelism as u64;
+    let mut record_index = first_record_index;
+    let mut output = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            RuntimeEvent::Record(record) => {
+                // A stable SplitMix64 hash gives local runs a reproducible
+                // approximation of Flink's uniform random partitioning.
+                let seed = (node.descriptor.id.index() as u64).rotate_left(17)
+                    ^ (record.subtask as u64).rotate_left(39)
+                    ^ (record_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let subtask = (splitmix64(seed) % parallelism) as usize;
+                output.push(RuntimeEvent::Record(record.clone().with_subtask(subtask)));
+                record_index += 1;
+            }
+            event => output.push(event.clone()),
+        }
+    }
+    Ok(output)
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
 pub(super) fn run_incremental_filter(
     node: &OperatorNode,
     events: &[RuntimeEvent],

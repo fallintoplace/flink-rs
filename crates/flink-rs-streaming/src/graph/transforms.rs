@@ -71,6 +71,19 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_shuffle<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        parallelism: usize,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            &format!("Shuffle(p={parallelism})"),
+            StreamNodeKind::Shuffle,
+            Operator::ShufflePartition { parallelism },
+        )
+    }
+
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
