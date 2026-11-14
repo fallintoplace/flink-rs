@@ -323,7 +323,8 @@ where
     /// Serializes and sends a stream event with optional key-group metadata.
     ///
     /// Control events must not include key-group metadata. Records may omit
-    /// it when the edge is not carrying keyed routing information.
+    /// it when the edge is not carrying keyed routing information. A socket
+    /// write error aborts the connection and makes this sender terminal.
     pub fn send(
         &mut self,
         element: &StreamElement<T>,
@@ -377,7 +378,7 @@ where
                 .map_err(|error| io_error("write frame", error))
         })();
         if result.is_err() {
-            self.finished = true;
+            self.abort();
         }
         result
     }
@@ -447,7 +448,7 @@ where
                 Ok(sender) => senders.push(sender),
                 Err(error) => {
                     for sender in &mut senders {
-                        let _ = sender.finish();
+                        sender.abort();
                     }
                     return Err(target_operation(target_subtask, "connect", error));
                 }
@@ -1386,6 +1387,93 @@ mod tests {
             producer.send(&record_zero),
             Err(TcpTaskEdgeError::ProducerFinished)
         );
+    }
+
+    #[test]
+    fn tcp_task_edge_producer_aborts_connected_targets_when_later_connect_fails() {
+        let listener = bind_listener();
+        let first_address = listener.local_addr().unwrap();
+        let refused_address = SocketAddr::from(([127, 0, 0, 1], 0));
+
+        assert!(matches!(
+            TcpTaskEdgeProducer::connect(
+                0,
+                &[first_address, refused_address],
+                StringSerializer,
+                1024,
+                |_, _, _| Ok::<_, Infallible>(TaskEdgeRoute::single(0)),
+            ),
+            Err(TcpTaskEdgeError::TargetOperation {
+                target_subtask: 1,
+                operation: "connect",
+                ..
+            })
+        ));
+
+        let mut receiver =
+            TcpTaskEdgeReceiver::accept(&listener, 0, 0, StringSerializer, 1024).unwrap();
+        assert_eq!(
+            receiver.recv(),
+            Err(TcpTaskEdgeError::UnexpectedEndOfStream)
+        );
+    }
+
+    #[test]
+    fn tcp_task_edge_sender_aborts_after_a_socket_write_error() {
+        let listener = bind_listener();
+        let address = listener.local_addr().unwrap();
+        let (sender_failed, sender_failure_received) = mpsc::channel();
+        let receiver_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_handshake(&mut stream).unwrap();
+            let mut frame_length = [0; LENGTH_PREFIX_LENGTH];
+            stream.read_exact(&mut frame_length).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            sender_failure_received
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+
+            let mut buffer = [0; 8192];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        return matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::BrokenPipe
+                        );
+                    }
+                }
+            }
+        });
+        let mut sender =
+            TcpTaskEdgeSender::connect(address, 0, 0, StringSerializer, 18 * 1024 * 1024).unwrap();
+        sender
+            .stream
+            .set_write_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+
+        let sender_thread = thread::spawn(move || {
+            let large_record = record(&"x".repeat(16 * 1024 * 1024));
+            let send_result = sender.send(&large_record, None);
+            (send_result, sender)
+        });
+        let (send_result, mut sender) = sender_thread.join().unwrap();
+        let send_failed = matches!(send_result, Err(TcpTaskEdgeError::Io { .. }));
+        sender_failed.send(()).unwrap();
+        assert!(send_failed);
+        assert!(receiver_thread.join().unwrap());
+        assert_eq!(
+            sender.send(&record("after failure"), None),
+            Err(TcpTaskEdgeError::ProducerFinished)
+        );
+        assert_eq!(sender.finish(), Err(TcpTaskEdgeError::ProducerFinished));
     }
 
     #[test]
