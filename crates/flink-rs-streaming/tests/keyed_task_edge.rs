@@ -327,6 +327,199 @@ fn serialized_keyed_reduce_routes_records_and_preserves_timestamps() {
 }
 
 #[test]
+fn serialized_keyed_extrema_route_keys_and_keep_first_or_last_ties() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_a = key_for_subtask(partitioning, 0);
+    let key_b = key_for_subtask(partitioning, 2);
+    let keyed = environment
+        .from_records([
+            StreamRecord::with_timestamp((key_a, 31), 10),
+            StreamRecord::with_timestamp((key_b, 67), 11),
+            StreamRecord::with_timestamp((key_a, 39), 20),
+            StreamRecord::with_timestamp((key_b, 62), 21),
+            StreamRecord::with_timestamp((key_a, 25), 30),
+            StreamRecord::with_timestamp((key_b, 68), 31),
+        ])
+        .key_by(|(key, _)| *key);
+    let maximum = keyed
+        .max_by_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| value.1 / 10,
+            true,
+        )
+        .unwrap()
+        .collect_records();
+    let minimum = keyed
+        .min_by_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| value.1 / 10,
+            false,
+        )
+        .unwrap()
+        .collect_records();
+    let maximum_latest = keyed
+        .try_max_by_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| Ok::<_, String>(value.1 / 10),
+            false,
+        )
+        .unwrap()
+        .collect_records();
+    let minimum_first = keyed
+        .min_by_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| value.1 / 10,
+            true,
+        )
+        .unwrap()
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        maximum.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 31), 10),
+            StreamRecord::with_timestamp((key_b, 67), 11),
+            StreamRecord::with_timestamp((key_a, 31), 20),
+            StreamRecord::with_timestamp((key_b, 67), 21),
+            StreamRecord::with_timestamp((key_a, 31), 30),
+            StreamRecord::with_timestamp((key_b, 67), 31),
+        ]
+    );
+    assert_eq!(
+        minimum.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 31), 10),
+            StreamRecord::with_timestamp((key_b, 67), 11),
+            StreamRecord::with_timestamp((key_a, 39), 20),
+            StreamRecord::with_timestamp((key_b, 62), 21),
+            StreamRecord::with_timestamp((key_a, 25), 30),
+            StreamRecord::with_timestamp((key_b, 68), 31),
+        ]
+    );
+    assert_eq!(
+        maximum_latest.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 31), 10),
+            StreamRecord::with_timestamp((key_b, 67), 11),
+            StreamRecord::with_timestamp((key_a, 39), 20),
+            StreamRecord::with_timestamp((key_b, 62), 21),
+            StreamRecord::with_timestamp((key_a, 39), 30),
+            StreamRecord::with_timestamp((key_b, 68), 31),
+        ]
+    );
+    assert_eq!(
+        minimum_first.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 31), 10),
+            StreamRecord::with_timestamp((key_b, 67), 11),
+            StreamRecord::with_timestamp((key_a, 31), 20),
+            StreamRecord::with_timestamp((key_b, 67), 21),
+            StreamRecord::with_timestamp((key_a, 25), 30),
+            StreamRecord::with_timestamp((key_b, 67), 31),
+        ]
+    );
+}
+
+#[test]
+fn fallible_task_edge_extremum_reports_selector_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([(1, 3), (1, 7)])
+        .key_by(|(key, _)| *key)
+        .try_min_by_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| {
+                if value.1 == 7 {
+                    Err("selector rejected value")
+                } else {
+                    Ok(value.1)
+                }
+            },
+            true,
+        )
+        .unwrap()
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("selector rejected value")
+    ));
+}
+
+#[test]
+fn task_edge_extremum_rejects_zero_buffer_capacity_before_building() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([(1, 3)])
+        .key_by(|(key, _)| *key)
+        .max_by_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            0,
+            I32Serializer,
+            PairSerializer,
+            |value| value.1,
+            true,
+        );
+
+    assert!(matches!(
+        result,
+        Err(TaskEdgeConfigurationError::ZeroBufferCapacity)
+    ));
+}
+
+#[test]
+fn serialized_keyed_extremum_finishes_without_records() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection(Vec::<(i32, i32)>::new())
+        .key_by(|(key, _)| *key)
+        .max_by_with_task_edge(
+            KeyGroupPartitioning::new(3, 12).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| value.1,
+            true,
+        )
+        .unwrap()
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+}
+
+#[test]
 fn windowed_stream_task_edge_routes_keys_before_window_state() {
     let environment = ExecutionEnvironment::new();
     let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
