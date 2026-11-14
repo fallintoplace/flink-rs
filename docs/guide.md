@@ -17,7 +17,10 @@ Full buffers block their producer. `KeyedStream::reduce_with_task_edge` and
 `try_reduce_with_task_edge` opt a keyed reduction into this transport. They
 assign key groups, encode keys and values with caller-provided
 `flink_rs_streaming::ValueSerializer` implementations, and keep independent
-state for each destination subtask. The local executor still processes those
+state for each destination subtask. `reduce_rich_with_task_edge` also creates
+one rich reducer per destination subtask, with its own mutable state and
+`open`/`close` hooks for each execution. That mutable state is shared by the
+keys assigned to the same subtask. The local executor still processes those
 subtasks on one thread; remote network transport and general graph-edge
 scheduling are not provided.
 
@@ -136,6 +139,9 @@ For reductions that need an explicit serialized handoff, use
 `reduce_with_task_edge` or its fallible `try_reduce_with_task_edge` variant.
 These methods add key-group assignment and preserve timestamps and control
 events across the bounded local edge.
+Use `reduce_rich_with_task_edge` when the reducer needs per-subtask mutable
+state or execution lifecycle hooks. Its factory creates fresh instances for
+each subtask on every execution.
 
 ## Event-time window example
 
