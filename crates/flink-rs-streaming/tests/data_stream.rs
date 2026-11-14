@@ -2534,6 +2534,74 @@ fn union_round_robins_inputs_and_keeps_timestamps() {
 }
 
 #[test]
+fn union_rebalances_records_when_input_parallelism_differs() {
+    struct SubtaskMap(usize);
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.0))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let partitioned = environment
+        .from_collection([('a', 1), ('b', 2), ('c', 3)])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(KeyGroupPartitioning::new(3, 3).unwrap(), |key| *key as i32)
+        .map(|(_, value)| *value);
+    let two_subtask_partitioning = KeyGroupPartitioning::new(2, 3).unwrap();
+    let keys_by_subtask = (0..two_subtask_partitioning.parallelism())
+        .map(|subtask| {
+            (b'd'..=b'z')
+                .map(char::from)
+                .find(|key| two_subtask_partitioning.subtask_for_hash(*key as i32) == subtask)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let two_subtasks = environment
+        .from_collection([
+            (keys_by_subtask[0], 200),
+            (keys_by_subtask[1], 201),
+            (keys_by_subtask[0], 202),
+            (keys_by_subtask[1], 203),
+        ])
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(two_subtask_partitioning, |key| *key as i32)
+        .map(|(_, value)| *value);
+    let single_subtask = environment.from_collection([100, 101, 102]);
+    let next_subtask = Arc::new(AtomicUsize::new(0));
+    let factory_subtask = Arc::clone(&next_subtask);
+    let collected = partitioned
+        .union([two_subtasks, single_subtask])
+        .unwrap()
+        .map_rich(move || SubtaskMap(factory_subtask.fetch_add(1, Ordering::SeqCst)))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let single_subtask_outputs = collected
+        .values()
+        .unwrap()
+        .into_iter()
+        .filter(|record| (100..103).contains(&record.value().0))
+        .map(|record| (record.value().0, record.value().1))
+        .collect::<Vec<_>>();
+    assert_eq!(single_subtask_outputs, vec![(100, 0), (101, 1), (102, 2)]);
+
+    let two_subtask_outputs = collected
+        .values()
+        .unwrap()
+        .into_iter()
+        .filter(|record| (200..204).contains(&record.value().0))
+        .map(|record| (record.value().0, record.value().1))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        two_subtask_outputs,
+        vec![(200, 0), (201, 0), (202, 1), (203, 1)]
+    );
+}
+
+#[test]
 fn subpartitioned_source_waits_for_each_subpartition_watermark() {
     let environment = ExecutionEnvironment::new();
     let source = environment

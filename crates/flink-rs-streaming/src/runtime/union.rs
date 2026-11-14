@@ -6,15 +6,33 @@ use super::*;
 pub(super) struct UnionEventMerger {
     pub(super) valve: StatusWatermarkValve,
     pub(super) record_attributes: RecordAttributesCombiner,
+    input_parallelisms: Vec<usize>,
+    output_parallelism: usize,
+    next_subtasks: Vec<Vec<usize>>,
 }
 
 impl UnionEventMerger {
     pub(super) fn new(input_count: usize) -> Self {
+        Self::with_parallelism(vec![1; input_count], 1)
+    }
+
+    pub(super) fn with_parallelism(
+        input_parallelisms: Vec<usize>,
+        output_parallelism: usize,
+    ) -> Self {
+        let input_count = input_parallelisms.len();
         Self {
             valve: StatusWatermarkValve::new(input_count),
             record_attributes: RecordAttributesCombiner::new(input_count),
+            next_subtasks: input_parallelisms
+                .iter()
+                .map(|parallelism| vec![0; *parallelism])
+                .collect(),
+            input_parallelisms,
+            output_parallelism,
         }
     }
+
     fn forward_event(
         &mut self,
         node: &OperatorNode,
@@ -24,7 +42,28 @@ impl UnionEventMerger {
         valve_output: &mut CollectedWatermarks,
     ) -> Result<(), ExecutionError> {
         match event {
-            RuntimeEvent::Record(_) => output.push(event.clone()),
+            RuntimeEvent::Record(record) => {
+                let input_parallelism = self.input_parallelisms[channel];
+                if record.subtask >= input_parallelism {
+                    return Err(operator_failure(
+                        node,
+                        None,
+                        format!(
+                            "record routes to input subtask {}, but this union input has {} subtasks",
+                            record.subtask, input_parallelism
+                        ),
+                    ));
+                }
+
+                if input_parallelism == self.output_parallelism {
+                    output.push(event.clone());
+                } else {
+                    let next_subtask = &mut self.next_subtasks[channel][record.subtask];
+                    let subtask = *next_subtask;
+                    *next_subtask = (subtask + 1) % self.output_parallelism;
+                    output.push(RuntimeEvent::Record(record.clone().with_subtask(subtask)));
+                }
+            }
             RuntimeEvent::LatencyMarker(marker) => {
                 output.push(RuntimeEvent::LatencyMarker(*marker));
             }
