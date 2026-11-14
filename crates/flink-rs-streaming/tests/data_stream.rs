@@ -9410,3 +9410,497 @@ fn rebalance_to_one_keeps_every_record_on_the_only_subtask() {
 
     assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }
+
+#[test]
+fn custom_partition_routes_selected_keys_to_subtasks_and_preserves_timestamps() {
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let selector_calls = Arc::new(AtomicUsize::new(0));
+    let selector_call_count = Arc::clone(&selector_calls);
+    let partitioner_calls = Arc::new(AtomicUsize::new(0));
+    let partitioner_call_count = Arc::clone(&partitioner_calls);
+    let collected = environment
+        .from_records(
+            (0_i32..9).map(|value| StreamRecord::with_timestamp(value, i64::from(value) * 10)),
+        )
+        .partition_custom_to(
+            3,
+            move |value| {
+                selector_call_count.fetch_add(1, Ordering::SeqCst);
+                value % 3
+            },
+            move |key, parallelism| {
+                partitioner_call_count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(parallelism, 3);
+                *key as usize
+            },
+        )
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect_records();
+    let plan = environment.execution_plan().unwrap();
+    let custom_node = plan
+        .graph()
+        .nodes()
+        .iter()
+        .find(|node| node.kind() == StreamNodeKind::CustomPartition)
+        .unwrap();
+    assert_eq!(custom_node.name(), "CustomPartition(p=3)");
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_by_key(|record| record.value().0);
+    assert_eq!(
+        actual,
+        (0_i32..9)
+            .map(|value| {
+                StreamRecord::with_timestamp((value, (value % 3) as usize), i64::from(value) * 10)
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(selector_calls.load(Ordering::SeqCst), 9);
+    assert_eq!(partitioner_calls.load(Ordering::SeqCst), 9);
+}
+
+#[test]
+fn custom_partition_rejects_a_target_outside_the_requested_parallelism() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([7])
+        .partition_custom_to(3, |_| 0, |_, parallelism| parallelism)
+        .unwrap()
+        .collect();
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "custom partition selected subtask 3 outside 0..3"
+    ));
+}
+
+#[test]
+fn custom_partition_preserves_watermarks_for_keyed_windows() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 11)),
+            StreamElement::Watermark(Watermark::new(19)),
+        ])
+        .partition_custom_to(
+            3,
+            |(key, _)| *key,
+            |key, parallelism| *key as usize % parallelism,
+        )
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(KeyGroupPartitioning::new(3, 3).unwrap(), |key| *key as i32)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        windowed.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 9),
+            StreamRecord::with_timestamp(('a', 2), 19),
+        ]
+    );
+}
+
+#[test]
+fn custom_partition_routes_union_records_in_the_general_dag_executor() {
+    let environment = ExecutionEnvironment::new();
+    let left = environment
+        .from_collection([1, 2, 3])
+        .map(|value| value * 10);
+    let right = environment
+        .from_collection([4, 5, 6])
+        .map(|value| value * 10);
+    let collected = left
+        .union([right])
+        .unwrap()
+        .partition_custom_to(
+            3,
+            |value| value % 3,
+            |key, parallelism| *key as usize % parallelism,
+        )
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable();
+    assert_eq!(values, vec![10, 20, 30, 40, 50, 60]);
+}
+
+#[test]
+fn custom_partition_opens_and_closes_empty_output_subtasks() {
+    struct LifecycleMap {
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for LifecycleMap {
+        fn open(&mut self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let factory_opens = Arc::clone(&opens);
+    let factory_closes = Arc::clone(&closes);
+    let collected = environment
+        .from_collection([7])
+        .partition_custom_to(4, |_| 0, |_, _| 0)
+        .unwrap()
+        .map_rich(move || LifecycleMap {
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![7]);
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+    assert_eq!(closes.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn custom_partition_rejects_invalid_parallelism_without_adding_a_node() {
+    let environment = ExecutionEnvironment::new();
+    let stream = environment.from_collection([1, 2]);
+
+    assert_eq!(
+        stream
+            .partition_custom_to(0, |value| *value, |key, _| *key as usize)
+            .err(),
+        Some(StreamBuildError::InvalidParallelism { parallelism: 0 })
+    );
+    assert_eq!(
+        stream
+            .partition_custom_to(
+                MAX_KEY_GROUP_COUNT + 1,
+                |value| *value,
+                |key, _| { *key as usize }
+            )
+            .err(),
+        Some(StreamBuildError::InvalidParallelism {
+            parallelism: MAX_KEY_GROUP_COUNT + 1,
+        })
+    );
+
+    let collected = stream.collect();
+    let plan = environment.execution_plan().unwrap();
+    assert!(
+        plan.graph()
+            .nodes()
+            .iter()
+            .all(|node| node.kind() != StreamNodeKind::CustomPartition)
+    );
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn custom_partition_to_one_keeps_every_record_on_the_only_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection([3, 1, 4])
+        .partition_custom_to(1, |value| *value, |_, _| 0)
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
+}
+
+#[test]
+fn keyed_custom_partition_keeps_reductions_on_selected_subtasks() {
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<(char, i32), ((char, i32), usize)> for SubtaskMap {
+        fn map(&mut self, value: &(char, i32)) -> Result<((char, i32), usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let collected = environment
+        .from_collection([('a', 1), ('b', 10), ('a', 2), ('b', 20)])
+        .key_by(|(key, _)| *key)
+        .partition_custom_to(3, |key, parallelism| match *key {
+            'a' => 0,
+            'b' => parallelism - 1,
+            _ => 1,
+        })
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_by_key(|((key, value), subtask)| (*key, *value, *subtask));
+    assert_eq!(
+        actual,
+        vec![(('a', 1), 0), (('a', 3), 0), (('b', 10), 2), (('b', 30), 2),]
+    );
+}
+
+#[test]
+fn keyed_custom_partition_supports_non_clone_keys_without_equality_or_hash_traits() {
+    struct LocalKey(i32);
+
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let collected = environment
+        .from_collection([0, 1, 2, 3])
+        .key_by(|value| LocalKey(value % 2))
+        .partition_custom_to(2, |key, parallelism| key.0 as usize % parallelism)
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_unstable();
+    assert_eq!(actual, vec![(0, 0), (1, 1), (2, 0), (3, 1)]);
+}
+
+#[test]
+fn key_group_partition_supports_non_clone_keys_without_equality_or_hash_traits() {
+    struct LocalKey(i32);
+
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let partitioning = KeyGroupPartitioning::new(3, 3).unwrap();
+    let collected = environment
+        .from_collection([0, 1, 2, 3])
+        .key_by(|value| LocalKey(value % 2))
+        .partition_by_key_groups(partitioning, |key| key.0)
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_unstable();
+    let mut expected = (0..4)
+        .map(|value| (value, partitioning.subtask_for_hash(value % 2)))
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn keyed_try_key_group_partition_reports_hash_errors_with_record_indexes() {
+    struct LocalKey(i32);
+
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([1, 2])
+        .key_by(|value| LocalKey(*value))
+        .try_partition_by_key_groups(KeyGroupPartitioning::new(2, 2).unwrap(), |key| {
+            if key.0 == 2 {
+                Err("key hash failed")
+            } else {
+                Ok(key.0)
+            }
+        })
+        .map(|value| *value)
+        .collect();
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        } if message == "key hash failed"
+    ));
+}
+
+#[test]
+fn keyed_fallible_custom_partition_supports_non_clone_keys() {
+    struct LocalKey(i32);
+
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let collected = environment
+        .from_collection([0, 1, 2, 3])
+        .key_by(|value| LocalKey(value % 2))
+        .try_partition_custom_to(2, |key, parallelism| {
+            Ok::<_, String>(key.0 as usize % parallelism)
+        })
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected.values().unwrap();
+    actual.sort_unstable();
+    assert_eq!(actual, vec![(0, 0), (1, 1), (2, 0), (3, 1)]);
+}
+
+#[test]
+fn try_custom_partition_reports_callback_errors_with_record_indexes() {
+    let key_environment = ExecutionEnvironment::new();
+    key_environment
+        .from_collection([7])
+        .try_partition_custom_to(
+            3,
+            |_| Err::<i32, _>("key selector failed"),
+            |_, _| Ok::<usize, String>(0),
+        )
+        .unwrap()
+        .collect();
+    let key_error = key_environment.execute().unwrap_err();
+
+    assert!(matches!(
+        key_error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "key selector failed"
+    ));
+
+    let partitioner_environment = ExecutionEnvironment::new();
+    partitioner_environment
+        .from_collection([7])
+        .try_partition_custom_to(
+            3,
+            |value| Ok::<i32, String>(*value),
+            |_, _| Err::<usize, _>("partitioner failed"),
+        )
+        .unwrap()
+        .collect();
+    let partitioner_error = partitioner_environment.execute().unwrap_err();
+
+    assert!(matches!(
+        partitioner_error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "partitioner failed"
+    ));
+}
+
+#[test]
+fn keyed_try_custom_partition_reports_partitioner_error_with_record_index() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([('a', 7)])
+        .key_by(|(key, _)| *key)
+        .try_partition_custom_to(3, |_, _| Err::<usize, _>("keyed partitioner failed"))
+        .unwrap()
+        .map(|(_, value)| *value)
+        .collect();
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "keyed partitioner failed"
+    ));
+}

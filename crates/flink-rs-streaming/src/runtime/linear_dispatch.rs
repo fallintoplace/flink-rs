@@ -154,12 +154,7 @@ pub(super) fn process_linear_single_event(
                         let value = callback(node, OperatorStage::Process, record_index, || {
                             mapper(&record)
                         })?;
-                        RuntimeEvent::Record(mapped_record(
-                            node,
-                            value,
-                            record.timestamp,
-                            record.subtask,
-                        ))
+                        RuntimeEvent::Record(mapped_record(node, value, &record))
                     }
                     event => event,
                 };
@@ -253,6 +248,20 @@ pub(super) fn process_linear_incremental_output(
                 let first_record_index =
                     add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
                 OperatorOutput::main(run_key_group_partition(
+                    node,
+                    &input.main,
+                    assign,
+                    *parallelism,
+                    first_record_index,
+                )?)
+            }
+            Operator::CustomPartition {
+                assign,
+                parallelism,
+            } => {
+                let first_record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                OperatorOutput::main(run_custom_partition(
                     node,
                     &input.main,
                     assign,

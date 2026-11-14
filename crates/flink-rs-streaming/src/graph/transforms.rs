@@ -71,6 +71,23 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_custom_partition<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        assign: PartitionFn,
+        parallelism: usize,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            &format!("CustomPartition(p={parallelism})"),
+            StreamNodeKind::CustomPartition,
+            Operator::CustomPartition {
+                assign,
+                parallelism,
+            },
+        )
+    }
+
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

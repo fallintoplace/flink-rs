@@ -128,6 +128,7 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::RichBoundedSource(_)
         | Operator::Map(_)
         | Operator::KeyGroupPartition { .. }
+        | Operator::CustomPartition { .. }
         | Operator::RebalancePartition { .. }
         | Operator::FlatMap(_)
         | Operator::Filter(_)
@@ -190,6 +191,16 @@ fn dispatch_bounded_operator(
             assign,
             parallelism,
         } => OperatorOutput::main(run_key_group_partition(
+            node,
+            &input_outputs[0].main,
+            assign,
+            *parallelism,
+            0,
+        )?),
+        Operator::CustomPartition {
+            assign,
+            parallelism,
+        } => OperatorOutput::main(run_custom_partition(
             node,
             &input_outputs[0].main,
             assign,
@@ -503,6 +514,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             }
             Operator::Map(_)
             | Operator::KeyGroupPartition { .. }
+            | Operator::CustomPartition { .. }
             | Operator::RebalancePartition { .. }
             | Operator::FlatMap(_)
             | Operator::Filter(_)
@@ -698,15 +710,15 @@ fn append_operator_output(target: &mut OperatorOutput, mut next: OperatorOutput)
 fn mapped_record(
     node: &OperatorNode,
     value: crate::graph::SharedValue,
-    timestamp: Option<i64>,
-    input_subtask: usize,
+    input: &RuntimeRecord,
 ) -> RuntimeRecord {
-    let subtask = if node.descriptor.kind == StreamNodeKind::KeyBy {
-        0
+    if node.descriptor.kind == StreamNodeKind::KeyBy {
+        RuntimeRecord::new(value, input.timestamp)
     } else {
-        input_subtask
-    };
-    RuntimeRecord::new(value, timestamp).with_subtask(subtask)
+        RuntimeRecord::new(value, input.timestamp)
+            .with_subtask(input.subtask)
+            .with_key_group(input.key_group)
+    }
 }
 
 fn side_output_events(

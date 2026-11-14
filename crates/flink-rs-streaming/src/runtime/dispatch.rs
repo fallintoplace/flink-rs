@@ -52,6 +52,20 @@ pub(super) fn process_incremental_output(
                     first_record_index,
                 )?)
             }
+            Operator::CustomPartition {
+                assign,
+                parallelism,
+            } => {
+                let first_record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&events))?;
+                OperatorOutput::main(run_custom_partition(
+                    node,
+                    &events,
+                    assign,
+                    *parallelism,
+                    first_record_index,
+                )?)
+            }
             Operator::RebalancePartition { parallelism: _ } => {
                 let first_record_index =
                     add_incremental_records_in(counters, *node_id, record_count(&events))?;
