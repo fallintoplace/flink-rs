@@ -7,6 +7,7 @@ mod graph;
 pub mod partitioning;
 mod runtime;
 mod stream;
+pub mod task_edge;
 
 pub use flink_rs_core::{
     GlobalWindow, LatencyMarker, RecordAttributes, SlidingEventTimeWindows,
@@ -32,4 +33,8 @@ pub use stream::{
     RichReduceFunction, RichSourceFunction, SinkFunction, SourceContext, StreamBuildError,
     TriggerContext, TriggerResult, TriggerStateError, TryAggregateFunction, WindowAssigner,
     WindowConfigurationError, WindowTimeDomain, WindowTrigger, WindowedStream,
+};
+pub use task_edge::{
+    ReceivedTaskEvent, TaskEdge, TaskEdgeConfigurationError, TaskEdgeFrameError, TaskEdgeParts,
+    TaskEdgeReceiveError, TaskEdgeReceiver, TaskEdgeRoute, TaskEdgeSendError, TaskEdgeSender,
 };
