@@ -925,7 +925,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use flink_rs_core::{StreamRecord, Watermark};
+    use flink_rs_core::{
+        LatencyMarker, RecordAttributes, StreamRecord, Watermark, WatermarkStatus,
+    };
 
     use super::*;
 
@@ -995,24 +997,29 @@ mod tests {
 
     #[test]
     fn broadcasts_control_events_without_calling_the_record_router() {
-        let edge = new_edge(1, 2, 2, |_, _, _| -> Result<_, Infallible> {
+        let edge = new_edge(1, 2, 5, |_, _, _| -> Result<_, Infallible> {
             panic!("control events do not use the record router")
         })
         .unwrap();
         let (mut senders, mut receivers) = edge.into_parts();
-        senders[0]
-            .send(&StreamElement::Watermark(Watermark::new(42)))
-            .unwrap();
+        let control_events = [
+            StreamElement::Watermark(Watermark::new(42)),
+            StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+            StreamElement::LatencyMarker(LatencyMarker::new(17, 23, 1)),
+            StreamElement::RecordAttributes(RecordAttributes::new(true)),
+        ];
+        for control_event in &control_events {
+            senders[0].send(control_event).unwrap();
+        }
         senders[0].finish().unwrap();
 
         for (target, receiver) in receivers.iter_mut().enumerate() {
-            let event = receiver.recv().unwrap().unwrap();
-            assert_eq!(event.target_subtask(), target);
-            assert_eq!(event.key_group(), None);
-            assert_eq!(
-                event.element(),
-                &StreamElement::Watermark(Watermark::new(42))
-            );
+            for expected in &control_events {
+                let event = receiver.recv().unwrap().unwrap();
+                assert_eq!(event.target_subtask(), target);
+                assert_eq!(event.key_group(), None);
+                assert_eq!(event.element(), expected);
+            }
             assert!(receiver.recv().unwrap().is_none());
         }
     }
