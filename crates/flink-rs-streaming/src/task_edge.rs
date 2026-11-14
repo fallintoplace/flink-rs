@@ -82,11 +82,14 @@ where
             queues.push(target_queues);
         }
 
+        let producers = try_filled_vec(source_parallelism, ProducerState::Active)?;
+        let receivers_open = try_filled_vec(target_parallelism, true)?;
+
         let shared = Arc::new(SharedTaskEdge {
             state: Mutex::new(SharedTaskEdgeState {
                 queues,
-                producers: vec![ProducerState::Active; source_parallelism],
-                receivers_open: vec![true; target_parallelism],
+                producers,
+                receivers_open,
             }),
             data_available: Condvar::new(),
             space_available: Condvar::new(),
@@ -98,27 +101,36 @@ where
             route(source, value, parallelism).map_err(|error| error.to_string())
         });
 
-        let senders = (0..source_parallelism)
-            .map(|source_subtask| TaskEdgeSender {
+        let mut senders = Vec::new();
+        senders
+            .try_reserve_exact(source_parallelism)
+            .map_err(|_| TaskEdgeConfigurationError::TopologyTooLarge)?;
+        for source_subtask in 0..source_parallelism {
+            senders.push(TaskEdgeSender {
                 source_subtask,
                 shared: Arc::clone(&shared),
                 serializer: Arc::clone(&serializer),
                 route: Arc::clone(&route),
                 finished: false,
-            })
-            .collect();
-        let receivers = (0..target_parallelism)
-            .map(|target_subtask| TaskEdgeReceiver {
+            });
+        }
+
+        let mut receivers = Vec::new();
+        receivers
+            .try_reserve_exact(target_parallelism)
+            .map_err(|_| TaskEdgeConfigurationError::TopologyTooLarge)?;
+        for target_subtask in 0..target_parallelism {
+            receivers.push(TaskEdgeReceiver {
                 target_subtask,
                 source_parallelism,
                 shared: Arc::clone(&shared),
                 serializer: Arc::clone(&serializer),
-                finished_sources: vec![false; source_parallelism],
+                finished_sources: try_filled_vec(source_parallelism, false)?,
                 finished_source_count: 0,
                 next_source: 0,
                 closed: false,
-            })
-            .collect();
+            });
+        }
 
         Ok(Self { senders, receivers })
     }
@@ -563,6 +575,15 @@ impl fmt::Display for TaskEdgeConfigurationError {
 }
 
 impl std::error::Error for TaskEdgeConfigurationError {}
+
+fn try_filled_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, TaskEdgeConfigurationError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(length)
+        .map_err(|_| TaskEdgeConfigurationError::TopologyTooLarge)?;
+    values.resize(length, value);
+    Ok(values)
+}
 
 /// An error while sending a serialized event through a [`TaskEdge`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1236,6 +1257,19 @@ mod tests {
                 .err()
                 .unwrap(),
             TaskEdgeConfigurationError::ZeroBufferCapacity
+        );
+    }
+
+    #[test]
+    fn rejects_topologies_that_exceed_the_supported_size() {
+        let route = |_, _, _| Ok::<_, Infallible>(TaskEdgeRoute::single(0));
+        assert_eq!(
+            new_edge(usize::MAX, 1, 1, route).err().unwrap(),
+            TaskEdgeConfigurationError::TopologyTooLarge
+        );
+        assert_eq!(
+            new_edge(usize::MAX, 2, 1, route).err().unwrap(),
+            TaskEdgeConfigurationError::TopologyTooLarge
         );
     }
 
