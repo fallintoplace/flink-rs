@@ -303,7 +303,10 @@ mod tests {
     use flink_rs_core::{StreamRecord, Watermark};
 
     use super::*;
-    use crate::task_edge::{TaskEdgeRoute, tcp::TcpTaskEdgeSender};
+    use crate::task_edge::{
+        TaskEdgeRoute,
+        tcp::{TcpTaskEdgeReceiver, TcpTaskEdgeSender},
+    };
 
     #[derive(Clone, Copy)]
     struct StringSerializer;
