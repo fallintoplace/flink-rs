@@ -65,6 +65,18 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     UnionEventMerger::with_parallelism(input_parallelisms, output_parallelism),
                 );
             }
+            if let Operator::RebalancePartition { parallelism } = &node.operator {
+                let input_parallelism = node
+                    .parents
+                    .first()
+                    .and_then(|parent_id| subtasks_by_node.get(parent_id))
+                    .copied()
+                    .unwrap_or(1);
+                operators.insert_rebalance(
+                    node_id.index(),
+                    RoundRobinPartitionState::new(input_parallelism, *parallelism),
+                );
+            }
             let factory = match &node.operator {
                 Operator::Reduce(factory)
                 | Operator::WindowReduce(factory)

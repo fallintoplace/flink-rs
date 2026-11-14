@@ -99,6 +99,37 @@ pub(super) fn run_key_group_partition(
     Ok(output)
 }
 
+pub(super) fn run_round_robin_partition(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    state: &mut RoundRobinPartitionState,
+    first_record_index: usize,
+) -> Result<Vec<RuntimeEvent>, ExecutionError> {
+    let mut record_index = first_record_index;
+    let mut output = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            RuntimeEvent::Record(record) => {
+                let Some(subtask) = state.next_subtask(record.subtask) else {
+                    return Err(operator_failure(
+                        node,
+                        Some(record_index),
+                        format!(
+                            "record routes from input subtask {}, but this partition has {} input subtasks",
+                            record.subtask,
+                            state.input_parallelism()
+                        ),
+                    ));
+                };
+                output.push(RuntimeEvent::Record(record.clone().with_subtask(subtask)));
+                record_index += 1;
+            }
+            event => output.push(event.clone()),
+        }
+    }
+    Ok(output)
+}
+
 pub(super) fn run_incremental_filter(
     node: &OperatorNode,
     events: &[RuntimeEvent],

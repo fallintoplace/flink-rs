@@ -260,6 +260,19 @@ pub(super) fn process_linear_incremental_output(
                     first_record_index,
                 )?)
             }
+            Operator::RebalancePartition { .. } => {
+                let first_record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                let state = operators
+                    .rebalance_mut(node_id.index())
+                    .expect("rebalance routing state was initialized");
+                OperatorOutput::main(run_round_robin_partition(
+                    node,
+                    &input.main,
+                    state,
+                    first_record_index,
+                )?)
+            }
             Operator::FlatMap(mapper) => {
                 run_incremental_flat_map(node, &input.main, mapper, counters)?
             }
