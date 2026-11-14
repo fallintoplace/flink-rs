@@ -383,7 +383,8 @@ where
 /// Records follow the supplied routing callback. Control events are sent to
 /// every target. Each target has a separate TCP connection, so a failure
 /// after a broadcast begins can leave earlier targets with the event and later
-/// targets without it.
+/// targets without it. After any target send fails, the producer closes the
+/// remaining links and rejects later sends.
 pub struct TcpTaskEdgeProducer<T, S> {
     source_subtask: usize,
     senders: Vec<TcpTaskEdgeSender<T, S>>,
@@ -476,19 +477,32 @@ where
                 validate_route(&route, self.senders.len())
                     .map_err(TcpTaskEdgeError::InvalidRoute)?;
                 for &target_subtask in route.target_subtasks() {
-                    self.senders[target_subtask]
-                        .send(element, route.key_group())
-                        .map_err(|error| target_operation(target_subtask, "send", error))?;
+                    if let Err(error) =
+                        self.senders[target_subtask].send(element, route.key_group())
+                    {
+                        self.terminate_after_send_error();
+                        return Err(target_operation(target_subtask, "send", error));
+                    }
                 }
                 Ok(())
             }
             _ => {
-                for (target_subtask, sender) in self.senders.iter_mut().enumerate() {
-                    sender
-                        .send(element, None)
-                        .map_err(|error| target_operation(target_subtask, "send", error))?;
+                for target_subtask in 0..self.senders.len() {
+                    if let Err(error) = self.senders[target_subtask].send(element, None) {
+                        self.terminate_after_send_error();
+                        return Err(target_operation(target_subtask, "send", error));
+                    }
                 }
                 Ok(())
+            }
+        }
+    }
+
+    fn terminate_after_send_error(&mut self) {
+        self.finished = true;
+        for sender in &mut self.senders {
+            if !sender.finished {
+                let _ = sender.finish();
             }
         }
     }
@@ -1158,6 +1172,7 @@ fn io_error(operation: &'static str, error: io::Error) -> TcpTaskEdgeError {
 mod tests {
     use std::convert::Infallible;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1197,6 +1212,36 @@ mod tests {
 
         fn deserialize(&self, _bytes: &[u8]) -> Result<String, Self::Error> {
             panic!("deserializer panicked");
+        }
+    }
+
+    struct TargetIndexedSerializer {
+        next_clone: Arc<AtomicUsize>,
+        clone_index: usize,
+    }
+
+    impl Clone for TargetIndexedSerializer {
+        fn clone(&self) -> Self {
+            Self {
+                next_clone: Arc::clone(&self.next_clone),
+                clone_index: self.next_clone.fetch_add(1, Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl ValueSerializer<String> for TargetIndexedSerializer {
+        type Error = String;
+
+        fn serialize(&self, value: &String, output: &mut Vec<u8>) -> Result<(), Self::Error> {
+            if self.clone_index == 1 {
+                return Err("second target rejected record".to_owned());
+            }
+            output.extend_from_slice(value.as_bytes());
+            Ok(())
+        }
+
+        fn deserialize(&self, bytes: &[u8]) -> Result<String, Self::Error> {
+            String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
         }
     }
 
@@ -1318,6 +1363,53 @@ mod tests {
             producer.send(&record_zero),
             Err(TcpTaskEdgeError::ProducerFinished)
         );
+    }
+
+    #[test]
+    fn tcp_task_edge_producer_stops_after_a_target_send_failure() {
+        let listeners = [bind_listener(), bind_listener()];
+        let addresses = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect::<Vec<_>>();
+        let serializer = TargetIndexedSerializer {
+            next_clone: Arc::new(AtomicUsize::new(0)),
+            clone_index: usize::MAX,
+        };
+        let mut producer = TcpTaskEdgeProducer::connect(
+            0,
+            &addresses,
+            serializer,
+            1024,
+            |_, _, target_parallelism| Ok::<_, Infallible>(TaskEdgeRoute::all(target_parallelism)),
+        )
+        .unwrap();
+        let mut receivers = listeners
+            .iter()
+            .enumerate()
+            .map(|(target_subtask, listener)| {
+                TcpTaskEdgeReceiver::accept(listener, 0, target_subtask, StringSerializer, 1024)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let event = record("first target received this record");
+
+        assert!(matches!(
+            producer.send(&event),
+            Err(TcpTaskEdgeError::TargetOperation {
+                target_subtask: 1,
+                operation: "send",
+                ..
+            })
+        ));
+        assert_eq!(
+            producer.send(&event),
+            Err(TcpTaskEdgeError::ProducerFinished)
+        );
+
+        assert_eq!(receivers[0].recv().unwrap().unwrap().element(), &event);
+        assert!(receivers[0].recv().unwrap().is_none());
+        assert!(receivers[1].recv().unwrap().is_none());
     }
 
     #[test]
