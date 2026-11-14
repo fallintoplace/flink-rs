@@ -20,6 +20,7 @@ pub(super) fn subtask_parallelism(
             .unwrap_or(1);
         let parallelism = match &node.operator {
             Operator::KeyGroupPartition { parallelism, .. } => *parallelism,
+            Operator::RebalancePartition { parallelism } => *parallelism,
             _ if node.descriptor.kind == StreamNodeKind::KeyBy => 1,
             _ => upstream_parallelism,
         };
@@ -27,6 +28,35 @@ pub(super) fn subtask_parallelism(
     }
 
     parallelism_by_node
+}
+
+pub(super) struct RoundRobinPartitionState {
+    next_subtasks: Vec<usize>,
+    output_parallelism: usize,
+}
+
+impl RoundRobinPartitionState {
+    pub(super) fn new(input_parallelism: usize, output_parallelism: usize) -> Self {
+        Self {
+            next_subtasks: vec![0; input_parallelism],
+            output_parallelism,
+        }
+    }
+
+    pub(super) fn next_subtask(&mut self, input_subtask: usize) -> Option<usize> {
+        let next_subtask = self.next_subtasks.get_mut(input_subtask)?;
+        let selected = *next_subtask;
+        *next_subtask = if selected + 1 == self.output_parallelism {
+            0
+        } else {
+            selected + 1
+        };
+        Some(selected)
+    }
+
+    pub(super) fn input_parallelism(&self) -> usize {
+        self.next_subtasks.len()
+    }
 }
 
 pub(super) struct ParallelIncrementalOperator {

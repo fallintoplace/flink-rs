@@ -238,6 +238,10 @@ fn operator_matches_kind(kind: StreamNodeKind, operator: &Operator) -> bool {
                 StreamNodeKind::KeyGroupPartition,
                 Operator::KeyGroupPartition { .. }
             )
+            | (
+                StreamNodeKind::Rebalance,
+                Operator::RebalancePartition { .. }
+            )
             | (StreamNodeKind::Reduce, Operator::Reduce(_))
             | (StreamNodeKind::WindowReduce, Operator::WindowReduce(_))
             | (StreamNodeKind::WindowAggregate, Operator::WindowReduce(_))

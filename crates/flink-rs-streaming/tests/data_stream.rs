@@ -7,14 +7,14 @@ use std::time::Duration;
 use flink_rs_streaming::{
     AggregateFunction, DataStream, EventTimeSessionWindows, EventTimeWindowAssigner,
     ExecutionEnvironment, ExecutionError, GlobalWindows, GraphValidationError,
-    KeyGroupPartitioning, OperatorStage, OutputTag, PollingSource, PollingSourcePoll,
-    ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner, RichAggregateFunction,
-    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichReduceFunction,
-    RichSourceFunction, SinkFunction, SlidingEventTimeWindows, SlidingProcessingTimeWindows,
-    SourceContext, StreamBuildError, StreamElement, StreamNodeKind, StreamRecord, TriggerContext,
-    TriggerResult, TryAggregateFunction, TumblingEventTimeWindows, TumblingProcessingTimeWindows,
-    Watermark, WatermarkStatus, WindowAssigner, WindowConfigurationError, WindowError,
-    WindowTimeDomain, WindowTrigger,
+    KeyGroupPartitioning, MAX_KEY_GROUP_COUNT, OperatorStage, OutputTag, PollingSource,
+    PollingSourcePoll, ProcessingTimeSessionWindows, ProcessingTimeWindowAssigner,
+    RichAggregateFunction, RichFilterFunction, RichFlatMapFunction, RichMapFunction,
+    RichReduceFunction, RichSourceFunction, SinkFunction, SlidingEventTimeWindows,
+    SlidingProcessingTimeWindows, SourceContext, StreamBuildError, StreamElement, StreamNodeKind,
+    StreamRecord, TriggerContext, TriggerResult, TryAggregateFunction, TumblingEventTimeWindows,
+    TumblingProcessingTimeWindows, Watermark, WatermarkStatus, WindowAssigner,
+    WindowConfigurationError, WindowError, WindowTimeDomain, WindowTrigger,
 };
 
 struct EveryTwoElements;
@@ -9186,4 +9186,227 @@ fn keyed_sink_receives_selected_key_and_original_value() {
             (1, "third".to_owned()),
         ]
     );
+}
+
+#[test]
+fn rebalance_routes_records_round_robin_to_rich_subtasks() {
+    struct SubtaskMap {
+        id: usize,
+        next: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize, usize), String> {
+            let result = (*value, self.id, self.next);
+            self.next += 1;
+            Ok(result)
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let mapped = environment
+        .from_records(
+            (0_i32..8).map(|value| StreamRecord::with_timestamp(value, i64::from(value) * 10)),
+        )
+        .rebalance_to(3)
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+            next: 0,
+        })
+        .collect_records();
+    let rebalance_node_name = environment
+        .execution_plan()
+        .unwrap()
+        .graph()
+        .nodes()
+        .iter()
+        .find(|node| node.kind() == StreamNodeKind::Rebalance)
+        .unwrap()
+        .name()
+        .to_owned();
+
+    environment.execute().unwrap();
+
+    assert_eq!(rebalance_node_name, "Rebalance(p=3)");
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((0, 0, 0), 0),
+            StreamRecord::with_timestamp((1, 1, 0), 10),
+            StreamRecord::with_timestamp((2, 2, 0), 20),
+            StreamRecord::with_timestamp((3, 0, 1), 30),
+            StreamRecord::with_timestamp((4, 1, 1), 40),
+            StreamRecord::with_timestamp((5, 2, 1), 50),
+            StreamRecord::with_timestamp((6, 0, 2), 60),
+            StreamRecord::with_timestamp((7, 1, 2), 70),
+        ]
+    );
+}
+
+#[test]
+fn chained_rebalances_route_each_input_subtask_round_robin() {
+    struct SubtaskMap {
+        id: usize,
+        next: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize, usize), String> {
+            let result = (*value, self.id, self.next);
+            self.next += 1;
+            Ok(result)
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let subtask_ids = Arc::new(AtomicUsize::new(0));
+    let factory_ids = Arc::clone(&subtask_ids);
+    let mapped = environment
+        .from_collection(0_i32..8)
+        .rebalance_to(4)
+        .unwrap()
+        .rebalance_to(2)
+        .unwrap()
+        .map_rich(move || SubtaskMap {
+            id: factory_ids.fetch_add(1, Ordering::SeqCst),
+            next: 0,
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            (0, 0, 0),
+            (1, 0, 1),
+            (2, 0, 2),
+            (3, 0, 3),
+            (4, 1, 0),
+            (5, 1, 1),
+            (6, 1, 2),
+            (7, 1, 3),
+        ]
+    );
+}
+
+#[test]
+fn rebalance_opens_and_closes_empty_output_subtasks() {
+    struct LifecycleMap {
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for LifecycleMap {
+        fn open(&mut self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let factory_opens = Arc::clone(&opens);
+    let factory_closes = Arc::clone(&closes);
+    let mapped = environment
+        .from_collection([7])
+        .rebalance_to(4)
+        .unwrap()
+        .map_rich(move || LifecycleMap {
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(mapped.values().unwrap(), vec![7]);
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+    assert_eq!(closes.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn rebalance_preserves_watermarks_for_keyed_windows_on_separate_subtasks() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 11)),
+            StreamElement::Watermark(Watermark::new(19)),
+        ])
+        .rebalance_to(3)
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(KeyGroupPartitioning::new(3, 3).unwrap(), |key| *key as i32)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        windowed.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 9),
+            StreamRecord::with_timestamp(('a', 2), 19),
+        ]
+    );
+}
+
+#[test]
+fn rebalance_rejects_zero_parallelism_without_adding_a_node() {
+    let environment = ExecutionEnvironment::new();
+    let stream = environment.from_collection([1, 2]);
+
+    assert_eq!(
+        stream.rebalance_to(0).err(),
+        Some(StreamBuildError::InvalidParallelism { parallelism: 0 })
+    );
+    assert_eq!(
+        stream.rebalance_to(MAX_KEY_GROUP_COUNT + 1).err(),
+        Some(StreamBuildError::InvalidParallelism {
+            parallelism: MAX_KEY_GROUP_COUNT + 1,
+        })
+    );
+
+    let collected = stream.collect();
+    let plan = environment.execution_plan().unwrap();
+    assert!(
+        plan.graph()
+            .nodes()
+            .iter()
+            .all(|node| node.kind() != StreamNodeKind::Rebalance)
+    );
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn rebalance_to_one_keeps_every_record_on_the_only_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection([3, 1, 4])
+        .rebalance_to(1)
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }

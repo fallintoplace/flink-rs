@@ -28,7 +28,7 @@ use crate::graph::{
     RuntimeRecord, RuntimeRichBoundedSource, RuntimeSourcePoll, SharedValue, SinkCloseFn, SinkFn,
     SinkOpenFn, SourceFn, StreamNodeId, StreamNodeKind,
 };
-use crate::partitioning::KeyGroupPartitioning;
+use crate::partitioning::{KeyGroupPartitioning, MAX_KEY_GROUP_COUNT};
 use crate::runtime::{ExecutionError, ExecutionReport, execute};
 
 mod assigner_impls;
@@ -2026,6 +2026,25 @@ where
         parents.push(self.node_id);
         parents.extend(others.into_iter().map(|stream| stream.node_id));
         let node_id = self.environment.lock_graph().add_union::<T>(parents);
+        Ok(self.stream_for_node(node_id))
+    }
+
+    /// Routes records round-robin to the requested number of local subtasks.
+    ///
+    /// The runtime keeps one round-robin cursor per input subtask and preserves
+    /// timestamps and control events. Local subtasks run serially; this method
+    /// does not start worker threads or send records over a network.
+    ///
+    /// `parallelism` must be in `1..=MAX_KEY_GROUP_COUNT`.
+    pub fn rebalance_to(&self, parallelism: usize) -> Result<DataStream<T>, StreamBuildError> {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_rebalance::<T>(self.node_id, parallelism);
         Ok(self.stream_for_node(node_id))
     }
 
@@ -4404,6 +4423,11 @@ pub use collection::{CollectionError, CollectionHandle};
 pub enum StreamBuildError {
     /// Streams from different environments cannot be merged.
     DifferentEnvironments,
+    /// A local subtask count must be within the supported range.
+    InvalidParallelism {
+        /// The invalid requested parallelism.
+        parallelism: usize,
+    },
     /// A physical subpartition input configuration or event was invalid.
     WatermarkValve(WatermarkValveError),
 }
@@ -4417,6 +4441,12 @@ impl fmt::Display for StreamBuildError {
                     "streams from different environments cannot be merged"
                 )
             }
+            Self::InvalidParallelism { parallelism } => {
+                write!(
+                    formatter,
+                    "parallelism must be in 1..={MAX_KEY_GROUP_COUNT}, found {parallelism}"
+                )
+            }
             Self::WatermarkValve(error) => {
                 write!(formatter, "invalid subpartition input: {error}")
             }
@@ -4428,6 +4458,7 @@ impl std::error::Error for StreamBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::DifferentEnvironments => None,
+            Self::InvalidParallelism { .. } => None,
             Self::WatermarkValve(error) => Some(error),
         }
     }
