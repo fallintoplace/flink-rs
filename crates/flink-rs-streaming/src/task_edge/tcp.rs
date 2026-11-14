@@ -557,13 +557,13 @@ mod tests {
         StreamElement::Record(StreamRecord::new(value.to_owned()))
     }
 
-    fn listener() -> TcpListener {
+    fn bind_listener() -> TcpListener {
         TcpListener::bind("127.0.0.1:0").unwrap()
     }
 
     #[test]
     fn tcp_task_edge_round_trips_records_controls_and_completion() {
-        let listener = listener();
+        let listener = bind_listener();
         let address = listener.local_addr().unwrap();
         let mut sender = TcpTaskEdgeSender::connect(address, 3, 7, StringSerializer, 1024).unwrap();
         let mut receiver =
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_a_wrong_target_subtask() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut sender = TcpTaskEdgeSender::connect(
             listener.local_addr().unwrap(),
             1,
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_a_wrong_source_subtask() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut sender = TcpTaskEdgeSender::connect(
             listener.local_addr().unwrap(),
             1,
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_frame_limits_that_cannot_hold_completion() {
-        let listener = listener();
+        let listener = bind_listener();
 
         assert!(matches!(
             TcpTaskEdgeReceiver::accept(&listener, 0, 0, StringSerializer, 1),
@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_oversized_events_without_corrupting_the_connection() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut sender = TcpTaskEdgeSender::connect(
             listener.local_addr().unwrap(),
             0,
@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_key_group_metadata_on_control_events() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut sender = TcpTaskEdgeSender::connect(
             listener.local_addr().unwrap(),
             0,
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_reports_disconnect_before_completion() {
-        let listener = listener();
+        let listener = bind_listener();
         let sender = TcpTaskEdgeSender::connect(
             listener.local_addr().unwrap(),
             0,
@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_malformed_frames_and_truncated_payloads() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         write_handshake(&mut client, 2, 5).unwrap();
         let mut receiver =
@@ -774,7 +774,7 @@ mod tests {
             ))
         );
 
-        let listener = listener();
+        let listener = bind_listener();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         write_handshake(&mut client, 2, 5).unwrap();
         let mut receiver =
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_frames_above_the_receiver_limit() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         write_handshake(&mut client, 0, 0).unwrap();
         let mut receiver = TcpTaskEdgeReceiver::accept(
@@ -826,7 +826,7 @@ mod tests {
 
     #[test]
     fn tcp_task_edge_rejects_key_group_metadata_on_received_control_events() {
-        let listener = listener();
+        let listener = bind_listener();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         write_handshake(&mut client, 0, 0).unwrap();
         let mut receiver =
