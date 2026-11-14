@@ -2,6 +2,9 @@
 //! Windowed stream operators and assignment-specific helpers.
 
 use super::*;
+use crate::partitioning::KeyGroupPartitioning;
+use crate::task_edge::TaskEdgeConfigurationError;
+use flink_rs_core::ValueSerializer;
 
 fn new_window_accumulator<K, W, A>(
     retired: &mut HashMap<(K, W), WindowAccumulator<A>, ahash::RandomState>,
@@ -62,6 +65,51 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
+    /// Assigns key groups and routes records through a serialized local task
+    /// edge before the window operator.
+    ///
+    /// The configured assigner, trigger, allowed lateness, and late-data
+    /// side-output tag are preserved. `key_hash` must return the same 32-bit
+    /// hash for equal keys. The supplied serializers encode the keys and
+    /// values on the edge. Subtasks are logical in the current single-threaded
+    /// executor; this does not start worker threads or provide network
+    /// transport. `buffer_capacity` must be positive.
+    pub fn partition_by_key_groups_with_task_edge<H, KS, VS>(
+        self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+    ) -> Result<Self, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+    {
+        let keyed = KeyedStream {
+            stream: self.stream.clone(),
+        }
+        .partition_by_key_groups_with_task_edge(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+        )?;
+
+        Ok(Self {
+            stream: keyed.stream,
+            assigner: self.assigner,
+            stagger: self.stagger,
+            trigger: self.trigger,
+            allowed_lateness: self.allowed_lateness,
+            late_output_tag: self.late_output_tag,
+            key_type: PhantomData,
+            assigner_type: PhantomData,
+        })
+    }
+
     /// Replaces the default trigger for this assigner's time domain.
     ///
     /// Triggers used with session windows must opt into merging and implement
