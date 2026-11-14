@@ -1413,6 +1413,102 @@ mod tests {
     }
 
     #[test]
+    fn tcp_task_edge_producer_and_consumer_shuffle_records_over_multiple_sources() {
+        let listeners = [bind_listener(), bind_listener()];
+        let addresses = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect::<Vec<_>>();
+        let consumers = listeners
+            .iter()
+            .enumerate()
+            .map(|(target_subtask, listener)| {
+                let listener = listener.try_clone().unwrap();
+                thread::spawn(move || {
+                    let mut consumer = TcpTaskEdgeConsumer::accept(
+                        &listener,
+                        2,
+                        target_subtask,
+                        StringSerializer,
+                        1024,
+                        2,
+                    )
+                    .unwrap();
+                    let mut records = Vec::new();
+                    let mut control_sources = Vec::new();
+                    while let Some(event) = consumer.recv().unwrap() {
+                        match event.element() {
+                            StreamElement::Record(record) => records.push((
+                                event.source_subtask(),
+                                record.value().clone(),
+                                event.key_group(),
+                            )),
+                            StreamElement::Watermark(_) => {
+                                control_sources.push(event.source_subtask());
+                            }
+                            _ => panic!("unexpected task-edge event"),
+                        }
+                    }
+                    (records, control_sources)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let producers = (0..2)
+            .map(|source_subtask| {
+                TcpTaskEdgeProducer::connect(
+                    source_subtask,
+                    &addresses,
+                    StringSerializer,
+                    1024,
+                    |_, value, target_parallelism| {
+                        let key = value.parse::<usize>().unwrap();
+                        Ok::<_, Infallible>(
+                            TaskEdgeRoute::single(key % target_parallelism).with_key_group(key),
+                        )
+                    },
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let producers = producers
+            .into_iter()
+            .enumerate()
+            .map(|(source_subtask, mut producer)| {
+                thread::spawn(move || {
+                    for value in 0..4 {
+                        producer.send(&record(&value.to_string())).unwrap();
+                    }
+                    producer
+                        .send(&StreamElement::Watermark(Watermark::new(
+                            100 + i64::try_from(source_subtask).unwrap(),
+                        )))
+                        .unwrap();
+                    producer.finish().unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        for (target_subtask, consumer) in consumers.into_iter().enumerate() {
+            let (mut records, mut control_sources) = consumer.join().unwrap();
+            records.sort();
+            control_sources.sort();
+            let expected = (0..2)
+                .flat_map(|source_subtask| {
+                    (0..4)
+                        .filter(move |value| *value % 2 == target_subtask)
+                        .map(move |value| (source_subtask, value.to_string(), Some(value)))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(records, expected);
+            assert_eq!(control_sources, vec![0, 1]);
+        }
+    }
+
+    #[test]
     fn tcp_task_edge_producer_rejects_invalid_routes_without_closing_links() {
         let listener = bind_listener();
         let address = listener.local_addr().unwrap();
