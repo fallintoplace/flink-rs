@@ -471,14 +471,30 @@ where
 
     /// Routes one record or broadcasts one control event.
     pub fn send(&mut self, element: &StreamElement<T>) -> Result<(), TcpTaskEdgeError> {
+        self.send_with_route(element, None)
+    }
+
+    /// Sends one event using an optional explicit record route.
+    ///
+    /// A route override is used only for records. Control events are always
+    /// broadcast to every target. When `route` is `None`, records use the
+    /// routing callback configured when this producer was created.
+    pub fn send_with_route(
+        &mut self,
+        element: &StreamElement<T>,
+        route: Option<&TaskEdgeRoute>,
+    ) -> Result<(), TcpTaskEdgeError> {
         if self.finished {
             return Err(TcpTaskEdgeError::ProducerFinished);
         }
 
         match element {
             StreamElement::Record(record) => {
-                let route = (self.route)(self.source_subtask, record.value(), self.senders.len())
-                    .map_err(TcpTaskEdgeError::Route)?;
+                let route = match route {
+                    Some(route) => route.clone(),
+                    None => (self.route)(self.source_subtask, record.value(), self.senders.len())
+                        .map_err(TcpTaskEdgeError::Route)?,
+                };
                 validate_route(&route, self.senders.len())
                     .map_err(TcpTaskEdgeError::InvalidRoute)?;
                 for &target_subtask in route.target_subtasks() {

@@ -4,10 +4,40 @@
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use flink_rs_core::{StreamElement, ValueSerializer};
+use flink_rs_core::{StreamElement, StreamRecord, ValueSerializer};
 
 use super::ReceivedTaskEvent;
+use super::TaskEdgeRoute;
 use super::tcp::{TcpTaskEdgeConsumer, TcpTaskEdgeError, TcpTaskEdgeProducer};
+
+/// One event emitted by a TCP task-edge stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TcpTaskEdgeStageOutput<T> {
+    element: StreamElement<T>,
+    route: Option<TaskEdgeRoute>,
+}
+
+impl<T> TcpTaskEdgeStageOutput<T> {
+    /// Creates an output event that uses the producer's configured record router.
+    pub fn new(element: StreamElement<T>) -> Self {
+        Self {
+            element,
+            route: None,
+        }
+    }
+
+    /// Creates a record output with an explicit target route and key group.
+    pub fn routed_record(record: StreamRecord<T>, route: TaskEdgeRoute) -> Self {
+        Self {
+            element: StreamElement::Record(record),
+            route: Some(route),
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (StreamElement<T>, Option<TaskEdgeRoute>) {
+        (self.element, self.route)
+    }
+}
 
 /// Counts records processed by one TCP task-edge stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,9 +188,10 @@ impl std::error::Error for TcpTaskEdgeStageError {
 /// Consumes a TCP input edge, runs a callback, and sends its outputs onward.
 ///
 /// The callback receives source, target, and key-group metadata with each
-/// input event. It can return any iterable of output events; the runner sends
-/// each event as it is produced. Control events are sent through the output
-/// producer, which broadcasts them to every target.
+/// input event. It can return any iterable of [`TcpTaskEdgeStageOutput`]s; the
+/// runner sends each event as it is produced. Record outputs can override the
+/// producer's route and key group. Control events are broadcast to every
+/// target.
 /// The output producer is finished only after every input source finishes
 /// cleanly. Input and callback failures drop the output links without a
 /// completion marker. Output failures are returned, but a failed send may
@@ -175,7 +206,7 @@ where
     T: Send + 'static,
     R: ValueSerializer<U> + Clone,
     F: FnMut(ReceivedTaskEvent<T>) -> Result<I, E>,
-    I: IntoIterator<Item = StreamElement<U>>,
+    I: IntoIterator<Item = TcpTaskEdgeStageOutput<U>>,
     E: fmt::Display,
 {
     let mut records_in = 0usize;
@@ -239,7 +270,8 @@ where
 
         let output_result =
             catch_unwind(AssertUnwindSafe(|| -> Result<(), TcpTaskEdgeStageError> {
-                for event in outputs {
+                for output_event in outputs {
+                    let (event, route) = output_event.into_parts();
                     let next_records_out = if matches!(event, StreamElement::Record(_)) {
                         Some(records_out.checked_add(1).ok_or(
                             TcpTaskEdgeStageError::CounterOverflow {
@@ -249,7 +281,9 @@ where
                     } else {
                         None
                     };
-                    match catch_unwind(AssertUnwindSafe(|| output.send(&event))) {
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        output.send_with_route(&event, route.as_ref())
+                    })) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             return Err(TcpTaskEdgeStageError::Output(error));
@@ -340,8 +374,11 @@ mod tests {
     fn tcp_task_edge_stage_forwards_mapped_records_controls_and_completion() {
         let input_listener = bind_listener();
         let input_address = input_listener.local_addr().unwrap();
-        let output_listener = bind_listener();
-        let output_address = output_listener.local_addr().unwrap();
+        let output_listeners = [bind_listener(), bind_listener()];
+        let output_addresses = output_listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect::<Vec<_>>();
         let input_listener = input_listener.try_clone().unwrap();
         let stage = thread::spawn(move || {
             let input =
@@ -349,10 +386,10 @@ mod tests {
                     .unwrap();
             let output = TcpTaskEdgeProducer::connect(
                 0,
-                &[output_address],
+                &output_addresses,
                 StringSerializer,
                 1024,
-                |_, _, _| Ok::<_, Infallible>(TaskEdgeRoute::single(0).with_key_group(5)),
+                |_, _, _| Ok::<_, Infallible>(TaskEdgeRoute::single(0).with_key_group(99)),
             )
             .unwrap();
 
@@ -361,10 +398,15 @@ mod tests {
                 Ok::<_, Infallible>(std::iter::once(match event.into_element() {
                     StreamElement::Record(record) => {
                         assert_eq!(key_group, Some(5));
-                        StreamElement::Record(record.map(|value| format!("{value}!")))
+                        TcpTaskEdgeStageOutput::routed_record(
+                            record.map(|value| format!("{value}!")),
+                            TaskEdgeRoute::all(2).with_key_group(key_group.unwrap()),
+                        )
                     }
-                    StreamElement::Watermark(watermark) => StreamElement::Watermark(watermark),
-                    event => event,
+                    StreamElement::Watermark(watermark) => {
+                        TcpTaskEdgeStageOutput::new(StreamElement::Watermark(watermark))
+                    }
+                    event => TcpTaskEdgeStageOutput::new(event),
                 }))
             })
         });
@@ -374,8 +416,14 @@ mod tests {
                 Ok::<_, Infallible>(TaskEdgeRoute::single(0).with_key_group(5))
             })
             .unwrap();
-        let mut sink =
-            TcpTaskEdgeConsumer::accept(&output_listener, 1, 0, StringSerializer, 1024, 2).unwrap();
+        let mut sinks = output_listeners
+            .iter()
+            .enumerate()
+            .map(|(target_subtask, listener)| {
+                TcpTaskEdgeConsumer::accept(listener, 1, target_subtask, StringSerializer, 1024, 2)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         source
             .send(&StreamElement::Record(StreamRecord::new(
                 "untimestamped".to_owned(),
@@ -388,23 +436,25 @@ mod tests {
             .unwrap();
         source.finish().unwrap();
 
-        let received_record = sink.recv().unwrap().unwrap();
-        assert_eq!(received_record.key_group(), Some(5));
-        assert_eq!(
-            received_record.element(),
-            &StreamElement::Record(StreamRecord::new("untimestamped!".to_owned()))
-        );
-        let received_record = sink.recv().unwrap().unwrap();
-        assert_eq!(received_record.key_group(), Some(5));
-        assert_eq!(
-            received_record.element(),
-            &StreamElement::Record(StreamRecord::with_timestamp("hello!".to_owned(), 42))
-        );
-        assert_eq!(
-            sink.recv().unwrap().unwrap().element(),
-            &StreamElement::Watermark(Watermark::new(100))
-        );
-        assert!(sink.recv().unwrap().is_none());
+        for sink in &mut sinks {
+            let received_record = sink.recv().unwrap().unwrap();
+            assert_eq!(received_record.key_group(), Some(5));
+            assert_eq!(
+                received_record.element(),
+                &StreamElement::Record(StreamRecord::new("untimestamped!".to_owned()))
+            );
+            let received_record = sink.recv().unwrap().unwrap();
+            assert_eq!(received_record.key_group(), Some(5));
+            assert_eq!(
+                received_record.element(),
+                &StreamElement::Record(StreamRecord::with_timestamp("hello!".to_owned(), 42))
+            );
+            assert_eq!(
+                sink.recv().unwrap().unwrap().element(),
+                &StreamElement::Watermark(Watermark::new(100))
+            );
+            assert!(sink.recv().unwrap().is_none());
+        }
 
         let report = stage.join().unwrap().unwrap();
         assert_eq!(report.records_in(), 2);
@@ -433,7 +483,7 @@ mod tests {
             run_tcp_task_edge_stage(
                 input,
                 output,
-                |_| -> Result<std::iter::Empty<StreamElement<String>>, DisplayPanics> {
+                |_| -> Result<std::iter::Empty<TcpTaskEdgeStageOutput<String>>, DisplayPanics> {
                     Err(DisplayPanics)
                 },
             )
@@ -552,7 +602,9 @@ mod tests {
             run_tcp_task_edge_stage(
                 input,
                 output,
-                |_| -> Result<Vec<StreamElement<String>>, Infallible> { panic!("stage panic") },
+                |_| -> Result<Vec<TcpTaskEdgeStageOutput<String>>, Infallible> {
+                    panic!("stage panic")
+                },
             )
         });
 
@@ -598,9 +650,9 @@ mod tests {
             )
             .unwrap();
             run_tcp_task_edge_stage(input, output, |_| {
-                Ok::<_, Infallible>(std::iter::from_fn(|| -> Option<StreamElement<String>> {
-                    panic!("iterator panic")
-                }))
+                Ok::<_, Infallible>(std::iter::from_fn(
+                    || -> Option<TcpTaskEdgeStageOutput<String>> { panic!("iterator panic") },
+                ))
             })
         });
 
@@ -646,7 +698,7 @@ mod tests {
             )
             .unwrap();
             run_tcp_task_edge_stage(input, output, |event| {
-                Ok::<_, Infallible>(vec![event.into_element()])
+                Ok::<_, Infallible>(vec![TcpTaskEdgeStageOutput::new(event.into_element())])
             })
         });
 
