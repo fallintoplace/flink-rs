@@ -2,9 +2,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use flink_rs_core::{StreamElement, Watermark};
 use flink_rs_streaming::{
-    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, RichMapFunction,
-    RichReduceFunction, StreamRecord, TaskEdgeConfigurationError, ValueSerializer,
+    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, RichFilterFunction,
+    RichFlatMapFunction, RichMapFunction, RichReduceFunction, StreamRecord,
+    TaskEdgeConfigurationError, ValueSerializer,
 };
 
 #[derive(Clone, Copy)]
@@ -197,6 +199,74 @@ impl RichMapFunction<(i32, i32), (i32, i32)> for TaskEdgeRichMapper {
             .lock()
             .unwrap()
             .push(format!("close-map:{}", self.id));
+        Ok(())
+    }
+}
+
+struct TaskEdgeRichFlatMapper {
+    id: usize,
+    maps: usize,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl RichFlatMapFunction<(i32, i32), (i32, i32)> for TaskEdgeRichFlatMapper {
+    fn open(&mut self) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("open-flat:{}", self.id));
+        Ok(())
+    }
+
+    fn flat_map(&mut self, value: &(i32, i32)) -> Result<Vec<(i32, i32)>, String> {
+        self.maps += 1;
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("flat:{}", self.id));
+        if value.1 == 3 {
+            return Ok(Vec::new());
+        }
+        let mapped = value.1 + (self.id % 3) as i32 * 100 + self.maps as i32;
+        Ok(vec![(value.0, mapped), (value.0, mapped + 1_000)])
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("close-flat:{}", self.id));
+        Ok(())
+    }
+}
+
+struct TaskEdgeRichFilter {
+    id: usize,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl RichFilterFunction<(i32, i32)> for TaskEdgeRichFilter {
+    fn open(&mut self) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("open-filter:{}", self.id));
+        Ok(())
+    }
+
+    fn filter(&mut self, value: &(i32, i32)) -> Result<bool, String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("filter:{}", self.id));
+        Ok(value.1 == self.id as i32 + 1)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("close-filter:{}", self.id));
         Ok(())
     }
 }
@@ -822,6 +892,147 @@ fn rich_task_edge_mapper_has_independent_state_and_lifecycle_per_subtask() {
         })
         .collect::<Vec<_>>();
     assert_eq!(*events.lock().unwrap(), expected_lifecycle);
+}
+
+#[test]
+fn rich_task_edge_flat_mapper_emits_timestamped_outputs_with_state_per_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_for_subtask = |subtask| {
+        (0..1_000)
+            .find(|key| partitioning.subtask_for_hash(*key) == subtask)
+            .unwrap()
+    };
+    let key_a = key_for_subtask(0);
+    let key_b = (0..1_000)
+        .find(|key| *key != key_a && partitioning.subtask_for_hash(*key) == 0)
+        .unwrap();
+    let key_c = key_for_subtask(1);
+    let key_d = key_for_subtask(2);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let mapper_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp((key_a, 1), 10)),
+            StreamElement::Record(StreamRecord::with_timestamp((key_c, 2), 20)),
+            StreamElement::Record(StreamRecord::with_timestamp((key_d, 3), 30)),
+            StreamElement::Watermark(Watermark::new(35)),
+            StreamElement::Record(StreamRecord::with_timestamp((key_b, 10), 40)),
+        ])
+        .key_by(|(key, _)| *key)
+        .flat_map_rich_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            move || TaskEdgeRichFlatMapper {
+                id: mapper_factory_calls.fetch_add(1, Ordering::SeqCst),
+                maps: 0,
+                events: Arc::clone(&factory_events),
+            },
+        )
+        .unwrap()
+        .collect_records();
+
+    let expected = vec![
+        StreamRecord::with_timestamp((key_a, 2), 10),
+        StreamRecord::with_timestamp((key_a, 1_002), 10),
+        StreamRecord::with_timestamp((key_c, 103), 20),
+        StreamRecord::with_timestamp((key_c, 1_103), 20),
+        StreamRecord::with_timestamp((key_b, 12), 40),
+        StreamRecord::with_timestamp((key_b, 1_012), 40),
+    ];
+
+    environment.execute().unwrap();
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(collected.values().unwrap(), expected);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open-flat:0",
+            "open-flat:1",
+            "open-flat:2",
+            "flat:0",
+            "flat:1",
+            "flat:2",
+            "flat:0",
+            "close-flat:2",
+            "close-flat:1",
+            "close-flat:0",
+        ]
+    );
+}
+
+#[test]
+fn rich_task_edge_filter_keeps_timestamped_values_with_state_per_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_for_subtask = |subtask| {
+        (0..1_000)
+            .find(|key| partitioning.subtask_for_hash(*key) == subtask)
+            .unwrap()
+    };
+    let key_a = key_for_subtask(0);
+    let key_b = (0..1_000)
+        .find(|key| *key != key_a && partitioning.subtask_for_hash(*key) == 0)
+        .unwrap();
+    let key_c = key_for_subtask(1);
+    let key_d = key_for_subtask(2);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let filter_factory_calls = Arc::clone(&factory_calls);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp((key_a, 1), 10),
+            StreamRecord::with_timestamp((key_c, 2), 20),
+            StreamRecord::with_timestamp((key_d, 3), 30),
+            StreamRecord::with_timestamp((key_b, 4), 40),
+        ])
+        .key_by(|(key, _)| *key)
+        .filter_rich_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            move || TaskEdgeRichFilter {
+                id: filter_factory_calls.fetch_add(1, Ordering::SeqCst),
+                events: Arc::clone(&factory_events),
+            },
+        )
+        .unwrap()
+        .collect_records();
+
+    let expected = vec![
+        StreamRecord::with_timestamp((key_a, 1), 10),
+        StreamRecord::with_timestamp((key_c, 2), 20),
+        StreamRecord::with_timestamp((key_d, 3), 30),
+    ];
+
+    environment.execute().unwrap();
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(collected.values().unwrap(), expected);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open-filter:0",
+            "open-filter:1",
+            "open-filter:2",
+            "filter:0",
+            "filter:1",
+            "filter:2",
+            "filter:0",
+            "close-filter:2",
+            "close-filter:1",
+            "close-filter:0",
+        ]
+    );
 }
 
 #[test]
