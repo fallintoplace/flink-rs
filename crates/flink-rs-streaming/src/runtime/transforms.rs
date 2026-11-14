@@ -130,6 +130,16 @@ pub(super) fn run_round_robin_partition(
     Ok(output)
 }
 
+pub(super) fn run_global_partition(events: &[RuntimeEvent]) -> Vec<RuntimeEvent> {
+    events
+        .iter()
+        .map(|event| match event {
+            RuntimeEvent::Record(record) => RuntimeEvent::Record(record.clone().with_subtask(0)),
+            event => event.clone(),
+        })
+        .collect()
+}
+
 pub(super) fn run_incremental_filter(
     node: &OperatorNode,
     events: &[RuntimeEvent],

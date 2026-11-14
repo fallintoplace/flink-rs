@@ -273,6 +273,10 @@ pub(super) fn process_linear_incremental_output(
                     first_record_index,
                 )?)
             }
+            Operator::GlobalPartition { .. } => {
+                add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                OperatorOutput::main(run_global_partition(&input.main))
+            }
             Operator::FlatMap(mapper) => {
                 run_incremental_flat_map(node, &input.main, mapper, counters)?
             }

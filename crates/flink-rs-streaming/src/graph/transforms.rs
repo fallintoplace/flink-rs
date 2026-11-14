@@ -71,6 +71,19 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_global<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        parallelism: usize,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            &format!("Global(p={parallelism})"),
+            StreamNodeKind::Global,
+            Operator::GlobalPartition { parallelism },
+        )
+    }
+
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

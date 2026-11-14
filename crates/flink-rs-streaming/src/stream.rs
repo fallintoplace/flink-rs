@@ -2048,6 +2048,24 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    /// Routes every record to subtask zero of the requested local parallelism.
+    ///
+    /// Timestamps and control events pass through unchanged. Other local
+    /// subtasks remain available for downstream operators but receive no
+    /// records from this stream. `parallelism` must be in
+    /// `1..=MAX_KEY_GROUP_COUNT`.
+    pub fn global_to(&self, parallelism: usize) -> Result<DataStream<T>, StreamBuildError> {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_global::<T>(self.node_id, parallelism);
+        Ok(self.stream_for_node(node_id))
+    }
+
     fn register_sink(
         &self,
         open: SinkOpenFn,
