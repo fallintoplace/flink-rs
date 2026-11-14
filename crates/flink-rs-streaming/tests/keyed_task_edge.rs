@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use flink_rs_core::{StreamElement, Watermark};
 use flink_rs_streaming::{
@@ -323,6 +324,107 @@ fn serialized_keyed_reduce_routes_records_and_preserves_timestamps() {
     assert_eq!(collected.values().unwrap(), expected);
     environment.execute().unwrap();
     assert_eq!(collected.values().unwrap(), expected);
+}
+
+#[test]
+fn windowed_stream_task_edge_routes_keys_before_window_state() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_a = key_for_subtask(partitioning, 0);
+    let key_b = key_for_subtask(partitioning, 2);
+    let collected = environment
+        .from_records([
+            StreamRecord::with_timestamp((key_a, 1), 1),
+            StreamRecord::with_timestamp((key_b, 3), 2),
+            StreamRecord::with_timestamp((key_a, 2), 3),
+            StreamRecord::with_timestamp((key_b, 4), 4),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .partition_by_key_groups_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+        )
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    let mut actual = collected
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.timestamp(), record.into_value()))
+        .collect::<Vec<_>>();
+    let mut expected = vec![(Some(9), (key_a, 3)), (Some(9), (key_b, 7))];
+    actual.sort_by_key(|(timestamp, (key, _))| (timestamp.unwrap(), *key));
+    expected.sort_by_key(|(timestamp, (key, _))| (timestamp.unwrap(), *key));
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn windowed_stream_task_edge_preserves_lateness_and_side_output_settings() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(2, 4).unwrap();
+    let late_tag = OutputTag::<(i32, i32)>::new("late");
+    let main = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp((1, 1), 1)),
+            StreamElement::Watermark(Watermark::new(15)),
+            StreamElement::Record(StreamRecord::with_timestamp((1, 7), 2)),
+        ])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .allowed_lateness(Duration::from_millis(5))
+        .unwrap()
+        .side_output_late_data(&late_tag)
+        .partition_by_key_groups_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+        )
+        .unwrap()
+        .reduce(|previous, current| (previous.0, previous.1 + current.1));
+    let main_output = main.collect_records();
+    let late_output = main.get_side_output(&late_tag).collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        main_output.values().unwrap(),
+        vec![StreamRecord::with_timestamp((1, 1), 9)]
+    );
+    assert_eq!(
+        late_output.values().unwrap(),
+        vec![StreamRecord::with_timestamp((1, 7), 2)]
+    );
+}
+
+#[test]
+fn windowed_stream_task_edge_rejects_zero_buffer_capacity_before_building() {
+    let environment = ExecutionEnvironment::new();
+    let result = environment
+        .from_collection([(1, 2)])
+        .key_by(|(key, _)| *key)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .partition_by_key_groups_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            0,
+            I32Serializer,
+            PairSerializer,
+        );
+
+    assert!(matches!(
+        result,
+        Err(TaskEdgeConfigurationError::ZeroBufferCapacity)
+    ));
 }
 
 #[test]

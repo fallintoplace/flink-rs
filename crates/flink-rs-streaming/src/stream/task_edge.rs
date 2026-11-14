@@ -568,6 +568,45 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     T: Send + Sync + 'static,
 {
+    pub(crate) fn partition_by_key_groups_with_task_edge<H, KS, VS>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+    ) -> Result<Self, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+    {
+        let parallelism = partitioning.parallelism();
+        let (partitioned, transform) = self.build_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            move || {
+                (0..parallelism)
+                    .map(|_| KeyedTaskEdgeIdentity::<K, T>(PhantomData))
+                    .collect()
+            },
+        )?;
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_task_edge_map::<KeyedValue<K, T>, KeyedValue<K, T>>(
+                partitioned.stream.node_id,
+                transform,
+            );
+        Ok(Self {
+            stream: partitioned.stream.stream_for_node(node_id),
+        })
+    }
+
     fn add_task_edge_reduce<H, KS, VS, Reducers, R>(
         &self,
         partitioning: KeyGroupPartitioning,
@@ -1197,6 +1236,25 @@ trait TaskEdgeReduceFunction<T>: TaskEdgeFunctionLifecycle<T> {
 
 trait TaskEdgeTransformFunction<K, T>: TaskEdgeFunctionLifecycle<T> {
     fn transform(&mut self, keyed: &KeyedValue<K, T>) -> Result<Vec<SharedValue>, String>;
+}
+
+struct KeyedTaskEdgeIdentity<K, T>(PhantomData<fn() -> (K, T)>);
+
+impl<K, T> TaskEdgeFunctionLifecycle<T> for KeyedTaskEdgeIdentity<K, T>
+where
+    K: Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+}
+
+impl<K, T> TaskEdgeTransformFunction<K, T> for KeyedTaskEdgeIdentity<K, T>
+where
+    K: Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    fn transform(&mut self, keyed: &KeyedValue<K, T>) -> Result<Vec<SharedValue>, String> {
+        Ok(vec![Arc::new(clone_keyed_value(keyed))])
+    }
 }
 
 struct SharedTaskEdgeTransformer<T> {
