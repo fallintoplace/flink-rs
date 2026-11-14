@@ -13,8 +13,13 @@ bytes; this frame format is specific to `flink-rs`.
 
 `TaskEdge<T, S>` provides bounded serialized buffers between local producer and
 consumer subtasks, with record routing and control-event broadcast.
-Full buffers block their producer. The current graph executor does not use this
-in-process transport yet, and it does not provide remote network transport.
+Full buffers block their producer. `KeyedStream::reduce_with_task_edge` and
+`try_reduce_with_task_edge` opt a keyed reduction into this transport. They
+assign key groups, encode keys and values with caller-provided
+`flink_rs_streaming::ValueSerializer` implementations, and keep independent
+state for each destination subtask. The local executor still processes those
+subtasks on one thread; remote network transport and general graph-edge
+scheduling are not provided.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
@@ -127,6 +132,10 @@ late for every assigned window.
 
 `KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
 local executor carries the selected owner into keyed and window state.
+For reductions that need an explicit serialized handoff, use
+`reduce_with_task_edge` or its fallible `try_reduce_with_task_edge` variant.
+These methods add key-group assignment and preserve timestamps and control
+events across the bounded local edge.
 
 ## Event-time window example
 
