@@ -13,6 +13,8 @@ pub(super) fn close_sources(
             errors.push(error);
         }
     }
+    // Preserve error order even though the close callbacks unwind in reverse.
+    errors.reverse();
     errors
 }
 
@@ -154,6 +156,8 @@ pub(super) fn close_incremental_sinks(
             errors.push(error);
         }
     }
+    // Preserve error order even though the close callbacks unwind in reverse.
+    errors.reverse();
     errors
 }
 
@@ -279,7 +283,7 @@ mod tests {
     fn sink_graph(
         count: usize,
         fail_open: Option<usize>,
-        fail_close: Option<usize>,
+        fail_close: &[usize],
     ) -> (ExecutableGraph, Vec<StreamNodeId>, CallLog, CallLog) {
         let mut builder = GraphBuilder::new();
         let source = builder.add_source::<i32>("source", Arc::new(|| Ok(Vec::new())));
@@ -290,6 +294,7 @@ mod tests {
         for id in 0..count {
             let open_log = Arc::clone(&opened);
             let close_log = Arc::clone(&closed);
+            let close_failures = fail_close.to_vec();
             let sink = builder.add_sink::<i32>(
                 source,
                 Arc::new(move || {
@@ -302,7 +307,7 @@ mod tests {
                 Arc::new(|_| Ok(())),
                 Arc::new(move || {
                     close_log.lock().unwrap().push(id);
-                    if fail_close == Some(id) {
+                    if close_failures.contains(&id) {
                         return Err(format!("sink {id} close failed"));
                     }
                     Ok(())
@@ -335,7 +340,7 @@ mod tests {
                     opened: Arc::clone(&opened),
                     closed: Arc::clone(&closed),
                     fail_open: id == 2,
-                    fail_close: id == 1,
+                    fail_close: id < 2,
                 })),
                 status: WatermarkStatus::Active,
                 finished: false,
@@ -358,11 +363,18 @@ mod tests {
         assert_eq!(*closed.lock().unwrap(), vec![2, 1, 0]);
         assert!(matches!(
             close_errors.as_slice(),
-            [ExecutionError::OperatorFailed {
-                node_id,
-                stage: OperatorStage::Close,
-                ..
-            }] if *node_id == source_ids[1]
+            [
+                ExecutionError::OperatorFailed {
+                    node_id: first_node,
+                    stage: OperatorStage::Close,
+                    ..
+                },
+                ExecutionError::OperatorFailed {
+                    node_id: second_node,
+                    stage: OperatorStage::Close,
+                    ..
+                }
+            ] if *first_node == source_ids[0] && *second_node == source_ids[1]
         ));
 
         assert!(close_sources(&mut sources, &graph.nodes).is_empty());
@@ -371,7 +383,7 @@ mod tests {
 
     #[test]
     fn sink_cleanup_unwinds_in_reverse_and_continues_after_close_failure() {
-        let (graph, sink_ids, opened, closed) = sink_graph(3, None, Some(1));
+        let (graph, sink_ids, opened, closed) = sink_graph(3, None, &[0, 1]);
         let opened_sinks = open_incremental_sinks(&sink_ids, &graph.nodes).unwrap();
         let close_errors = close_incremental_sinks(&opened_sinks, &graph.nodes);
 
@@ -379,17 +391,24 @@ mod tests {
         assert_eq!(*closed.lock().unwrap(), vec![2, 1, 0]);
         assert!(matches!(
             close_errors.as_slice(),
-            [ExecutionError::OperatorFailed {
-                node_id,
-                stage: OperatorStage::Close,
-                ..
-            }] if *node_id == sink_ids[1]
+            [
+                ExecutionError::OperatorFailed {
+                    node_id: first_node,
+                    stage: OperatorStage::Close,
+                    ..
+                },
+                ExecutionError::OperatorFailed {
+                    node_id: second_node,
+                    stage: OperatorStage::Close,
+                    ..
+                }
+            ] if *first_node == sink_ids[0] && *second_node == sink_ids[1]
         ));
     }
 
     #[test]
     fn sink_open_failure_closes_prior_sinks_in_reverse_order() {
-        let (graph, sink_ids, opened, closed) = sink_graph(3, Some(2), None);
+        let (graph, sink_ids, opened, closed) = sink_graph(3, Some(2), &[]);
 
         let error = open_incremental_sinks(&sink_ids, &graph.nodes).unwrap_err();
 
