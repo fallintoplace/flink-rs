@@ -65,6 +65,16 @@ pub(super) fn process_incremental_output(
                     first_record_index,
                 )?)
             }
+            Operator::ShufflePartition { parallelism } => {
+                let first_record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&events))?;
+                OperatorOutput::main(run_shuffle_partition(
+                    node,
+                    &events,
+                    *parallelism,
+                    first_record_index,
+                )?)
+            }
             Operator::FlatMap(mapper) => run_incremental_flat_map(node, &events, mapper, counters)?,
             Operator::Filter(predicate) => {
                 run_incremental_filter(node, &events, predicate, counters)?

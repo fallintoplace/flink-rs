@@ -9410,3 +9410,209 @@ fn rebalance_to_one_keeps_every_record_on_the_only_subtask() {
 
     assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }
+
+#[test]
+fn shuffle_routes_records_with_a_reproducible_uniform_spread() {
+    struct SubtaskMap {
+        id: usize,
+    }
+
+    impl RichMapFunction<i32, (i32, usize)> for SubtaskMap {
+        fn map(&mut self, value: &i32) -> Result<(i32, usize), String> {
+            Ok((*value, self.id))
+        }
+    }
+
+    let run = || {
+        let environment = ExecutionEnvironment::new();
+        let subtask_ids = Arc::new(AtomicUsize::new(0));
+        let factory_ids = Arc::clone(&subtask_ids);
+        let collected = environment
+            .from_records(
+                (0_i32..4096)
+                    .map(|value| StreamRecord::with_timestamp(value, i64::from(value) * 10)),
+            )
+            .shuffle_to(4)
+            .unwrap()
+            .map_rich(move || SubtaskMap {
+                id: factory_ids.fetch_add(1, Ordering::SeqCst),
+            })
+            .collect_records();
+        let shuffle_name = environment
+            .execution_plan()
+            .unwrap()
+            .graph()
+            .nodes()
+            .iter()
+            .find(|node| node.kind() == StreamNodeKind::Shuffle)
+            .unwrap()
+            .name()
+            .to_owned();
+
+        environment.execute().unwrap();
+
+        (shuffle_name, collected.values().unwrap())
+    };
+    let (shuffle_name, records) = run();
+    assert_eq!(run().1, records);
+    assert_eq!(records.len(), 4096);
+
+    let mut counts = [0; 4];
+    let mut seen = vec![false; 4096];
+    for record in records {
+        let (value, subtask) = *record.value();
+        assert_eq!(record.timestamp(), Some(i64::from(value) * 10));
+        let value_index = usize::try_from(value).unwrap();
+        assert!(
+            !seen[value_index],
+            "record {value} was routed more than once"
+        );
+        seen[value_index] = true;
+        counts[subtask] += 1;
+    }
+
+    assert_eq!(shuffle_name, "Shuffle(p=4)");
+    assert!(seen.into_iter().all(|seen| seen));
+    assert!(counts.iter().all(|count| (800..=1248).contains(count)));
+}
+
+#[test]
+fn shuffle_preserves_watermarks_for_keyed_windows_on_separate_subtasks() {
+    let environment = ExecutionEnvironment::new();
+    let windowed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 1), 1)),
+            StreamElement::Watermark(Watermark::new(9)),
+            StreamElement::Record(StreamRecord::with_timestamp(('a', 2), 11)),
+            StreamElement::Watermark(Watermark::new(19)),
+        ])
+        .shuffle_to(3)
+        .unwrap()
+        .key_by(|(key, _)| *key)
+        .partition_by_key_groups(KeyGroupPartitioning::new(3, 3).unwrap(), |key| *key as i32)
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .reduce(|previous, current| (previous.0, previous.1 + current.1))
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        windowed.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp(('a', 1), 9),
+            StreamRecord::with_timestamp(('a', 2), 19),
+        ]
+    );
+}
+
+#[test]
+fn shuffle_routes_union_records_in_the_general_dag_executor() {
+    let environment = ExecutionEnvironment::new();
+    let left = environment
+        .from_collection([1, 2, 3])
+        .map(|value| value * 10);
+    let right = environment
+        .from_collection([4, 5, 6])
+        .map(|value| value * 10);
+    let collected = left
+        .union([right])
+        .unwrap()
+        .shuffle_to(3)
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable();
+    assert_eq!(values, vec![10, 20, 30, 40, 50, 60]);
+}
+
+#[test]
+fn shuffle_opens_and_closes_empty_output_subtasks() {
+    struct LifecycleMap {
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl RichMapFunction<i32, i32> for LifecycleMap {
+        fn open(&mut self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn map(&mut self, value: &i32) -> Result<i32, String> {
+            Ok(*value)
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let factory_opens = Arc::clone(&opens);
+    let factory_closes = Arc::clone(&closes);
+    let collected = environment
+        .from_collection(Vec::<i32>::new())
+        .shuffle_to(4)
+        .unwrap()
+        .map_rich(move || LifecycleMap {
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        })
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert!(collected.values().unwrap().is_empty());
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+    assert_eq!(closes.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn shuffle_rejects_invalid_parallelism_without_adding_a_node() {
+    let environment = ExecutionEnvironment::new();
+    let stream = environment.from_collection([1, 2]);
+
+    assert_eq!(
+        stream.shuffle_to(0).err(),
+        Some(StreamBuildError::InvalidParallelism { parallelism: 0 })
+    );
+    assert_eq!(
+        stream.shuffle_to(MAX_KEY_GROUP_COUNT + 1).err(),
+        Some(StreamBuildError::InvalidParallelism {
+            parallelism: MAX_KEY_GROUP_COUNT + 1,
+        })
+    );
+
+    let collected = stream.collect();
+    let plan = environment.execution_plan().unwrap();
+    assert!(
+        plan.graph()
+            .nodes()
+            .iter()
+            .all(|node| node.kind() != StreamNodeKind::Shuffle)
+    );
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn shuffle_to_one_keeps_every_record_on_the_only_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let collected = environment
+        .from_collection([3, 1, 4])
+        .shuffle_to(1)
+        .unwrap()
+        .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
+}
