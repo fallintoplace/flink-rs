@@ -66,53 +66,75 @@ where
         element: &StreamElement<T>,
     ) -> Result<Vec<u8>, StreamElementSerializationError> {
         let mut frame = Vec::new();
-        frame.push(FRAME_VERSION);
+        self.serialize_into(element, &mut frame)?;
+        Ok(frame)
+    }
 
-        match element {
-            StreamElement::Record(record) => {
-                frame.push(RECORD_TAG);
-                match record.timestamp() {
-                    None => frame.push(0),
-                    Some(timestamp) => {
-                        frame.push(1);
-                        frame.extend_from_slice(&timestamp.to_le_bytes());
+    /// Appends one complete record or control event frame to `output`.
+    ///
+    /// If serialization fails, `output` is left unchanged.
+    pub fn serialize_into(
+        &self,
+        element: &StreamElement<T>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), StreamElementSerializationError> {
+        let original_length = output.len();
+        let result = (|| {
+            output.push(FRAME_VERSION);
+
+            match element {
+                StreamElement::Record(record) => {
+                    output.push(RECORD_TAG);
+                    match record.timestamp() {
+                        None => output.push(0),
+                        Some(timestamp) => {
+                            output.push(1);
+                            output.extend_from_slice(&timestamp.to_le_bytes());
+                        }
                     }
-                }
 
-                let length_offset = frame.len();
-                frame.extend_from_slice(&[0; 8]);
-                let value_offset = frame.len();
-                self.value_serializer
-                    .serialize(record.value(), &mut frame)
-                    .map_err(|error| StreamElementSerializationError::Value(error.to_string()))?;
-                let length = u64::try_from(frame.len() - value_offset)
-                    .map_err(|_| StreamElementSerializationError::LengthOverflow)?;
-                frame[length_offset..value_offset].copy_from_slice(&length.to_le_bytes());
+                    let length_offset = output.len();
+                    output.extend_from_slice(&[0; 8]);
+                    let value_offset = output.len();
+                    self.value_serializer
+                        .serialize(record.value(), output)
+                        .map_err(|error| {
+                            StreamElementSerializationError::Value(error.to_string())
+                        })?;
+                    let length = u64::try_from(output.len() - value_offset)
+                        .map_err(|_| StreamElementSerializationError::LengthOverflow)?;
+                    output[length_offset..value_offset].copy_from_slice(&length.to_le_bytes());
+                }
+                StreamElement::LatencyMarker(marker) => {
+                    output.push(LATENCY_MARKER_TAG);
+                    output.extend_from_slice(&marker.marked_time().to_le_bytes());
+                    output.extend_from_slice(&marker.operator_id().to_le_bytes());
+                    output.extend_from_slice(&marker.subtask_index().to_le_bytes());
+                }
+                StreamElement::RecordAttributes(attributes) => {
+                    output.push(RECORD_ATTRIBUTES_TAG);
+                    output.push(u8::from(attributes.is_backlog()));
+                }
+                StreamElement::Watermark(watermark) => {
+                    output.push(WATERMARK_TAG);
+                    output.extend_from_slice(&watermark.timestamp().to_le_bytes());
+                }
+                StreamElement::WatermarkStatus(status) => {
+                    output.push(WATERMARK_STATUS_TAG);
+                    output.push(match status {
+                        WatermarkStatus::Active => 0,
+                        WatermarkStatus::Idle => 1,
+                    });
+                }
             }
-            StreamElement::LatencyMarker(marker) => {
-                frame.push(LATENCY_MARKER_TAG);
-                frame.extend_from_slice(&marker.marked_time().to_le_bytes());
-                frame.extend_from_slice(&marker.operator_id().to_le_bytes());
-                frame.extend_from_slice(&marker.subtask_index().to_le_bytes());
-            }
-            StreamElement::RecordAttributes(attributes) => {
-                frame.push(RECORD_ATTRIBUTES_TAG);
-                frame.push(u8::from(attributes.is_backlog()));
-            }
-            StreamElement::Watermark(watermark) => {
-                frame.push(WATERMARK_TAG);
-                frame.extend_from_slice(&watermark.timestamp().to_le_bytes());
-            }
-            StreamElement::WatermarkStatus(status) => {
-                frame.push(WATERMARK_STATUS_TAG);
-                frame.push(match status {
-                    WatermarkStatus::Active => 0,
-                    WatermarkStatus::Idle => 1,
-                });
-            }
+            Ok(())
+        })();
+
+        if result.is_err() {
+            output.truncate(original_length);
         }
 
-        Ok(frame)
+        result
     }
 
     /// Deserializes one complete stream element frame.

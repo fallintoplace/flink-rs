@@ -274,11 +274,11 @@ where
         };
         validate_route(&route, self.shared.target_parallelism)?;
 
-        let element_frame = self
-            .serializer
-            .serialize(element)
-            .map_err(TaskEdgeSendError::Serialization)?;
-        let frame = Arc::from(encode_event_frame(&element_frame, route.key_group)?);
+        let frame = Arc::from(encode_event_frame(
+            &self.serializer,
+            element,
+            route.key_group,
+        )?);
         self.enqueue_targets(&route.target_subtasks, frame)?;
         Ok(route.target_subtasks)
     }
@@ -813,12 +813,14 @@ fn validate_route(
     Ok(())
 }
 
-fn encode_event_frame(
-    element_frame: &[u8],
+fn encode_event_frame<T, S>(
+    serializer: &StreamElementSerializer<T, S>,
+    element: &StreamElement<T>,
     key_group: Option<usize>,
-) -> Result<Vec<u8>, TaskEdgeSendError> {
-    let element_length =
-        u64::try_from(element_frame.len()).map_err(|_| TaskEdgeSendError::FrameLengthOverflow)?;
+) -> Result<Vec<u8>, TaskEdgeSendError>
+where
+    S: ValueSerializer<T>,
+{
     let key_group = key_group
         .map(u64::try_from)
         .transpose()
@@ -826,7 +828,6 @@ fn encode_event_frame(
     let key_group_length = usize::from(key_group.is_some()) * 8;
     let capacity = 11_usize
         .checked_add(key_group_length)
-        .and_then(|length| length.checked_add(element_frame.len()))
         .ok_or(TaskEdgeSendError::FrameLengthOverflow)?;
     let mut frame = Vec::with_capacity(capacity);
     frame.push(FRAME_VERSION);
@@ -838,8 +839,15 @@ fn encode_event_frame(
             frame.extend_from_slice(&key_group.to_le_bytes());
         }
     }
-    frame.extend_from_slice(&element_length.to_le_bytes());
-    frame.extend_from_slice(element_frame);
+    let element_length_offset = frame.len();
+    frame.extend_from_slice(&[0; 8]);
+    let element_offset = frame.len();
+    serializer
+        .serialize_into(element, &mut frame)
+        .map_err(TaskEdgeSendError::Serialization)?;
+    let element_length = u64::try_from(frame.len() - element_offset)
+        .map_err(|_| TaskEdgeSendError::FrameLengthOverflow)?;
+    frame[element_length_offset..element_offset].copy_from_slice(&element_length.to_le_bytes());
     Ok(frame)
 }
 
