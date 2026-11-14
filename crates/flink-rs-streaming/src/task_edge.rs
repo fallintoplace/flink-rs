@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Bounded, serialized event transport between local task subtasks.
+//! Bounded, serialized event transport between task subtasks.
+
+pub mod tcp;
+pub use tcp::{
+    TcpTaskEdgeConsumer, TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver,
+    TcpTaskEdgeSender,
+};
+mod tcp_stage;
+pub use tcp_stage::{
+    TcpTaskEdgeStageError, TcpTaskEdgeStageOutput, TcpTaskEdgeStageReport, run_tcp_task_edge_stage,
+};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -22,9 +32,8 @@ type RouteFn<T> = dyn Fn(usize, &T, usize) -> Result<TaskEdgeRoute, String> + Se
 /// backpressure to that producer. Record routing is provided by the caller;
 /// control events are broadcast to all consumer subtasks.
 ///
-/// This implementation transports frames between tasks in one process. The
-/// frame encoding and typed serializer are reusable by a future remote
-/// transport.
+/// This implementation transports frames between tasks in one process. For
+/// TCP connections between processes, see [`tcp`].
 pub struct TaskEdge<T, S> {
     senders: Vec<TaskEdgeSender<T, S>>,
     receivers: Vec<TaskEdgeReceiver<T, S>>,
