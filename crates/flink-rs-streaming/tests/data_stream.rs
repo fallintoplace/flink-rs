@@ -9729,3 +9729,74 @@ fn keyed_custom_partition_supports_keys_without_equality_or_hash_traits() {
     actual.sort_unstable();
     assert_eq!(actual, vec![(0, 0), (1, 1), (2, 0), (3, 1)]);
 }
+
+#[test]
+fn try_custom_partition_reports_callback_errors_with_record_indexes() {
+    let key_environment = ExecutionEnvironment::new();
+    key_environment
+        .from_collection([7])
+        .try_partition_custom_to(
+            3,
+            |_| Err::<i32, _>("key selector failed"),
+            |_, _| Ok::<usize, String>(0),
+        )
+        .unwrap()
+        .collect();
+    let key_error = key_environment.execute().unwrap_err();
+
+    assert!(matches!(
+        key_error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "key selector failed"
+    ));
+
+    let partitioner_environment = ExecutionEnvironment::new();
+    partitioner_environment
+        .from_collection([7])
+        .try_partition_custom_to(
+            3,
+            |value| Ok::<i32, String>(*value),
+            |_, _| Err::<usize, _>("partitioner failed"),
+        )
+        .unwrap()
+        .collect();
+    let partitioner_error = partitioner_environment.execute().unwrap_err();
+
+    assert!(matches!(
+        partitioner_error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "partitioner failed"
+    ));
+}
+
+#[test]
+fn keyed_try_custom_partition_reports_partitioner_error_with_record_index() {
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([('a', 7)])
+        .key_by(|(key, _)| *key)
+        .try_partition_custom_to(3, |_, _| Err::<usize, _>("keyed partitioner failed"))
+        .unwrap()
+        .map(|(_, value)| *value)
+        .collect();
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(0),
+            message,
+            ..
+        } if message == "keyed partitioner failed"
+    ));
+}

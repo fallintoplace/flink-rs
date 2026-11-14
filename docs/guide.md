@@ -14,7 +14,7 @@ record sources, rich bounded sources, and polling sources. It includes:
 - `map`, `flat_map`, `filter`, and fallible `try_` variants.
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
 - `rebalance_to` for round-robin routing to local subtasks.
-- `partition_custom_to` for user-selected routing by key.
+- `partition_custom_to` and `try_partition_custom_to` for user-selected routing.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
 - `union`, typed sinks, and validated execution plans.
@@ -71,11 +71,13 @@ Each cursor starts at output subtask zero, so bounded local runs stay
 deterministic. Timestamps and control events pass through unchanged.
 
 `DataStream::partition_custom_to` calls a key selector and then a partitioner
-with the selected key and output parallelism. `KeyedStream::partition_custom_to`
-uses the key already selected by `key_by` and records the selected subtask as
-the keyed state owner. The `DataStream` overload routes the stream edge but does
-not set a keyed state owner. For keyed state, call `key_by` and then use the
-`KeyedStream` overload; route equal keys to the same subtask. Both methods
+with the selected key and output parallelism. The fallible counterpart reports
+callback errors with the record index. `KeyedStream::partition_custom_to` uses
+the key already selected by `key_by` and records the selected subtask as the
+keyed state owner. Its fallible counterpart reports partitioner errors with
+the record index. The `DataStream` overload routes the stream edge but does not
+set a keyed state owner. For keyed state, call `key_by` and then use the
+`KeyedStream` overload; route equal keys to the same subtask. Both method pairs
 require a valid local subtask index and fail execution for an invalid target.
 Timestamps and control events pass through unchanged.
 

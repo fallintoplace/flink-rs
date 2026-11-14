@@ -2088,6 +2088,44 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    /// Routes records with a fallible key selector and custom partitioner.
+    ///
+    /// Errors returned by either callback fail execution and include the input
+    /// record index. A successful partitioner result must be in
+    /// `0..parallelism`. Timestamps and control events pass through unchanged.
+    /// Routing a plain `DataStream` does not set a keyed state owner; use the
+    /// `KeyedStream` overload after `key_by` for keyed state.
+    pub fn try_partition_custom_to<K, KeySelector, Partitioner, KeyError, PartitionerError>(
+        &self,
+        parallelism: usize,
+        key_selector: KeySelector,
+        partitioner: Partitioner,
+    ) -> Result<DataStream<T>, StreamBuildError>
+    where
+        K: Send + Sync + 'static,
+        KeySelector: Fn(&T) -> Result<K, KeyError> + Send + Sync + 'static,
+        Partitioner: Fn(&K, usize) -> Result<usize, PartitionerError> + Send + Sync + 'static,
+        KeyError: fmt::Display,
+        PartitionerError: fmt::Display,
+    {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let assign_subtask: PartitionFn = Arc::new(move |record| {
+            let value = typed_value::<T>(record)?;
+            let key = key_selector(value).map_err(|error| error.to_string())?;
+            let subtask = partitioner(&key, parallelism).map_err(|error| error.to_string())?;
+            Ok((Arc::clone(&record.value), subtask))
+        });
+        let node_id = self.environment.lock_graph().add_custom_partition::<T>(
+            self.node_id,
+            assign_subtask,
+            parallelism,
+        );
+        Ok(self.stream_for_node(node_id))
+    }
+
     fn register_sink(
         &self,
         open: SinkOpenFn,
@@ -2769,6 +2807,54 @@ where
         let assign_subtask: PartitionFn = Arc::new(move |record| {
             let keyed = typed_value::<KeyedValue<K, T>>(record)?;
             let subtask = partitioner(&keyed.key, parallelism);
+            Ok((
+                Arc::new(KeyedValue {
+                    key: keyed.key.clone(),
+                    value: Arc::clone(&keyed.value),
+                    key_group: keyed.key_group,
+                    subtask,
+                }) as SharedValue,
+                subtask,
+            ))
+        });
+        let node_id = self
+            .stream
+            .environment
+            .lock_graph()
+            .add_custom_partition::<KeyedValue<K, T>>(
+                self.stream.node_id,
+                assign_subtask,
+                parallelism,
+            );
+        Ok(Self {
+            stream: self.stream.stream_for_node(node_id),
+        })
+    }
+
+    /// Routes keyed records with a fallible custom partitioner.
+    ///
+    /// The partitioner receives the selected key and output parallelism.
+    /// Errors fail execution with the input record index. Successful results
+    /// must be in `0..parallelism`. Equal keys should route to the same
+    /// subtask when downstream keyed state depends on per-key locality.
+    pub fn try_partition_custom_to<Partitioner, PartitionerError>(
+        &self,
+        parallelism: usize,
+        partitioner: Partitioner,
+    ) -> Result<Self, StreamBuildError>
+    where
+        K: Clone,
+        Partitioner: Fn(&K, usize) -> Result<usize, PartitionerError> + Send + Sync + 'static,
+        PartitionerError: fmt::Display,
+    {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let assign_subtask: PartitionFn = Arc::new(move |record| {
+            let keyed = typed_value::<KeyedValue<K, T>>(record)?;
+            let subtask =
+                partitioner(&keyed.key, parallelism).map_err(|error| error.to_string())?;
             Ok((
                 Arc::new(KeyedValue {
                     key: keyed.key.clone(),
