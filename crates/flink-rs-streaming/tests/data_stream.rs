@@ -9761,14 +9761,7 @@ fn key_group_partition_supports_non_clone_keys_without_equality_or_hash_traits()
     let mut actual = collected.values().unwrap();
     actual.sort_unstable();
     let mut expected = (0..4)
-        .map(|value| {
-            (
-                value,
-                partitioning
-                    .subtask_for_hash(value % 2)
-                    .expect("key group belongs to a configured subtask"),
-            )
-        })
+        .map(|value| (value, partitioning.subtask_for_hash(value % 2)))
         .collect::<Vec<_>>();
     expected.sort_unstable();
     assert_eq!(actual, expected);
