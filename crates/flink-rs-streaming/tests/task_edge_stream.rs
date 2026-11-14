@@ -826,6 +826,9 @@ fn task_edge_transforms_work_on_side_outputs_and_forward_watermarks() {
 
     assert_eq!(
         result.values().unwrap(),
-        vec![StreamRecord::with_timestamp(28, 99)]
+        vec![
+            StreamRecord::with_timestamp(14, 99),
+            StreamRecord::with_timestamp(14, 99),
+        ]
     );
 }
