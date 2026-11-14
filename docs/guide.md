@@ -58,12 +58,14 @@ lateness keeps event-time state through its cleanup watermark. Accepted late
 records update the result, while a typed `OutputTag` collects records that are
 late for every assigned window.
 
-`KeyGroupPartitioning` maps key hashes to stable key groups and subtasks. The
-local executor routes records to separate operator instances for each
-subtask, preserves the route through transforms, and broadcasts control events
-to every instance. These instances run serially in the local executor; it does
-not provide network shuffle or worker threads. Outputs released by multiple
-subtasks at the same time are merged in subtask index order.
+`KeyGroupPartitioning` maps key hashes to stable key groups and subtasks.
+`KeyedStream::try_partition_by_key_groups` reports hash callback errors with
+the input record index. The local executor routes records to separate operator
+instances for each subtask, preserves the route through transforms, and
+broadcasts control events to every instance. These instances run serially in
+the local executor; it does not provide network shuffle or worker threads.
+Outputs released by multiple subtasks at the same time are merged in subtask
+index order.
 
 `DataStream::rebalance_to` applies the same local routing model without a key:
 each input subtask cycles its records across the requested output subtasks.

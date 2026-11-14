@@ -9768,6 +9768,37 @@ fn key_group_partition_supports_non_clone_keys_without_equality_or_hash_traits()
 }
 
 #[test]
+fn keyed_try_key_group_partition_reports_hash_errors_with_record_indexes() {
+    struct LocalKey(i32);
+
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([1, 2])
+        .key_by(|value| LocalKey(*value))
+        .try_partition_by_key_groups(KeyGroupPartitioning::new(2, 2).unwrap(), |key| {
+            if key.0 == 2 {
+                Err("key hash failed")
+            } else {
+                Ok(key.0)
+            }
+        })
+        .map(|value| *value)
+        .collect();
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        } if message == "key hash failed"
+    ));
+}
+
+#[test]
 fn keyed_fallible_custom_partition_supports_non_clone_keys() {
     struct LocalKey(i32);
 

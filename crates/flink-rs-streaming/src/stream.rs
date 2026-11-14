@@ -2876,9 +2876,29 @@ where
     where
         H: Fn(&K) -> i32 + Send + Sync + 'static,
     {
+        self.try_partition_by_key_groups(partitioning, move |key| {
+            Ok::<_, Infallible>(key_hash(key))
+        })
+    }
+
+    /// Assigns each key group with a fallible key-hash callback.
+    ///
+    /// Errors fail execution with the input record index. The callback must
+    /// return the same 32-bit hash for equal keys. This routing step does not
+    /// require `K: Clone + Eq + Hash`; downstream keyed state operations may
+    /// have additional trait bounds.
+    pub fn try_partition_by_key_groups<H, E>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+    ) -> Self
+    where
+        H: Fn(&K) -> Result<i32, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
         let assign_subtask: PartitionFn = Arc::new(move |record| {
             let keyed = typed_value::<KeyedValue<K, T>>(record)?;
-            let hash = key_hash(&keyed.key);
+            let hash = key_hash(&keyed.key).map_err(|error| error.to_string())?;
             let assignment = partitioning.assignment_for_hash(hash);
             Ok((
                 Arc::clone(&record.value),
