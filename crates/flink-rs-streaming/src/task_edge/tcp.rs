@@ -13,8 +13,9 @@ use flink_rs_core::{
 };
 
 use super::{
-    DecodedTaskEdgeFrame, TaskEdgeFrameError, TaskEdgeSendError, decode_task_edge_frame,
-    encode_end_of_partition_frame, encode_event_frame,
+    DecodedTaskEdgeFrame, TaskEdgeConfigurationError, TaskEdgeFrameError, TaskEdgeRoute,
+    TaskEdgeSendError, decode_task_edge_frame, encode_end_of_partition_frame, encode_event_frame,
+    validate_route,
 };
 
 const HANDSHAKE_MAGIC: [u8; 4] = *b"FRTE";
@@ -73,6 +74,21 @@ pub enum TcpTaskEdgeError {
     KeyGroupOnControlEvent,
     /// The producer has already finished sending events.
     ProducerFinished,
+    /// A record-routing callback failed.
+    Route(String),
+    /// The routing callback selected an invalid destination set.
+    InvalidRoute(TaskEdgeSendError),
+    /// The TCP producer could not establish its target topology.
+    Configuration(TaskEdgeConfigurationError),
+    /// An operation on one target connection failed.
+    TargetOperation {
+        /// The destination subtask associated with the failed connection.
+        target_subtask: usize,
+        /// The operation that failed.
+        operation: &'static str,
+        /// The underlying connection error.
+        error: Box<TcpTaskEdgeError>,
+    },
     /// A socket operation failed.
     Io {
         /// The operation that failed.
@@ -139,6 +155,19 @@ impl fmt::Display for TcpTaskEdgeError {
             Self::ProducerFinished => {
                 formatter.write_str("TCP task-edge producer is already finished")
             }
+            Self::Route(message) => write!(formatter, "TCP task-edge routing failed: {message}"),
+            Self::InvalidRoute(error) => write!(formatter, "invalid TCP task-edge route: {error}"),
+            Self::Configuration(error) => {
+                write!(formatter, "invalid TCP task-edge topology: {error}")
+            }
+            Self::TargetOperation {
+                target_subtask,
+                operation,
+                error,
+            } => write!(
+                formatter,
+                "TCP task-edge {operation} failed for target subtask {target_subtask}: {error}"
+            ),
             Self::Io {
                 operation,
                 kind,
@@ -155,7 +184,20 @@ impl fmt::Display for TcpTaskEdgeError {
     }
 }
 
-impl std::error::Error for TcpTaskEdgeError {}
+impl std::error::Error for TcpTaskEdgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidRoute(error) => Some(error),
+            Self::Configuration(error) => Some(error),
+            Self::Frame(error) => Some(error),
+            Self::Serialization(error) => Some(error),
+            Self::TargetOperation { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+type TcpRouteFn<T> = dyn Fn(usize, &T, usize) -> Result<TaskEdgeRoute, String> + Send + Sync;
 
 /// Sends serialized stream events to one remote task subtask over TCP.
 ///
@@ -278,6 +320,151 @@ where
             self.finished = true;
         }
         result
+    }
+}
+
+/// Routes one source subtask's events to remote target subtasks over TCP.
+///
+/// Records follow the supplied routing callback. Control events are sent to
+/// every target. Each target has a separate TCP connection, so a failure
+/// after a broadcast begins can leave earlier targets with the event and later
+/// targets without it.
+pub struct TcpTaskEdgeProducer<T, S> {
+    source_subtask: usize,
+    senders: Vec<TcpTaskEdgeSender<T, S>>,
+    route: Box<TcpRouteFn<T>>,
+    finished: bool,
+}
+
+impl<T, S> TcpTaskEdgeProducer<T, S>
+where
+    S: ValueSerializer<T> + Clone,
+{
+    /// Connects one source subtask to all target addresses in subtask order.
+    ///
+    /// The target parallelism is the number of addresses. Each target must be
+    /// listening for this source subtask and the matching target subtask ID.
+    /// The routing callback returns the selected targets and optional
+    /// key-group metadata for each record.
+    pub fn connect<F, E>(
+        source_subtask: usize,
+        target_addresses: &[SocketAddr],
+        serializer: S,
+        max_frame_size: usize,
+        route: F,
+    ) -> Result<Self, TcpTaskEdgeError>
+    where
+        F: Fn(usize, &T, usize) -> Result<TaskEdgeRoute, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        validate_frame_limit(max_frame_size)?;
+        if target_addresses.is_empty() {
+            return Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::ZeroTargetParallelism,
+            ));
+        }
+
+        let mut senders = Vec::new();
+        senders
+            .try_reserve_exact(target_addresses.len())
+            .map_err(|_| {
+                TcpTaskEdgeError::Configuration(TaskEdgeConfigurationError::TopologyTooLarge)
+            })?;
+        for (target_subtask, address) in target_addresses.iter().copied().enumerate() {
+            match TcpTaskEdgeSender::connect(
+                address,
+                source_subtask,
+                target_subtask,
+                serializer.clone(),
+                max_frame_size,
+            ) {
+                Ok(sender) => senders.push(sender),
+                Err(error) => {
+                    for sender in &mut senders {
+                        let _ = sender.finish();
+                    }
+                    return Err(target_operation(target_subtask, "connect", error));
+                }
+            }
+        }
+
+        Ok(Self {
+            source_subtask,
+            senders,
+            route: Box::new(move |source, value, parallelism| {
+                route(source, value, parallelism).map_err(|error| error.to_string())
+            }),
+            finished: false,
+        })
+    }
+
+    /// Returns the source subtask represented by this producer.
+    pub const fn source_subtask(&self) -> usize {
+        self.source_subtask
+    }
+
+    /// Returns the number of connected target subtasks.
+    pub fn target_parallelism(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// Routes one record or broadcasts one control event.
+    pub fn send(&mut self, element: &StreamElement<T>) -> Result<(), TcpTaskEdgeError> {
+        if self.finished {
+            return Err(TcpTaskEdgeError::ProducerFinished);
+        }
+
+        match element {
+            StreamElement::Record(record) => {
+                let route = (self.route)(self.source_subtask, record.value(), self.senders.len())
+                    .map_err(TcpTaskEdgeError::Route)?;
+                validate_route(&route, self.senders.len())
+                    .map_err(TcpTaskEdgeError::InvalidRoute)?;
+                for &target_subtask in route.target_subtasks() {
+                    self.senders[target_subtask]
+                        .send(element, route.key_group())
+                        .map_err(|error| target_operation(target_subtask, "send", error))?;
+                }
+                Ok(())
+            }
+            _ => {
+                for (target_subtask, sender) in self.senders.iter_mut().enumerate() {
+                    sender
+                        .send(element, None)
+                        .map_err(|error| target_operation(target_subtask, "send", error))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends end-of-partition to every target connection.
+    pub fn finish(&mut self) -> Result<(), TcpTaskEdgeError> {
+        if self.finished {
+            return Err(TcpTaskEdgeError::ProducerFinished);
+        }
+        self.finished = true;
+
+        let mut first_error = None;
+        for (target_subtask, sender) in self.senders.iter_mut().enumerate() {
+            if let Err(error) = sender.finish() {
+                first_error
+                    .get_or_insert_with(|| target_operation(target_subtask, "finish", error));
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+fn target_operation(
+    target_subtask: usize,
+    operation: &'static str,
+    error: TcpTaskEdgeError,
+) -> TcpTaskEdgeError {
+    TcpTaskEdgeError::TargetOperation {
+        target_subtask,
+        operation,
+        error: Box::new(error),
     }
 }
 
@@ -529,6 +716,7 @@ fn io_error(operation: &'static str, error: io::Error) -> TcpTaskEdgeError {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::net::TcpListener;
 
     use flink_rs_core::{
@@ -606,6 +794,111 @@ mod tests {
             Err(TcpTaskEdgeError::ProducerFinished)
         );
         assert_eq!(sender.finish(), Err(TcpTaskEdgeError::ProducerFinished));
+    }
+
+    #[test]
+    fn tcp_task_edge_producer_routes_records_and_broadcasts_controls() {
+        let listeners = [bind_listener(), bind_listener()];
+        let addresses = listeners
+            .iter()
+            .map(|listener| listener.local_addr().unwrap())
+            .collect::<Vec<_>>();
+        let mut producer = TcpTaskEdgeProducer::connect(
+            3,
+            &addresses,
+            StringSerializer,
+            1024,
+            |source_subtask, value, target_parallelism| {
+                assert_eq!(source_subtask, 3);
+                assert_eq!(target_parallelism, 2);
+                let target = value.parse::<usize>().unwrap();
+                Ok::<_, Infallible>(TaskEdgeRoute::single(target).with_key_group(19))
+            },
+        )
+        .unwrap();
+        let mut receivers = listeners
+            .iter()
+            .enumerate()
+            .map(|(target_subtask, listener)| {
+                TcpTaskEdgeReceiver::accept(listener, 3, target_subtask, StringSerializer, 1024)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        let record_zero = StreamElement::Record(StreamRecord::with_timestamp("0".to_owned(), 10));
+        let record_one = StreamElement::Record(StreamRecord::with_timestamp("1".to_owned(), 20));
+        producer.send(&record_zero).unwrap();
+        producer.send(&record_one).unwrap();
+        let controls = [
+            StreamElement::Watermark(Watermark::new(30)),
+            StreamElement::WatermarkStatus(WatermarkStatus::Idle),
+        ];
+        for control in &controls {
+            producer.send(control).unwrap();
+        }
+        producer.finish().unwrap();
+
+        for (target_subtask, receiver) in receivers.iter_mut().enumerate() {
+            let record = receiver.recv().unwrap().unwrap();
+            assert_eq!(record.target_subtask(), target_subtask);
+            assert_eq!(record.key_group(), Some(19));
+            assert_eq!(
+                record.element(),
+                if target_subtask == 0 {
+                    &record_zero
+                } else {
+                    &record_one
+                }
+            );
+            for expected in &controls {
+                assert_eq!(receiver.recv().unwrap().unwrap().element(), expected);
+            }
+            assert!(receiver.recv().unwrap().is_none());
+        }
+        assert_eq!(
+            producer.send(&record_zero),
+            Err(TcpTaskEdgeError::ProducerFinished)
+        );
+    }
+
+    #[test]
+    fn tcp_task_edge_producer_rejects_invalid_routes_without_closing_links() {
+        let listener = bind_listener();
+        let address = listener.local_addr().unwrap();
+        let mut producer =
+            TcpTaskEdgeProducer::connect(0, &[address], StringSerializer, 1024, |_, _, _| {
+                Ok::<_, Infallible>(TaskEdgeRoute::new(Vec::new()))
+            })
+            .unwrap();
+        let mut receiver =
+            TcpTaskEdgeReceiver::accept(&listener, 0, 0, StringSerializer, 1024).unwrap();
+
+        assert_eq!(
+            producer.send(&record("record")),
+            Err(TcpTaskEdgeError::InvalidRoute(TaskEdgeSendError::NoTargets))
+        );
+        producer.finish().unwrap();
+        assert!(receiver.recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn tcp_task_edge_producer_reports_route_callback_errors() {
+        let listener = bind_listener();
+        let address = listener.local_addr().unwrap();
+        let mut producer =
+            TcpTaskEdgeProducer::connect(0, &[address], StringSerializer, 1024, |_, _, _| {
+                Err::<TaskEdgeRoute, _>("route rejected")
+            })
+            .unwrap();
+        let mut receiver =
+            TcpTaskEdgeReceiver::accept(&listener, 0, 0, StringSerializer, 1024).unwrap();
+
+        assert_eq!(
+            producer.send(&record("record")),
+            Err(TcpTaskEdgeError::Route("route rejected".to_owned()))
+        );
+        producer.finish().unwrap();
+        assert!(receiver.recv().unwrap().is_none());
     }
 
     #[test]
