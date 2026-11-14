@@ -71,6 +71,19 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_broadcast<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        parallelism: usize,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            &format!("Broadcast(p={parallelism})"),
+            StreamNodeKind::Broadcast,
+            Operator::BroadcastPartition { parallelism },
+        )
+    }
+
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

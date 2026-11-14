@@ -129,6 +129,7 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::Map(_)
         | Operator::KeyGroupPartition { .. }
         | Operator::RebalancePartition { .. }
+        | Operator::BroadcastPartition { .. }
         | Operator::FlatMap(_)
         | Operator::Filter(_)
         | Operator::RichMap(_)
@@ -209,6 +210,9 @@ fn dispatch_bounded_operator(
             let mut state = RoundRobinPartitionState::new(input_parallelism, *parallelism);
             OperatorOutput::main(run_round_robin_partition(node, events, &mut state, 0)?)
         }
+        Operator::BroadcastPartition { parallelism } => OperatorOutput::main(
+            run_broadcast_partition(&input_outputs[0].main, *parallelism),
+        ),
         Operator::FlatMap(mapper) => {
             OperatorOutput::main(run_flat_map(node, &input_outputs[0].main, mapper)?)
         }
@@ -504,6 +508,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             Operator::Map(_)
             | Operator::KeyGroupPartition { .. }
             | Operator::RebalancePartition { .. }
+            | Operator::BroadcastPartition { .. }
             | Operator::FlatMap(_)
             | Operator::Filter(_)
             | Operator::RichMap(_)

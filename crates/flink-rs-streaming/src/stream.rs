@@ -2048,6 +2048,25 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    /// Sends each record to every requested local subtask.
+    ///
+    /// Timestamps and control events pass through unchanged. Local subtasks run
+    /// serially and share immutable record values; this method does not start
+    /// worker threads or send records over a network.
+    ///
+    /// `parallelism` must be in `1..=MAX_KEY_GROUP_COUNT`.
+    pub fn broadcast_to(&self, parallelism: usize) -> Result<DataStream<T>, StreamBuildError> {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_broadcast::<T>(self.node_id, parallelism);
+        Ok(self.stream_for_node(node_id))
+    }
+
     fn register_sink(
         &self,
         open: SinkOpenFn,
