@@ -652,6 +652,15 @@ impl GraphBuilder {
         });
         id
     }
+
+    pub(crate) fn set_node_name(&mut self, node_id: StreamNodeId, name: String) {
+        let Some(node) = self.nodes.get_mut(node_id.index()) else {
+            return;
+        };
+        if node.descriptor.id == node_id {
+            node.descriptor.name = name;
+        }
+    }
 }
 #[cfg(test)]
 mod tests;

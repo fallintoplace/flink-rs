@@ -2797,6 +2797,63 @@ fn execution_plan_is_deterministic_and_describes_input_ports() {
 }
 
 #[test]
+fn operator_names_appear_in_plans_and_are_shared_by_stream_handles() {
+    let environment = ExecutionEnvironment::new();
+    let source = environment.from_collection([1, 2]).name("click input");
+    let mapped = source.map(|value| value + 1);
+    let mapped_alias = mapped.clone();
+    let mapped = mapped.name("normalize clicks");
+    assert_eq!(mapped_alias.node_id(), mapped.node_id());
+
+    let keyed = mapped.key_by(|value| value % 2).name("parity key");
+    let collected = keyed
+        .reduce(|left, right| left + right)
+        .name("sum by parity")
+        .collect();
+
+    let plan = environment.execution_plan().unwrap();
+    for name in [
+        "click input",
+        "normalize clicks",
+        "parity key",
+        "sum by parity",
+    ] {
+        assert!(
+            plan.graph().nodes().iter().any(|node| node.name() == name),
+            "execution plan should contain operator name {name}"
+        );
+        assert!(plan.to_string().contains(name));
+    }
+
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![2, 3]);
+}
+
+#[test]
+fn runtime_errors_use_the_configured_operator_name() {
+    let environment = ExecutionEnvironment::new();
+    let parsed = environment
+        .from_collection(["invalid"])
+        .try_map(|_| Err::<i32, _>("parse failed"))
+        .name("parse click record");
+    let node_id = parsed.node_id();
+    parsed.collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id: failed_node,
+            operator,
+            stage: OperatorStage::Process,
+            message,
+            ..
+        }) if failed_node == node_id
+            && operator == "parse click record"
+            && message == "parse failed"
+    ));
+}
+
+#[test]
 fn execution_without_a_sink_returns_a_validation_error() {
     let environment = ExecutionEnvironment::new();
     let _unused = environment.from_collection([1, 2, 3]);

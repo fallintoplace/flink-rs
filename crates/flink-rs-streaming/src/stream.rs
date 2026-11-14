@@ -1755,6 +1755,17 @@ where
         self.node_id
     }
 
+    /// Sets the display name for the operator that produces this stream.
+    ///
+    /// The name appears in execution plans and runtime errors. Cloned handles
+    /// point to the same graph node, so they all observe the updated name.
+    pub fn name(self, name: impl Into<String>) -> Self {
+        self.environment
+            .lock_graph()
+            .set_node_name(self.node_id, name.into());
+        self
+    }
+
     /// Creates a stream handle for values emitted with `output_tag`.
     ///
     /// If the operator does not emit that tag, the resulting stream contains
@@ -2687,6 +2698,12 @@ where
     /// Returns the graph node that applies the key selector.
     pub const fn node_id(&self) -> StreamNodeId {
         self.stream.node_id
+    }
+
+    /// Sets the display name for the operator that produces this keyed stream.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.stream = self.stream.name(name);
+        self
     }
 
     /// Adds a terminal sink that receives both the selected key and its value.
