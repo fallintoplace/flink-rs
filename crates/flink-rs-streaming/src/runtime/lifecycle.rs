@@ -122,20 +122,37 @@ pub(super) fn close_source(
 pub(super) fn open_incremental_sinks(
     sink_ids: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
+    operators: &mut IncrementalOperators,
 ) -> Result<Vec<StreamNodeId>, ExecutionError> {
     let mut opened = Vec::with_capacity(sink_ids.len());
     for sink_id in sink_ids {
         let node = nodes.get(sink_id).expect("validated sink node");
-        let Operator::Sink { open, .. } = &node.operator else {
-            unreachable!("validated sink node")
-        };
-        if let Err(error) = callback(node, OperatorStage::Open, None, || open()) {
-            return Err(combine_failures(
-                error,
-                close_incremental_sinks(&opened, nodes),
-            ));
+        match &node.operator {
+            Operator::Sink { open, .. } => {
+                if let Err(error) = callback(node, OperatorStage::Open, None, || open()) {
+                    return Err(combine_failures(
+                        error,
+                        close_incremental_sinks(&opened, nodes, operators),
+                    ));
+                }
+                opened.push(*sink_id);
+            }
+            Operator::ParallelSink(_) => {
+                opened.push(*sink_id);
+                let Some(sinks) = operators.sinks_mut(sink_id.index()) else {
+                    unreachable!("parallel sink instances were initialized")
+                };
+                while sinks.opened < sinks.instances.len() {
+                    if let Err(error) = sinks.open_next(node) {
+                        return Err(combine_failures(
+                            error,
+                            close_incremental_sinks(&opened, nodes, operators),
+                        ));
+                    }
+                }
+            }
+            _ => unreachable!("validated sink node"),
         }
-        opened.push(*sink_id);
     }
     Ok(opened)
 }
@@ -143,15 +160,24 @@ pub(super) fn open_incremental_sinks(
 pub(super) fn close_incremental_sinks(
     sink_ids: &[StreamNodeId],
     nodes: &HashMap<StreamNodeId, OperatorNode>,
+    operators: &mut IncrementalOperators,
 ) -> Vec<ExecutionError> {
     let mut errors = Vec::new();
     for sink_id in sink_ids {
         let node = nodes.get(sink_id).expect("validated sink node");
-        let Operator::Sink { close, .. } = &node.operator else {
-            unreachable!("validated sink node")
-        };
-        if let Err(error) = callback(node, OperatorStage::Close, None, || close()) {
-            errors.push(error);
+        match &node.operator {
+            Operator::Sink { close, .. } => {
+                if let Err(error) = callback(node, OperatorStage::Close, None, || close()) {
+                    errors.push(error);
+                }
+            }
+            Operator::ParallelSink(_) => {
+                let Some(sinks) = operators.sinks_mut(sink_id.index()) else {
+                    unreachable!("parallel sink instances were initialized")
+                };
+                errors.extend(sinks.close_opened(node));
+            }
+            _ => unreachable!("validated sink node"),
         }
     }
     errors

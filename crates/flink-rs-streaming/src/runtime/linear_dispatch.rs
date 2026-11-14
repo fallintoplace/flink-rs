@@ -39,8 +39,10 @@ pub(super) fn is_single_source_single_sink_chain(
         }
 
         if index + 1 == order.len() {
-            if !matches!(&node.operator, Operator::Sink { .. })
-                || child_counts.contains_key(node_id)
+            if !matches!(
+                &node.operator,
+                Operator::Sink { .. } | Operator::ParallelSink(_)
+            ) || child_counts.contains_key(node_id)
             {
                 return false;
             }
@@ -53,7 +55,10 @@ pub(super) fn is_single_source_single_sink_chain(
                         | Operator::PollingSource(_)
                         | Operator::RichBoundedSource(_)
                 ))
-            || matches!(&node.operator, Operator::Sink { .. })
+            || matches!(
+                &node.operator,
+                Operator::Sink { .. } | Operator::ParallelSink(_)
+            )
         {
             return false;
         }
@@ -320,6 +325,21 @@ pub(super) fn process_linear_incremental_output(
                     callback(node, OperatorStage::Process, Some(record_index), || {
                         invoke(record)
                     })?;
+                    record_index += 1;
+                }
+                OperatorOutput::default()
+            }
+            Operator::ParallelSink(_) => {
+                let mut record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&input.main))?;
+                let sinks = operators
+                    .sinks_mut(node_id.index())
+                    .expect("parallel sink instances were initialized");
+                for event in &input.main {
+                    let RuntimeEvent::Record(record) = event else {
+                        continue;
+                    };
+                    sinks.invoke(node, record, record_index)?;
                     record_index += 1;
                 }
                 OperatorOutput::default()

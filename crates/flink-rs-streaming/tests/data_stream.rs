@@ -9410,3 +9410,423 @@ fn rebalance_to_one_keeps_every_record_on_the_only_subtask() {
 
     assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }
+
+#[test]
+fn per_subtask_sink_receives_only_its_routed_records_and_timestamps() {
+    struct RecordingSubtaskSink {
+        subtask: usize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SinkFunction<i32> for RecordingSubtaskSink {
+        fn open(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("open:{}", self.subtask));
+            Ok(())
+        }
+
+        fn invoke(&self, value: &i32, timestamp: Option<i64>) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("record:{}:{value}:{timestamp:?}", self.subtask));
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("close:{}", self.subtask));
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    environment
+        .from_records(
+            (0_i32..5).map(|value| StreamRecord::with_timestamp(value, i64::from(value) * 10)),
+        )
+        .rebalance_to(3)
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| RecordingSubtaskSink {
+            subtask,
+            events: Arc::clone(&factory_events),
+        });
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open:0",
+            "open:1",
+            "open:2",
+            "record:0:0:Some(0)",
+            "record:1:1:Some(10)",
+            "record:2:2:Some(20)",
+            "record:0:3:Some(30)",
+            "record:1:4:Some(40)",
+            "close:2",
+            "close:1",
+            "close:0",
+        ]
+    );
+}
+
+#[test]
+fn per_subtask_sink_routes_union_records_through_general_dag_dispatch() {
+    type ReceivedRecord = (usize, (char, i32), Option<i64>);
+    type ReceivedRecords = Arc<Mutex<Vec<ReceivedRecord>>>;
+
+    struct RecordingSink {
+        subtask: usize,
+        received: ReceivedRecords,
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl SinkFunction<(char, i32)> for RecordingSink {
+        fn open(&self) -> Result<(), String> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn invoke(&self, value: &(char, i32), timestamp: Option<i64>) -> Result<(), String> {
+            self.received
+                .lock()
+                .unwrap()
+                .push((self.subtask, *value, timestamp));
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let factory_received = Arc::clone(&received);
+    let factory_opens = Arc::clone(&opens);
+    let factory_closes = Arc::clone(&closes);
+    let left = environment
+        .from_records([
+            StreamRecord::with_timestamp(('l', 0), 0),
+            StreamRecord::with_timestamp(('l', 1), 10),
+            StreamRecord::with_timestamp(('l', 2), 20),
+        ])
+        .rebalance_to(3)
+        .unwrap();
+    let right = environment
+        .from_records([
+            StreamRecord::with_timestamp(('r', 0), 30),
+            StreamRecord::with_timestamp(('r', 1), 40),
+            StreamRecord::with_timestamp(('r', 2), 50),
+        ])
+        .rebalance_to(3)
+        .unwrap();
+    left.union([right])
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| RecordingSink {
+            subtask,
+            received: Arc::clone(&factory_received),
+            opens: Arc::clone(&factory_opens),
+            closes: Arc::clone(&factory_closes),
+        });
+
+    environment.execute().unwrap();
+
+    let mut received = received.lock().unwrap().clone();
+    received.sort_unstable_by_key(|(_, value, _)| *value);
+    assert_eq!(
+        received,
+        vec![
+            (0, ('l', 0), Some(0)),
+            (1, ('l', 1), Some(10)),
+            (2, ('l', 2), Some(20)),
+            (0, ('r', 0), Some(30)),
+            (1, ('r', 1), Some(40)),
+            (2, ('r', 2), Some(50)),
+        ]
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    assert_eq!(closes.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn per_subtask_sink_creates_fresh_instances_for_each_execution() {
+    struct RecordingSink {
+        subtask: usize,
+        instance: usize,
+        received: Arc<Mutex<Vec<(usize, usize, i32)>>>,
+    }
+
+    impl SinkFunction<i32> for RecordingSink {
+        fn invoke(&self, value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.received
+                .lock()
+                .unwrap()
+                .push((self.subtask, self.instance, *value));
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let factory_received = Arc::clone(&received);
+    let instances_created = Arc::new(AtomicUsize::new(0));
+    let factory_instances_created = Arc::clone(&instances_created);
+    environment
+        .from_collection([7])
+        .rebalance_to(2)
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| RecordingSink {
+            subtask,
+            instance: factory_instances_created.fetch_add(1, Ordering::SeqCst),
+            received: Arc::clone(&factory_received),
+        });
+
+    environment.execute().unwrap();
+    environment.execute().unwrap();
+
+    assert_eq!(instances_created.load(Ordering::SeqCst), 4);
+    assert_eq!(*received.lock().unwrap(), vec![(0, 0, 7), (0, 2, 7)]);
+}
+
+#[test]
+fn per_subtask_sink_opens_and_closes_subtasks_without_records() {
+    struct LifecycleSink {
+        subtask: usize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SinkFunction<i32> for LifecycleSink {
+        fn open(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("open:{}", self.subtask));
+            Ok(())
+        }
+
+        fn invoke(&self, value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("record:{}:{value}", self.subtask));
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("close:{}", self.subtask));
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    environment
+        .from_collection([7])
+        .rebalance_to(4)
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| LifecycleSink {
+            subtask,
+            events: Arc::clone(&factory_events),
+        });
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open:0",
+            "open:1",
+            "open:2",
+            "open:3",
+            "record:0:7",
+            "close:3",
+            "close:2",
+            "close:1",
+            "close:0",
+        ]
+    );
+}
+
+#[test]
+fn per_subtask_sink_closes_earlier_instances_when_open_fails() {
+    struct OpenFailureSink {
+        subtask: usize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SinkFunction<i32> for OpenFailureSink {
+        fn open(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("open:{}", self.subtask));
+            if self.subtask == 1 {
+                Err("subtask one cannot open".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("record:{}", self.subtask));
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("close:{}", self.subtask));
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let sink_node = environment
+        .from_collection([1])
+        .rebalance_to(3)
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| OpenFailureSink {
+            subtask,
+            events: Arc::clone(&factory_events),
+        })
+        .node_id();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Open,
+            message,
+            ..
+        }) if node_id == sink_node && message == "subtask one cannot open"
+    ));
+    assert_eq!(*events.lock().unwrap(), vec!["open:0", "open:1", "close:0"]);
+}
+
+#[test]
+fn per_subtask_sink_closes_every_open_instance_after_invoke_failure() {
+    struct InvokeFailureSink {
+        subtask: usize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SinkFunction<i32> for InvokeFailureSink {
+        fn open(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("open:{}", self.subtask));
+            Ok(())
+        }
+
+        fn invoke(&self, value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("record:{}:{value}", self.subtask));
+            if *value == 6 {
+                Err("record six failed".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn close(&self) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("close:{}", self.subtask));
+            Ok(())
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    let sink_node = environment
+        .from_collection([5, 6, 7])
+        .rebalance_to(2)
+        .unwrap()
+        .sink_function_per_subtask(move |subtask| InvokeFailureSink {
+            subtask,
+            events: Arc::clone(&factory_events),
+        })
+        .node_id();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            node_id,
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if node_id == sink_node && message == "record six failed"
+    ));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "open:0",
+            "open:1",
+            "record:0:5",
+            "record:1:6",
+            "close:1",
+            "close:0",
+        ]
+    );
+}
+
+#[test]
+fn per_subtask_sink_reports_all_close_failures() {
+    struct CloseFailureSink(usize);
+
+    impl SinkFunction<i32> for CloseFailureSink {
+        fn invoke(&self, _value: &i32, _timestamp: Option<i64>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), String> {
+            Err(format!("subtask {} cannot close", self.0))
+        }
+    }
+
+    let environment = ExecutionEnvironment::new();
+    environment
+        .from_collection([1])
+        .rebalance_to(2)
+        .unwrap()
+        .sink_function_per_subtask(CloseFailureSink);
+
+    let error = environment.execute().unwrap_err();
+
+    assert!(matches!(
+        error,
+        ExecutionError::MultipleFailures { ref primary, ref additional }
+            if primary.to_string().contains("subtask 0 cannot close")
+                && additional.len() == 1
+                && additional[0].to_string().contains("subtask 1 cannot close")
+    ));
+}

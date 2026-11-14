@@ -7,6 +7,7 @@ pub(super) fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport,
     let ExecutableGraph { plan, nodes } = graph;
     let mut outputs = HashMap::<StreamNodeId, OperatorOutput>::with_capacity(nodes.len());
     let mut metrics = Vec::with_capacity(plan.topological_order().len());
+    let parallelism_by_node = subtask_parallelism(plan.topological_order(), &nodes);
 
     for node_id in plan.topological_order() {
         let node = nodes
@@ -24,7 +25,8 @@ pub(super) fn execute_bounded(graph: ExecutableGraph) -> Result<ExecutionReport,
             .collect::<Result<Vec<_>, _>>()?;
         let records_in = bounded_records_in(node, &input_outputs)?;
 
-        let output = dispatch_bounded_operator(node, &input_outputs)?;
+        let parallelism = parallelism_by_node.get(node_id).copied().unwrap_or(1);
+        let output = dispatch_bounded_operator(node, &input_outputs, parallelism)?;
 
         metrics.push(NodeMetrics {
             node_id: *node_id,

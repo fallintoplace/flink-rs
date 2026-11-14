@@ -139,3 +139,30 @@ pub(super) fn run_incremental_batch(
         .collect();
     with_cleanup_failures(execution, close_errors)
 }
+
+pub(super) fn run_parallel_sink_batch(
+    node: &OperatorNode,
+    events: &[RuntimeEvent],
+    parallelism: usize,
+    factory: &crate::graph::SinkFactoryFn,
+) -> Result<(), ExecutionError> {
+    let mut sinks = ParallelSinkInstances::new(node, parallelism, factory)?;
+    for _ in 0..parallelism {
+        if let Err(error) = sinks.open_next(node) {
+            return Err(combine_failures(error, sinks.close_opened(node)));
+        }
+    }
+
+    let execution = (|| {
+        let mut record_index = 0;
+        for event in events {
+            let RuntimeEvent::Record(record) = event else {
+                continue;
+            };
+            sinks.invoke(node, record, record_index)?;
+            record_index += 1;
+        }
+        Ok(())
+    })();
+    with_cleanup_failures(execution, sinks.close_opened(node))
+}

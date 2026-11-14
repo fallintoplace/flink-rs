@@ -126,6 +126,21 @@ pub(super) fn process_incremental_output(
                 }
                 OperatorOutput::default()
             }
+            Operator::ParallelSink(_) => {
+                let mut record_index =
+                    add_incremental_records_in(counters, *node_id, record_count(&events))?;
+                let sinks = operators
+                    .sinks_mut(node_id.index())
+                    .expect("parallel sink instances were initialized");
+                for event in &events {
+                    let RuntimeEvent::Record(record) = event else {
+                        continue;
+                    };
+                    sinks.invoke(node, record, record_index)?;
+                    record_index += 1;
+                }
+                OperatorOutput::default()
+            }
             Operator::PollingSource(_)
             | Operator::RichBoundedSource(_)
             | Operator::Source(_)

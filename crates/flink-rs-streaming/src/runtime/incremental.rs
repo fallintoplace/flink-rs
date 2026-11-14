@@ -33,7 +33,11 @@ pub(super) fn execute_incremental_graph_with_dispatch(
         .iter()
         .filter_map(|node_id| {
             let node = graph.nodes.get(node_id).expect("validated graph node");
-            matches!(node.operator, Operator::Sink { .. }).then_some(*node_id)
+            matches!(
+                node.operator,
+                Operator::Sink { .. } | Operator::ParallelSink(_)
+            )
+            .then_some(*node_id)
         })
         .collect::<Vec<_>>();
     let mut sources = Vec::new();
@@ -76,6 +80,11 @@ pub(super) fn execute_incremental_graph_with_dispatch(
                     node_id.index(),
                     RoundRobinPartitionState::new(input_parallelism, *parallelism),
                 );
+            }
+            if let Operator::ParallelSink(factory) = &node.operator {
+                let parallelism = subtasks_by_node.get(node_id).copied().unwrap_or(1);
+                let sinks = ParallelSinkInstances::new(node, parallelism, factory)?;
+                operators.insert_sinks(node_id.index(), sinks);
             }
             let factory = match &node.operator {
                 Operator::Reduce(factory)
@@ -123,7 +132,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
             ));
         }
     };
-    let opened_sinks = match open_incremental_sinks(&sink_ids, &graph.nodes) {
+    let opened_sinks = match open_incremental_sinks(&sink_ids, &graph.nodes, &mut operators) {
         Ok(opened_sinks) => opened_sinks,
         Err(error) => {
             let error = combine_failures(
@@ -309,7 +318,7 @@ pub(super) fn execute_incremental_graph_with_dispatch(
 
     let execution = with_cleanup_failures(
         execution,
-        close_incremental_sinks(&opened_sinks, &graph.nodes),
+        close_incremental_sinks(&opened_sinks, &graph.nodes, &mut operators),
     );
     let execution = with_cleanup_failures(
         execution,
