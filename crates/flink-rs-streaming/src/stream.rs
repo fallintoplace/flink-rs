@@ -1321,6 +1321,7 @@ mod window_timer_tests {
         }
         WindowAccumulator {
             value: Some(Arc::new(1)),
+            subtask: 0,
             insertion_order,
             trigger_state,
         }
@@ -1784,7 +1785,7 @@ where
     {
         let map: MapFn = Arc::new(move |record| {
             let input = typed_value::<T>(record)?;
-            Ok(Arc::new(mapper(input)) as SharedValue)
+            Ok(record.with_value(Arc::new(mapper(input)) as SharedValue))
         });
         self.add_map(map)
     }
@@ -1800,7 +1801,7 @@ where
         let map: MapFn = Arc::new(move |record| {
             let input = typed_value::<T>(record)?;
             mapper(input)
-                .map(|value| Arc::new(value) as SharedValue)
+                .map(|value| record.with_value(Arc::new(value) as SharedValue))
                 .map_err(|error| error.to_string())
         });
         self.add_map(map)
@@ -1982,12 +1983,12 @@ where
         let key_selector: MapFn = Arc::new(move |record| {
             let value = typed_arc::<T>(record)?;
             let key = selector(value.as_ref()).map_err(|error| error.to_string())?;
-            Ok(Arc::new(KeyedValue {
+            Ok(record.with_value(Arc::new(KeyedValue {
                 key,
                 value,
                 key_group: None,
-                subtask: 0,
-            }) as SharedValue)
+                subtask: record.subtask,
+            }) as SharedValue))
         });
         let node_id = self
             .environment
@@ -2176,6 +2177,12 @@ where
         self.stream_for_node(node_id)
     }
 
+    pub(crate) fn output_parallelism(&self) -> usize {
+        self.environment
+            .lock_graph()
+            .output_parallelism(self.node_id)
+    }
+
     fn map_shared<U, F>(&self, mapper: F) -> DataStream<U>
     where
         U: Send + Sync + 'static,
@@ -2183,7 +2190,7 @@ where
     {
         let map: MapFn = Arc::new(move |record| {
             let input = typed_value::<T>(record)?;
-            Ok(mapper(input) as SharedValue)
+            Ok(record.with_value(mapper(input) as SharedValue))
         });
         self.add_map(map)
     }
@@ -2262,7 +2269,11 @@ where
                     message,
                 })?;
                 self.record_index += 1;
-                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+                RuntimeEvent::Record(RuntimeRecord::with_subtask(
+                    Arc::new(value),
+                    record.timestamp,
+                    record.subtask,
+                ))
             }
             event => event.clone(),
         };
@@ -2321,7 +2332,11 @@ where
                 values
                     .into_iter()
                     .map(|value| {
-                        RuntimeEvent::Record(RuntimeRecord::new(Arc::new(value), record.timestamp))
+                        RuntimeEvent::Record(RuntimeRecord::with_subtask(
+                            Arc::new(value),
+                            record.timestamp,
+                            record.subtask,
+                        ))
                     })
                     .collect()
             }
@@ -2530,9 +2545,10 @@ where
                     }
                 };
                 self.record_index += 1;
-                vec![RuntimeEvent::Record(RuntimeRecord::new(
+                vec![RuntimeEvent::Record(RuntimeRecord::with_subtask(
                     aggregate,
                     record.timestamp,
+                    keyed.subtask,
                 ))]
             }
             event => vec![event.clone()],
@@ -2724,12 +2740,16 @@ where
             let keyed = typed_value::<KeyedValue<K, T>>(record)?;
             let hash = key_hash(&keyed.key);
             let assignment = partitioning.assignment_for_hash(hash);
-            Ok(Arc::new(KeyedValue {
-                key: keyed.key.clone(),
-                value: Arc::clone(&keyed.value),
-                key_group: Some(assignment.key_group()),
-                subtask: assignment.subtask(),
-            }) as SharedValue)
+            Ok(RuntimeRecord::with_subtask(
+                Arc::new(KeyedValue {
+                    key: keyed.key.clone(),
+                    value: Arc::clone(&keyed.value),
+                    key_group: Some(assignment.key_group()),
+                    subtask: assignment.subtask(),
+                }) as SharedValue,
+                record.timestamp,
+                assignment.subtask(),
+            ))
         });
         let node_id = self
             .stream
@@ -2809,9 +2829,10 @@ where
                                     aggregate
                                 }
                             };
-                            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                            output.push(RuntimeEvent::Record(RuntimeRecord::with_subtask(
                                 aggregate,
                                 record.timestamp,
+                                keyed.subtask,
                             )));
                             record_index += 1;
                         }
@@ -2982,9 +3003,10 @@ where
                                     }
                                 }
                             };
-                            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+                            output.push(RuntimeEvent::Record(RuntimeRecord::with_subtask(
                                 value,
                                 record.timestamp,
+                                keyed.subtask,
                             )));
                             record_index += 1;
                         }
@@ -4065,6 +4087,7 @@ pub struct WindowedStream<K, T, A, W: Window = TimeWindow> {
 
 struct WindowAccumulator<A> {
     value: Option<A>,
+    subtask: usize,
     insertion_order: usize,
     trigger_state: WindowTriggerState,
 }
@@ -4284,12 +4307,13 @@ where
 {
     if result.should_fire() {
         if let Some(value) = &accumulator.value {
-            output.push(RuntimeEvent::Record(RuntimeRecord::new(
+            output.push(RuntimeEvent::Record(RuntimeRecord::with_subtask(
                 operation.get_result(value).map_err(|message| BatchError {
                     record_index,
                     message,
                 })? as SharedValue,
                 Some(window.max_timestamp()),
+                accumulator.subtask,
             )));
         }
     }

@@ -21,11 +21,24 @@ pub(crate) type SharedValue = Arc<dyn Any + Send + Sync>;
 pub(crate) struct RuntimeRecord {
     pub(crate) value: SharedValue,
     pub(crate) timestamp: Option<i64>,
+    pub(crate) subtask: usize,
 }
 
 impl RuntimeRecord {
     pub(crate) fn new(value: SharedValue, timestamp: Option<i64>) -> Self {
-        Self { value, timestamp }
+        Self::with_subtask(value, timestamp, 0)
+    }
+
+    pub(crate) fn with_subtask(value: SharedValue, timestamp: Option<i64>, subtask: usize) -> Self {
+        Self {
+            value,
+            timestamp,
+            subtask,
+        }
+    }
+
+    pub(crate) fn with_value(&self, value: SharedValue) -> Self {
+        Self::with_subtask(value, self.timestamp, self.subtask)
     }
 }
 
@@ -79,7 +92,7 @@ pub(crate) trait RuntimeRichBoundedSource: Send {
     fn close(&mut self) -> Result<(), String>;
 }
 
-pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<SharedValue, String> + Send + Sync>;
+pub(crate) type MapFn = Arc<dyn Fn(&RuntimeRecord) -> Result<RuntimeRecord, String> + Send + Sync>;
 pub(crate) type FlatMapFn =
     Arc<dyn Fn(&RuntimeRecord) -> Result<Vec<SharedValue>, String> + Send + Sync>;
 pub(crate) type FilterFn = Arc<dyn Fn(&RuntimeRecord) -> Result<bool, String> + Send + Sync>;
@@ -613,6 +626,7 @@ pub(crate) struct ExecutableGraph {
 
 pub(crate) struct GraphBuilder {
     nodes: Vec<OperatorNode>,
+    output_parallelism: Vec<usize>,
     side_output_types: HashMap<(StreamNodeId, String), (TypeId, &'static str)>,
 }
 
@@ -620,6 +634,7 @@ impl GraphBuilder {
     pub(crate) fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            output_parallelism: Vec::new(),
             side_output_types: HashMap::new(),
         }
     }
@@ -635,6 +650,13 @@ impl GraphBuilder {
 
     fn add_node(&mut self, spec: NodeSpec) -> StreamNodeId {
         let id = StreamNodeId(self.nodes.len());
+        let parallelism = spec
+            .parents
+            .iter()
+            .filter_map(|parent| self.output_parallelism.get(parent.index()))
+            .copied()
+            .max()
+            .unwrap_or(1);
         let descriptor = StreamNode {
             id,
             name: spec.name,
@@ -650,7 +672,21 @@ impl GraphBuilder {
             output_type_id: spec.output_type_id,
             operator: spec.operator,
         });
+        self.output_parallelism.push(parallelism);
         id
+    }
+
+    pub(crate) fn output_parallelism(&self, node_id: StreamNodeId) -> usize {
+        self.output_parallelism
+            .get(node_id.index())
+            .copied()
+            .unwrap_or(1)
+    }
+
+    pub(crate) fn set_output_parallelism(&mut self, node_id: StreamNodeId, parallelism: usize) {
+        if let Some(output_parallelism) = self.output_parallelism.get_mut(node_id.index()) {
+            *output_parallelism = parallelism;
+        }
     }
 }
 #[cfg(test)]

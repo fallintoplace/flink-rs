@@ -100,39 +100,48 @@ impl GraphBuilder {
     pub(crate) fn add_task_edge_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
+        output_parallelism: usize,
         map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<I, O>(
+        let node_id = self.add_typed_unary::<I, O>(
             parent,
             "TaskEdgeMap",
             StreamNodeKind::Map,
             Operator::RichMap(map),
-        )
+        );
+        self.set_output_parallelism(node_id, output_parallelism);
+        node_id
     }
 
     pub(crate) fn add_task_edge_flat_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,
+        output_parallelism: usize,
         flat_map: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<I, O>(
+        let node_id = self.add_typed_unary::<I, O>(
             parent,
             "TaskEdgeFlatMap",
             StreamNodeKind::FlatMap,
             Operator::RichFlatMap(flat_map),
-        )
+        );
+        self.set_output_parallelism(node_id, output_parallelism);
+        node_id
     }
 
     pub(crate) fn add_task_edge_filter<T: 'static>(
         &mut self,
         parent: StreamNodeId,
+        output_parallelism: usize,
         filter: IncrementalFactoryFn,
     ) -> StreamNodeId {
-        self.add_typed_unary::<T, T>(
+        let node_id = self.add_typed_unary::<T, T>(
             parent,
             "TaskEdgeFilter",
             StreamNodeKind::Filter,
             Operator::RichFilter(filter),
-        )
+        );
+        self.set_output_parallelism(node_id, output_parallelism);
+        node_id
     }
 }

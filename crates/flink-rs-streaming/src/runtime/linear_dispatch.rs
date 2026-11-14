@@ -154,7 +154,7 @@ pub(super) fn process_linear_single_event(
                         let value = callback(node, OperatorStage::Process, record_index, || {
                             mapper(&record)
                         })?;
-                        RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
+                        RuntimeEvent::Record(value)
                     }
                     event => event,
                 };

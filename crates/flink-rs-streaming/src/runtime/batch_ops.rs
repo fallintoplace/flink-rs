@@ -39,10 +39,7 @@ pub(super) fn run_map(
                 let value = callback(node, OperatorStage::Process, Some(record_index), || {
                     mapper(record)
                 })?;
-                output.push(RuntimeEvent::Record(RuntimeRecord::new(
-                    value,
-                    record.timestamp,
-                )));
+                output.push(RuntimeEvent::Record(value));
                 record_index += 1;
             }
             event => output.push(event.clone()),
@@ -65,7 +62,11 @@ pub(super) fn run_flat_map(
                     mapper(record)
                 })?;
                 output.extend(values.into_iter().map(|value| {
-                    RuntimeEvent::Record(RuntimeRecord::new(value, record.timestamp))
+                    RuntimeEvent::Record(RuntimeRecord::with_subtask(
+                        value,
+                        record.timestamp,
+                        record.subtask,
+                    ))
                 }));
                 record_index += 1;
             }

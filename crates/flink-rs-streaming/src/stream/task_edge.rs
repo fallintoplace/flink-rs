@@ -347,7 +347,11 @@ where
             .stream
             .environment
             .lock_graph()
-            .add_task_edge_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, map);
+            .add_task_edge_map::<KeyedValue<K, T>, U>(
+                partitioned.stream.node_id,
+                partitioning.parallelism(),
+                map,
+            );
         Ok(partitioned.stream.stream_for_node(node_id))
     }
 
@@ -392,7 +396,11 @@ where
             .stream
             .environment
             .lock_graph()
-            .add_task_edge_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, map);
+            .add_task_edge_map::<KeyedValue<K, T>, U>(
+                partitioned.stream.node_id,
+                partitioning.parallelism(),
+                map,
+            );
         Ok(partitioned.stream.stream_for_node(node_id))
     }
 
@@ -437,7 +445,11 @@ where
             .stream
             .environment
             .lock_graph()
-            .add_task_edge_flat_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, flat_map);
+            .add_task_edge_flat_map::<KeyedValue<K, T>, U>(
+                partitioned.stream.node_id,
+                partitioning.parallelism(),
+                flat_map,
+            );
         Ok(partitioned.stream.stream_for_node(node_id))
     }
 
@@ -487,7 +499,11 @@ where
             .stream
             .environment
             .lock_graph()
-            .add_task_edge_flat_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, flat_map);
+            .add_task_edge_flat_map::<KeyedValue<K, T>, U>(
+                partitioned.stream.node_id,
+                partitioning.parallelism(),
+                flat_map,
+            );
         Ok(partitioned.stream.stream_for_node(node_id))
     }
 
@@ -761,6 +777,7 @@ where
             .lock_graph()
             .add_task_edge_map::<KeyedValue<K, T>, KeyedValue<K, T>>(
                 partitioned.stream.node_id,
+                parallelism,
                 transform,
             );
         Ok(Self {
@@ -942,7 +959,11 @@ where
             .stream
             .environment
             .lock_graph()
-            .add_task_edge_filter::<KeyedValue<K, T>>(partitioned.stream.node_id, filter);
+            .add_task_edge_filter::<KeyedValue<K, T>>(
+                partitioned.stream.node_id,
+                partitioning.parallelism(),
+                filter,
+            );
         Ok(partitioned
             .stream
             .stream_for_node(node_id)
@@ -1025,7 +1046,7 @@ struct KeyedTaskEdgeRuntime<K, T, KS, VS> {
     buffer_capacity: usize,
     key_serializer: Arc<KS>,
     value_serializer: Arc<VS>,
-    sender: Option<KeyedTaskEdgeSender<K, T, KS, VS>>,
+    senders: Vec<KeyedTaskEdgeSender<K, T, KS, VS>>,
     receivers: Vec<KeyedTaskEdgeReceiver<K, T, KS, VS>>,
     record_index: usize,
     finished: bool,
@@ -1050,7 +1071,7 @@ where
             buffer_capacity,
             key_serializer,
             value_serializer,
-            sender: None,
+            senders: Vec::new(),
             receivers: Vec::new(),
             record_index: 0,
             finished: false,
@@ -1061,7 +1082,7 @@ where
     fn open(&mut self) -> Result<(), String> {
         let partitioning = self.partitioning;
         let edge = TaskEdge::new(
-            1,
+            partitioning.parallelism(),
             partitioning.parallelism(),
             self.buffer_capacity,
             KeyedValueSerializer {
@@ -1069,28 +1090,33 @@ where
                 value_serializer: Arc::clone(&self.value_serializer),
                 _types: PhantomData,
             },
-            move |_, keyed: &KeyedValue<K, T>, target_parallelism| {
+            move |source_subtask, keyed: &KeyedValue<K, T>, target_parallelism| {
                 let key_group = keyed
                     .key_group
                     .ok_or_else(|| "keyed task-edge record has no key group".to_owned())?;
                 let owner = partitioning
                     .subtask_for_key_group(key_group)
                     .map_err(|error| error.to_string())?;
-                if target_parallelism != partitioning.parallelism() || keyed.subtask != owner {
+                if target_parallelism != partitioning.parallelism()
+                    || source_subtask != keyed.subtask
+                    || keyed.subtask != owner
+                {
                     return Err(format!(
-                        "key group {key_group} is assigned to subtask {owner}, not {}",
-                        keyed.subtask
+                        "key group {key_group} is assigned to subtask {owner}, not {} from source {}",
+                        keyed.subtask, source_subtask
                     ));
                 }
                 Ok(TaskEdgeRoute::single(owner).with_key_group(key_group))
             },
         )
         .map_err(|error| error.to_string())?;
-        let (mut senders, receivers) = edge.into_parts();
-        self.sender = senders.pop();
-        if self.sender.is_none() || receivers.len() != partitioning.parallelism() {
+        let (senders, receivers) = edge.into_parts();
+        if senders.len() != partitioning.parallelism()
+            || receivers.len() != partitioning.parallelism()
+        {
             return Err("task-edge created an invalid local topology".to_owned());
         }
+        self.senders = senders;
         self.receivers = receivers;
         Ok(())
     }
@@ -1112,13 +1138,28 @@ where
             })?;
         let target_subtask = keyed.subtask;
         let expected_key_group = keyed.key_group;
+        if record.subtask != target_subtask {
+            return Err(batch_error(
+                Some(index),
+                "keyed record subtask does not match its runtime subtask",
+            ));
+        }
         let stream_record = match record.timestamp {
             Some(timestamp) => StreamRecord::with_timestamp(clone_keyed_value(keyed), timestamp),
             None => StreamRecord::new(clone_keyed_value(keyed)),
         };
-        self.sender
-            .as_mut()
-            .ok_or_else(|| batch_error(Some(index), "keyed task-edge operator is not open"))?
+        let source_parallelism = self.partitioning.parallelism();
+        self.senders
+            .get_mut(record.subtask)
+            .ok_or_else(|| {
+                batch_error(
+                    Some(index),
+                    format!(
+                        "source subtask {} is outside task-edge parallelism {}",
+                        record.subtask, source_parallelism
+                    ),
+                )
+            })?
             .send(&StreamElement::Record(stream_record))
             .map_err(|error| batch_error(Some(index), format!("task-edge send failed: {error}")))?;
 
@@ -1131,6 +1172,7 @@ where
                 batch_error(Some(index), format!("task-edge receive failed: {error}"))
             })?
             .ok_or_else(|| batch_error(Some(index), "task-edge ended before a routed record"))?;
+        let received_source = received.source_subtask();
         let received_target = received.target_subtask();
         let received_key_group = received.key_group();
         let decoded = match received.into_element() {
@@ -1142,7 +1184,10 @@ where
                 ));
             }
         };
-        if received_target != target_subtask || received_key_group != expected_key_group {
+        if received_source != record.subtask
+            || received_target != target_subtask
+            || received_key_group != expected_key_group
+        {
             return Err(batch_error(
                 Some(index),
                 "task-edge returned mismatched keyed routing metadata",
@@ -1175,8 +1220,8 @@ where
                 format!("task-edge {function_name} received an unsupported runtime event"),
             )
         })?;
-        self.sender
-            .as_mut()
+        self.senders
+            .first_mut()
             .ok_or_else(|| batch_error(None, "keyed task-edge operator is not open"))?
             .send(&element)
             .map_err(|error| {
@@ -1191,6 +1236,7 @@ where
                 })?
                 .ok_or_else(|| batch_error(None, "task-edge ended before a control event"))?;
             if received.target_subtask() != target_subtask
+                || received.source_subtask() != 0
                 || received.key_group().is_some()
                 || !same_control_event(event, received.element())
             {
@@ -1208,11 +1254,14 @@ where
         if self.finished {
             return Ok(empty_output());
         }
-        self.sender
-            .as_mut()
-            .ok_or_else(|| batch_error(None, "keyed task-edge operator is not open"))?
-            .finish()
-            .map_err(|error| batch_error(None, format!("task-edge finish failed: {error}")))?;
+        if self.senders.len() != self.partitioning.parallelism() {
+            return Err(batch_error(None, "keyed task-edge operator is not open"));
+        }
+        for sender in &mut self.senders {
+            sender
+                .finish()
+                .map_err(|error| batch_error(None, format!("task-edge finish failed: {error}")))?;
+        }
 
         for receiver in &mut self.receivers {
             match receiver
@@ -1378,9 +1427,9 @@ where
             }
         };
         self.task_edge.record_succeeded();
-        Ok(output(vec![RuntimeEvent::Record(RuntimeRecord::new(
-            value, timestamp,
-        ))]))
+        Ok(output(vec![RuntimeEvent::Record(
+            RuntimeRecord::with_subtask(value, timestamp, target_subtask),
+        )]))
     }
 }
 
@@ -1425,9 +1474,9 @@ where
             }
         };
         self.task_edge.record_succeeded();
-        Ok(output(vec![RuntimeEvent::Record(RuntimeRecord::new(
-            aggregate, timestamp,
-        ))]))
+        Ok(output(vec![RuntimeEvent::Record(
+            RuntimeRecord::with_subtask(aggregate, timestamp, target_subtask),
+        )]))
     }
 
     fn process_control_event(
@@ -1532,7 +1581,13 @@ where
         Ok(output(
             transformed
                 .into_iter()
-                .map(|value| RuntimeEvent::Record(RuntimeRecord::new(value, timestamp)))
+                .map(|value| {
+                    RuntimeEvent::Record(RuntimeRecord::with_subtask(
+                        value,
+                        timestamp,
+                        target_subtask,
+                    ))
+                })
                 .collect(),
         ))
     }
