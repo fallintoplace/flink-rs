@@ -37,5 +37,6 @@ pub use stream::{
 pub use task_edge::{
     ReceivedTaskEvent, TaskEdge, TaskEdgeConfigurationError, TaskEdgeFrameError, TaskEdgeParts,
     TaskEdgeReceiveError, TaskEdgeReceiver, TaskEdgeRoute, TaskEdgeSendError, TaskEdgeSender,
-    TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver, TcpTaskEdgeSender,
+    TcpTaskEdgeConsumer, TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver,
+    TcpTaskEdgeSender,
 };

@@ -4,9 +4,13 @@
 //! The connection wraps the flink-rs task-edge event format; it is not wire
 //! compatible with Apache Flink's Java network protocol.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use flink_rs_core::{
     StreamElement, StreamElementSerializationError, StreamElementSerializer, ValueSerializer,
@@ -61,6 +65,18 @@ pub enum TcpTaskEdgeError {
         /// The source subtask sent by the peer.
         actual: usize,
     },
+    /// A source subtask ID is outside the consumer's configured parallelism.
+    InvalidSourceSubtask {
+        /// The source subtask sent by the peer.
+        source_subtask: usize,
+        /// The configured source parallelism.
+        source_parallelism: usize,
+    },
+    /// More than one connection claimed the same source subtask ID.
+    DuplicateSourceSubtask {
+        /// The duplicated source subtask ID.
+        source_subtask: usize,
+    },
     /// A subtask identifier does not fit the current platform's address size.
     SubtaskIdOverflow {
         /// The handshake field that could not be represented.
@@ -88,6 +104,20 @@ pub enum TcpTaskEdgeError {
         operation: &'static str,
         /// The underlying connection error.
         error: Box<TcpTaskEdgeError>,
+    },
+    /// A TCP consumer synchronization lock was poisoned.
+    SharedStatePoisoned,
+    /// A bounded TCP consumer queue could not grow to hold a received event.
+    QueueAllocationFailed {
+        /// The source subtask whose queue could not grow.
+        source_subtask: usize,
+    },
+    /// A TCP consumer reader panicked while processing a source connection.
+    ReaderPanicked {
+        /// The source subtask associated with the reader.
+        source_subtask: usize,
+        /// The panic payload, when it was a string.
+        message: String,
     },
     /// A socket operation failed.
     Io {
@@ -139,6 +169,17 @@ impl fmt::Display for TcpTaskEdgeError {
                 formatter,
                 "TCP task-edge source is {actual}, expected subtask {expected}"
             ),
+            Self::InvalidSourceSubtask {
+                source_subtask,
+                source_parallelism,
+            } => write!(
+                formatter,
+                "TCP task-edge source subtask {source_subtask} is outside 0..{source_parallelism}"
+            ),
+            Self::DuplicateSourceSubtask { source_subtask } => write!(
+                formatter,
+                "TCP task-edge source subtask {source_subtask} connected more than once"
+            ),
             Self::SubtaskIdOverflow { field } => {
                 write!(
                     formatter,
@@ -167,6 +208,20 @@ impl fmt::Display for TcpTaskEdgeError {
             } => write!(
                 formatter,
                 "TCP task-edge {operation} failed for target subtask {target_subtask}: {error}"
+            ),
+            Self::SharedStatePoisoned => {
+                formatter.write_str("TCP task-edge consumer state was poisoned")
+            }
+            Self::QueueAllocationFailed { source_subtask } => write!(
+                formatter,
+                "could not grow the TCP task-edge queue for source subtask {source_subtask}"
+            ),
+            Self::ReaderPanicked {
+                source_subtask,
+                message,
+            } => write!(
+                formatter,
+                "TCP task-edge reader for source subtask {source_subtask} panicked: {message}"
             ),
             Self::Io {
                 operation,
@@ -495,36 +550,13 @@ where
         serializer: S,
         max_frame_size: usize,
     ) -> Result<Self, TcpTaskEdgeError> {
-        validate_frame_limit(max_frame_size)?;
-        let (mut stream, _) = listener
-            .accept()
-            .map_err(|error| io_error("accept connection", error))?;
-        stream
-            .set_nodelay(true)
-            .map_err(|error| io_error("set TCP_NODELAY", error))?;
-        let (source_subtask, actual_target) = read_handshake(&mut stream)?;
-        if source_subtask != expected_source_subtask {
-            return Err(TcpTaskEdgeError::SourceSubtaskMismatch {
-                expected: expected_source_subtask,
-                actual: source_subtask,
-            });
-        }
-        if actual_target != target_subtask {
-            return Err(TcpTaskEdgeError::TargetSubtaskMismatch {
-                expected: target_subtask,
-                actual: actual_target,
-            });
-        }
-
-        Ok(Self {
-            stream,
-            source_subtask,
+        accept_tcp_receiver::<T, S>(
+            listener,
+            Some(expected_source_subtask),
             target_subtask,
-            serializer: StreamElementSerializer::new(serializer),
+            serializer,
             max_frame_size,
-            finished: false,
-            terminal_error: None,
-        })
+        )
     }
 
     /// Returns the source subtask represented by the accepted connection.
@@ -596,6 +628,414 @@ where
             }
         }
     }
+}
+
+fn accept_tcp_receiver<T, S>(
+    listener: &TcpListener,
+    expected_source_subtask: Option<usize>,
+    target_subtask: usize,
+    serializer: S,
+    max_frame_size: usize,
+) -> Result<TcpTaskEdgeReceiver<T, S>, TcpTaskEdgeError>
+where
+    S: ValueSerializer<T>,
+{
+    validate_frame_limit(max_frame_size)?;
+    let (mut stream, _) = listener
+        .accept()
+        .map_err(|error| io_error("accept connection", error))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| io_error("set TCP_NODELAY", error))?;
+    let (source_subtask, actual_target) = read_handshake(&mut stream)?;
+    if let Some(expected_source_subtask) = expected_source_subtask {
+        if source_subtask != expected_source_subtask {
+            return Err(TcpTaskEdgeError::SourceSubtaskMismatch {
+                expected: expected_source_subtask,
+                actual: source_subtask,
+            });
+        }
+    }
+    if actual_target != target_subtask {
+        return Err(TcpTaskEdgeError::TargetSubtaskMismatch {
+            expected: target_subtask,
+            actual: actual_target,
+        });
+    }
+
+    Ok(TcpTaskEdgeReceiver {
+        stream,
+        source_subtask,
+        target_subtask,
+        serializer: StreamElementSerializer::new(serializer),
+        max_frame_size,
+        finished: false,
+        terminal_error: None,
+    })
+}
+
+/// Receives a bounded fan-in of TCP task-edge event streams.
+///
+/// The consumer accepts one connection for each configured source subtask,
+/// then reads each source on a dedicated worker. Events from one source stay
+/// in FIFO order. When multiple sources have data ready, `recv` services them
+/// in round-robin order. Each source queue holds at most `buffer_capacity`
+/// decoded events; a full queue pauses its reader and applies TCP backpressure.
+pub struct TcpTaskEdgeConsumer<T> {
+    target_subtask: usize,
+    source_parallelism: usize,
+    shared: Arc<TcpTaskEdgeConsumerShared<T>>,
+    shutdown_streams: Vec<TcpStream>,
+    workers: Vec<JoinHandle<()>>,
+    completed_sources: Vec<bool>,
+    completed_source_count: usize,
+    next_source: usize,
+    finished: bool,
+    terminal_error: Option<TcpTaskEdgeError>,
+}
+
+impl<T> TcpTaskEdgeConsumer<T>
+where
+    T: Send + 'static,
+{
+    /// Accepts one connection for each source subtask in any arrival order.
+    ///
+    /// Each connection must use the given `target_subtask` and a unique source
+    /// ID in `0..source_parallelism`. `buffer_capacity` is the maximum number
+    /// of decoded events queued for each source and must be positive. The
+    /// configured frame limit applies to each encoded frame, excluding its
+    /// eight-byte TCP length prefix.
+    pub fn accept<S>(
+        listener: &TcpListener,
+        source_parallelism: usize,
+        target_subtask: usize,
+        serializer: S,
+        max_frame_size: usize,
+        buffer_capacity: usize,
+    ) -> Result<Self, TcpTaskEdgeError>
+    where
+        S: ValueSerializer<T> + Clone + Send + 'static,
+    {
+        if source_parallelism == 0 {
+            return Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::ZeroSourceParallelism,
+            ));
+        }
+        if buffer_capacity == 0 {
+            return Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::ZeroBufferCapacity,
+            ));
+        }
+        if source_parallelism.checked_mul(buffer_capacity).is_none() {
+            return Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::TopologyTooLarge,
+            ));
+        }
+        validate_frame_limit(max_frame_size)?;
+
+        let mut receivers_by_source = try_vec_with_capacity(source_parallelism)?;
+        receivers_by_source.resize_with(source_parallelism, || None);
+        for _ in 0..source_parallelism {
+            let receiver = accept_tcp_receiver::<T, S>(
+                listener,
+                None,
+                target_subtask,
+                serializer.clone(),
+                max_frame_size,
+            )?;
+            let source_subtask = receiver.source_subtask();
+            if source_subtask >= source_parallelism {
+                return Err(TcpTaskEdgeError::InvalidSourceSubtask {
+                    source_subtask,
+                    source_parallelism,
+                });
+            }
+            if receivers_by_source[source_subtask].is_some() {
+                return Err(TcpTaskEdgeError::DuplicateSourceSubtask { source_subtask });
+            }
+            receivers_by_source[source_subtask] = Some(receiver);
+        }
+
+        let mut receivers = try_vec_with_capacity(source_parallelism)?;
+        for receiver in receivers_by_source {
+            receivers.push(receiver.expect("all source subtask IDs were accepted exactly once"));
+        }
+        let mut shutdown_streams = try_vec_with_capacity(source_parallelism)?;
+        for receiver in &receivers {
+            shutdown_streams.push(
+                receiver
+                    .stream
+                    .try_clone()
+                    .map_err(|error| io_error("clone consumer socket", error))?,
+            );
+        }
+        let shared = Arc::new(TcpTaskEdgeConsumerShared::new(
+            source_parallelism,
+            buffer_capacity,
+        )?);
+        let completed_sources = try_filled_vec(source_parallelism, false)?;
+        let mut workers = try_vec_with_capacity(source_parallelism)?;
+
+        for (source_subtask, receiver) in receivers.into_iter().enumerate() {
+            let worker_shared = Arc::clone(&shared);
+            let spawn_result = thread::Builder::new()
+                .name(format!("tcp-task-edge-{source_subtask}"))
+                .spawn(move || {
+                    tcp_task_edge_reader(source_subtask, receiver, worker_shared);
+                });
+            match spawn_result {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    stop_tcp_task_edge_workers(&shared, &shutdown_streams, &mut workers);
+                    return Err(io_error("spawn consumer reader", error));
+                }
+            }
+        }
+
+        Ok(Self {
+            target_subtask,
+            source_parallelism,
+            shared,
+            shutdown_streams,
+            workers,
+            completed_sources,
+            completed_source_count: 0,
+            next_source: 0,
+            finished: false,
+            terminal_error: None,
+        })
+    }
+
+    /// Returns the target subtask represented by this consumer.
+    pub const fn target_subtask(&self) -> usize {
+        self.target_subtask
+    }
+
+    /// Returns the number of connected source subtasks.
+    pub const fn source_parallelism(&self) -> usize {
+        self.source_parallelism
+    }
+
+    /// Receives the next event, returning `None` after all sources finish.
+    ///
+    /// Events from each source are returned in FIFO order. When several
+    /// sources have events ready, they are serviced in round-robin order. A
+    /// source failure is returned after its already received events, then is
+    /// returned on every later call as a terminal error.
+    pub fn recv(&mut self) -> Result<Option<super::ReceivedTaskEvent<T>>, TcpTaskEdgeError> {
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
+        if self.finished {
+            return Ok(None);
+        }
+
+        loop {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| TcpTaskEdgeError::SharedStatePoisoned)?;
+            for offset in 0..self.source_parallelism {
+                let source_subtask = (self.next_source + offset) % self.source_parallelism;
+                if let Some(event) = state.queues[source_subtask].pop_front() {
+                    self.next_source = (source_subtask + 1) % self.source_parallelism;
+                    self.shared.changed.notify_all();
+                    drop(state);
+                    return Ok(Some(event));
+                }
+
+                if state.source_done[source_subtask] && !self.completed_sources[source_subtask] {
+                    if let Some(error) = &state.source_errors[source_subtask] {
+                        self.terminal_error = Some(error.clone());
+                        return Err(error.clone());
+                    }
+                    self.completed_sources[source_subtask] = true;
+                    self.completed_source_count += 1;
+                }
+            }
+
+            if self.completed_source_count == self.source_parallelism {
+                self.finished = true;
+                return Ok(None);
+            }
+            state = self
+                .shared
+                .changed
+                .wait(state)
+                .map_err(|_| TcpTaskEdgeError::SharedStatePoisoned)?;
+            drop(state);
+        }
+    }
+}
+
+impl<T> Drop for TcpTaskEdgeConsumer<T> {
+    fn drop(&mut self) {
+        stop_tcp_task_edge_workers(&self.shared, &self.shutdown_streams, &mut self.workers);
+    }
+}
+
+struct TcpTaskEdgeConsumerShared<T> {
+    state: Mutex<TcpTaskEdgeConsumerState<T>>,
+    changed: Condvar,
+    buffer_capacity: usize,
+}
+
+impl<T> TcpTaskEdgeConsumerShared<T> {
+    fn new(source_parallelism: usize, buffer_capacity: usize) -> Result<Self, TcpTaskEdgeError> {
+        let mut queues = try_vec_with_capacity(source_parallelism)?;
+        for _ in 0..source_parallelism {
+            queues.push(VecDeque::new());
+        }
+        Ok(Self {
+            state: Mutex::new(TcpTaskEdgeConsumerState {
+                queues,
+                source_errors: try_filled_vec(source_parallelism, None)?,
+                source_done: try_filled_vec(source_parallelism, false)?,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+            buffer_capacity,
+        })
+    }
+}
+
+struct TcpTaskEdgeConsumerState<T> {
+    queues: Vec<VecDeque<super::ReceivedTaskEvent<T>>>,
+    source_errors: Vec<Option<TcpTaskEdgeError>>,
+    source_done: Vec<bool>,
+    closed: bool,
+}
+
+fn tcp_task_edge_reader<T, S>(
+    source_subtask: usize,
+    mut receiver: TcpTaskEdgeReceiver<T, S>,
+    shared: Arc<TcpTaskEdgeConsumerShared<T>>,
+) where
+    T: Send + 'static,
+    S: ValueSerializer<T> + Send + 'static,
+{
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            match receiver.recv() {
+                Ok(Some(event)) => {
+                    if !enqueue_tcp_task_edge_event(source_subtask, event, &shared) {
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    finish_tcp_task_edge_source(source_subtask, None, &shared);
+                    return;
+                }
+                Err(error) => {
+                    finish_tcp_task_edge_source(source_subtask, Some(error), &shared);
+                    return;
+                }
+            }
+        }
+    }));
+    if let Err(payload) = result {
+        finish_tcp_task_edge_source(
+            source_subtask,
+            Some(TcpTaskEdgeError::ReaderPanicked {
+                source_subtask,
+                message: panic_payload_message(payload.as_ref()),
+            }),
+            &shared,
+        );
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn enqueue_tcp_task_edge_event<T>(
+    source_subtask: usize,
+    event: super::ReceivedTaskEvent<T>,
+    shared: &TcpTaskEdgeConsumerShared<T>,
+) -> bool {
+    let Ok(mut state) = shared.state.lock() else {
+        return false;
+    };
+    let mut event = Some(event);
+    loop {
+        if state.closed {
+            return false;
+        }
+        if state.queues[source_subtask].len() < shared.buffer_capacity {
+            if state.queues[source_subtask].try_reserve(1).is_err() {
+                state.source_errors[source_subtask] =
+                    Some(TcpTaskEdgeError::QueueAllocationFailed { source_subtask });
+                state.source_done[source_subtask] = true;
+                shared.changed.notify_all();
+                return false;
+            }
+            state.queues[source_subtask].push_back(event.take().expect("event is queued once"));
+            shared.changed.notify_all();
+            return true;
+        }
+        let Ok(next_state) = shared.changed.wait(state) else {
+            return false;
+        };
+        state = next_state;
+    }
+}
+
+fn finish_tcp_task_edge_source<T>(
+    source_subtask: usize,
+    error: Option<TcpTaskEdgeError>,
+    shared: &TcpTaskEdgeConsumerShared<T>,
+) {
+    let Ok(mut state) = shared.state.lock() else {
+        return;
+    };
+    if !state.closed {
+        state.source_errors[source_subtask] = error;
+        state.source_done[source_subtask] = true;
+        shared.changed.notify_all();
+    }
+}
+
+fn stop_tcp_task_edge_workers<T>(
+    shared: &TcpTaskEdgeConsumerShared<T>,
+    shutdown_streams: &[TcpStream],
+    workers: &mut Vec<JoinHandle<()>>,
+) {
+    let mut state = match shared.state.lock() {
+        Ok(state) => state,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    state.closed = true;
+    shared.changed.notify_all();
+    drop(state);
+
+    for stream in shutdown_streams {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    for worker in workers.drain(..) {
+        let _ = worker.join();
+    }
+}
+
+fn try_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, TcpTaskEdgeError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(capacity).map_err(|_| {
+        TcpTaskEdgeError::Configuration(TaskEdgeConfigurationError::TopologyTooLarge)
+    })?;
+    Ok(values)
+}
+
+fn try_filled_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, TcpTaskEdgeError> {
+    let mut values = try_vec_with_capacity(length)?;
+    values.resize(length, value);
+    Ok(values)
 }
 
 fn validate_frame_limit(max_frame_size: usize) -> Result<(), TcpTaskEdgeError> {
@@ -718,6 +1158,9 @@ fn io_error(operation: &'static str, error: io::Error) -> TcpTaskEdgeError {
 mod tests {
     use std::convert::Infallible;
     use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use flink_rs_core::{
         LatencyMarker, RecordAttributes, StreamRecord, Watermark, WatermarkStatus,
@@ -738,6 +1181,22 @@ mod tests {
 
         fn deserialize(&self, bytes: &[u8]) -> Result<String, Self::Error> {
             String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PanickingDeserializer;
+
+    impl ValueSerializer<String> for PanickingDeserializer {
+        type Error = String;
+
+        fn serialize(&self, value: &String, output: &mut Vec<u8>) -> Result<(), Self::Error> {
+            output.extend_from_slice(value.as_bytes());
+            Ok(())
+        }
+
+        fn deserialize(&self, _bytes: &[u8]) -> Result<String, Self::Error> {
+            panic!("deserializer panicked");
         }
     }
 
@@ -899,6 +1358,287 @@ mod tests {
         );
         producer.finish().unwrap();
         assert!(receiver.recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_fans_in_sources_in_fifo_order() {
+        let listener = bind_listener();
+        let address = listener.local_addr().unwrap();
+        // Connect out of order to make sure the handshake IDs determine slots.
+        let sender_one = TcpTaskEdgeSender::connect(address, 1, 4, StringSerializer, 1024).unwrap();
+        let sender_zero =
+            TcpTaskEdgeSender::connect(address, 0, 4, StringSerializer, 1024).unwrap();
+        let mut consumer =
+            TcpTaskEdgeConsumer::accept(&listener, 2, 4, StringSerializer, 1024, 3).unwrap();
+
+        assert_eq!(consumer.target_subtask(), 4);
+        assert_eq!(consumer.source_parallelism(), 2);
+
+        let producers = [
+            thread::spawn(move || {
+                let mut sender = sender_zero;
+                for sequence in 0..3 {
+                    sender
+                        .send(&record(&format!("0-{sequence}")), None)
+                        .unwrap();
+                }
+                sender.finish().unwrap();
+            }),
+            thread::spawn(move || {
+                let mut sender = sender_one;
+                for sequence in 0..3 {
+                    sender
+                        .send(&record(&format!("1-{sequence}")), None)
+                        .unwrap();
+                }
+                sender.finish().unwrap();
+            }),
+        ];
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = consumer.shared.state.lock().unwrap();
+        while state.queues.iter().any(|queue| queue.len() != 3) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "reader queues did not fill");
+            let (next_state, timeout) = consumer
+                .shared
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap();
+            state = next_state;
+            assert!(
+                !timeout.timed_out() || state.queues.iter().all(|queue| queue.len() == 3),
+                "reader queues did not fill"
+            );
+        }
+        drop(state);
+
+        let mut events_by_source = [Vec::new(), Vec::new()];
+        let mut source_order = Vec::new();
+        while let Some(event) = consumer.recv().unwrap() {
+            let StreamElement::Record(record) = event.element() else {
+                panic!("expected a record from the sender");
+            };
+            source_order.push(event.source_subtask());
+            events_by_source[event.source_subtask()].push(record.value().clone());
+        }
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        assert_eq!(
+            events_by_source[0],
+            vec!["0-0".to_owned(), "0-1".to_owned(), "0-2".to_owned()]
+        );
+        assert_eq!(
+            events_by_source[1],
+            vec!["1-0".to_owned(), "1-1".to_owned(), "1-2".to_owned()]
+        );
+        assert_eq!(source_order, vec![0, 1, 0, 1, 0, 1]);
+        assert!(consumer.recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_rejects_zero_topology_and_buffer_capacity() {
+        let listener = bind_listener();
+
+        assert!(matches!(
+            TcpTaskEdgeConsumer::<String>::accept(&listener, 0, 0, StringSerializer, 1024, 1,),
+            Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::ZeroSourceParallelism
+            ))
+        ));
+        assert!(matches!(
+            TcpTaskEdgeConsumer::<String>::accept(&listener, 1, 0, StringSerializer, 1024, 0,),
+            Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::ZeroBufferCapacity
+            ))
+        ));
+        assert!(matches!(
+            TcpTaskEdgeConsumer::<String>::accept(
+                &listener,
+                usize::MAX,
+                0,
+                StringSerializer,
+                1024,
+                2,
+            ),
+            Err(TcpTaskEdgeError::Configuration(
+                TaskEdgeConfigurationError::TopologyTooLarge
+            ))
+        ));
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_resumes_after_a_bounded_queue_is_drained() {
+        let listener = bind_listener();
+        let mut sender = TcpTaskEdgeSender::connect(
+            listener.local_addr().unwrap(),
+            0,
+            0,
+            StringSerializer,
+            1024,
+        )
+        .unwrap();
+        let mut consumer =
+            TcpTaskEdgeConsumer::accept(&listener, 1, 0, StringSerializer, 1024, 1).unwrap();
+        let first = record("first");
+        let second = record("second");
+        sender.send(&first, None).unwrap();
+        sender.send(&second, None).unwrap();
+        sender.finish().unwrap();
+
+        assert_eq!(consumer.recv().unwrap().unwrap().element(), &first);
+        assert_eq!(consumer.recv().unwrap().unwrap().element(), &second);
+        assert!(consumer.recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_rejects_out_of_range_source_subtasks() {
+        let listener = bind_listener();
+        let sender = TcpTaskEdgeSender::connect(
+            listener.local_addr().unwrap(),
+            2,
+            0,
+            StringSerializer,
+            1024,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            TcpTaskEdgeConsumer::<String>::accept(&listener, 2, 0, StringSerializer, 1024, 1,),
+            Err(TcpTaskEdgeError::InvalidSourceSubtask {
+                source_subtask: 2,
+                source_parallelism: 2,
+            })
+        ));
+        drop(sender);
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_rejects_duplicate_source_subtasks() {
+        let listener = bind_listener();
+        let address = listener.local_addr().unwrap();
+        let senders = [
+            TcpTaskEdgeSender::connect(address, 0, 0, StringSerializer, 1024).unwrap(),
+            TcpTaskEdgeSender::connect(address, 0, 0, StringSerializer, 1024).unwrap(),
+        ];
+
+        assert!(matches!(
+            TcpTaskEdgeConsumer::<String>::accept(&listener, 2, 0, StringSerializer, 1024, 1,),
+            Err(TcpTaskEdgeError::DuplicateSourceSubtask { source_subtask: 0 })
+        ));
+        drop(senders);
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_retains_source_errors_after_queued_events() {
+        let listener = bind_listener();
+        let sender = TcpTaskEdgeSender::connect(
+            listener.local_addr().unwrap(),
+            0,
+            0,
+            StringSerializer,
+            1024,
+        )
+        .unwrap();
+        let mut consumer =
+            TcpTaskEdgeConsumer::accept(&listener, 1, 0, StringSerializer, 1024, 1).unwrap();
+        let sent = record("before disconnect");
+        let mut sender = sender;
+        sender.send(&sent, None).unwrap();
+        drop(sender);
+
+        assert_eq!(consumer.recv().unwrap().unwrap().element(), &sent);
+        assert_eq!(
+            consumer.recv(),
+            Err(TcpTaskEdgeError::UnexpectedEndOfStream)
+        );
+        assert_eq!(
+            consumer.recv(),
+            Err(TcpTaskEdgeError::UnexpectedEndOfStream)
+        );
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_reports_reader_panics_instead_of_hanging() {
+        let listener = bind_listener();
+        let mut sender = TcpTaskEdgeSender::connect(
+            listener.local_addr().unwrap(),
+            0,
+            0,
+            StringSerializer,
+            1024,
+        )
+        .unwrap();
+        let mut consumer =
+            TcpTaskEdgeConsumer::accept(&listener, 1, 0, PanickingDeserializer, 1024, 1).unwrap();
+        sender.send(&record("panic"), None).unwrap();
+
+        let expected = TcpTaskEdgeError::ReaderPanicked {
+            source_subtask: 0,
+            message: "deserializer panicked".to_owned(),
+        };
+        assert_eq!(consumer.recv(), Err(expected.clone()));
+        assert_eq!(consumer.recv(), Err(expected));
+    }
+
+    #[test]
+    fn tcp_task_edge_consumer_drop_shuts_down_reader_blocked_on_socket() {
+        let listener = bind_listener();
+        let mut sender = TcpTaskEdgeSender::connect(
+            listener.local_addr().unwrap(),
+            0,
+            0,
+            StringSerializer,
+            1024,
+        )
+        .unwrap();
+        let consumer =
+            TcpTaskEdgeConsumer::accept(&listener, 1, 0, StringSerializer, 1024, 1).unwrap();
+        let (sent_first, received_first) = mpsc::channel();
+        let (release_sender, wait_for_release) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            sender.send(&record("first"), None).unwrap();
+            sent_first.send(()).unwrap();
+            wait_for_release.recv().unwrap();
+        });
+        received_first.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = consumer.shared.state.lock().unwrap();
+        while state.queues[0].is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "reader did not fill the bounded queue"
+            );
+            let (next_state, timeout) = consumer
+                .shared
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap();
+            state = next_state;
+            assert!(
+                !timeout.timed_out() || !state.queues[0].is_empty(),
+                "reader did not fill the bounded queue"
+            );
+        }
+        assert_eq!(state.queues[0].len(), 1);
+        drop(state);
+
+        let (dropped_sender, wait_for_drop) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(consumer);
+            dropped_sender.send(()).unwrap();
+        });
+        let dropped_before_release = wait_for_drop.recv_timeout(Duration::from_secs(5)).is_ok();
+        release_sender.send(()).unwrap();
+        dropper.join().unwrap();
+        producer.join().unwrap();
+        assert!(
+            dropped_before_release,
+            "consumer drop waited for the producer to close its socket"
+        );
     }
 
     #[test]

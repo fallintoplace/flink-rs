@@ -2,7 +2,10 @@
 //! Bounded, serialized event transport between task subtasks.
 
 pub mod tcp;
-pub use tcp::{TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver, TcpTaskEdgeSender};
+pub use tcp::{
+    TcpTaskEdgeConsumer, TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver,
+    TcpTaskEdgeSender,
+};
 
 use std::collections::VecDeque;
 use std::fmt;
