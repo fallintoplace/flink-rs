@@ -1085,6 +1085,57 @@ mod tests {
     }
 
     #[test]
+    fn wakes_a_waiting_receiver_when_a_producer_disconnects() {
+        let edge = new_edge(1, 1, 1, |_, _, _| Ok(TaskEdgeRoute::single(0))).unwrap();
+        let (mut senders, mut receivers) = edge.into_parts();
+        let mut receiver = receivers.remove(0);
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (result_sender, result_receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            result_sender.send(receiver.recv()).unwrap();
+        });
+
+        started_receiver.recv().unwrap();
+        drop(senders.remove(0));
+        assert_eq!(
+            result_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            Err(TaskEdgeReceiveError::ProducerDisconnected { source_subtask: 0 })
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wakes_a_blocked_sender_when_its_receiver_closes() {
+        let edge = new_edge(1, 1, 1, |_, _, _| Ok(TaskEdgeRoute::single(0))).unwrap();
+        let (mut senders, mut receivers) = edge.into_parts();
+        senders[0].send(&record("fills the queue")).unwrap();
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (result_sender, result_receiver) = mpsc::channel();
+        let mut sender = senders.remove(0);
+        let worker = thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            result_sender.send(sender.send(&record("blocked"))).unwrap();
+        });
+
+        started_receiver.recv().unwrap();
+        let blocked_while_full = result_receiver
+            .recv_timeout(Duration::from_millis(100))
+            .is_err();
+        drop(receivers.remove(0));
+        assert_eq!(
+            result_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            Err(TaskEdgeSendError::ConsumerClosed { target_subtask: 0 })
+        );
+        worker.join().unwrap();
+        assert!(blocked_while_full);
+    }
+
+    #[test]
     fn reports_a_producer_disconnect_after_draining_queued_events() {
         let edge = new_edge(1, 1, 2, |_, _, _| Ok(TaskEdgeRoute::single(0))).unwrap();
         let (mut senders, mut receivers) = edge.into_parts();
