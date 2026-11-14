@@ -130,6 +130,25 @@ pub(super) fn run_round_robin_partition(
     Ok(output)
 }
 
+pub(super) fn run_broadcast_partition(
+    events: &[RuntimeEvent],
+    parallelism: usize,
+) -> Vec<RuntimeEvent> {
+    let mut output = Vec::new();
+    for event in events {
+        match event {
+            RuntimeEvent::Record(record) => {
+                output.extend(
+                    (0..parallelism)
+                        .map(|subtask| RuntimeEvent::Record(record.clone().with_subtask(subtask))),
+                );
+            }
+            event => output.push(event.clone()),
+        }
+    }
+    output
+}
+
 pub(super) fn run_incremental_filter(
     node: &OperatorNode,
     events: &[RuntimeEvent],

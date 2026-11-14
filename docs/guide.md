@@ -14,6 +14,7 @@ record sources, rich bounded sources, and polling sources. It includes:
 - `map`, `flat_map`, `filter`, and fallible `try_` variants.
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
 - `rebalance_to` for round-robin routing to local subtasks.
+- `broadcast_to` for sending each record to every local subtask.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
 - `union`, typed sinks, and validated execution plans.
@@ -68,6 +69,9 @@ subtasks at the same time are merged in subtask index order.
 each input subtask cycles its records across the requested output subtasks.
 Each cursor starts at output subtask zero, so bounded local runs stay
 deterministic. Timestamps and control events pass through unchanged.
+
+`DataStream::broadcast_to` sends every record to all requested local subtasks.
+Each subtask receives the same timestamped record value.
 
 ## Event-time window example
 
