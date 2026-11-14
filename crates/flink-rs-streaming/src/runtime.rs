@@ -129,6 +129,7 @@ fn supports_incremental_graph(graph: &ExecutableGraph) -> bool {
         | Operator::Map(_)
         | Operator::KeyGroupPartition { .. }
         | Operator::RebalancePartition { .. }
+        | Operator::RescalePartition { .. }
         | Operator::FlatMap(_)
         | Operator::Filter(_)
         | Operator::RichMap(_)
@@ -163,6 +164,7 @@ fn bounded_records_in(
 fn dispatch_bounded_operator(
     node: &OperatorNode,
     input_outputs: &[&OperatorOutput],
+    input_parallelism: usize,
 ) -> Result<OperatorOutput, ExecutionError> {
     let output = match &node.operator {
         Operator::Source(source) => OperatorOutput::main(run_source(node, source)?),
@@ -198,15 +200,12 @@ fn dispatch_bounded_operator(
         )?),
         Operator::RebalancePartition { parallelism } => {
             let events = &input_outputs[0].main;
-            let input_parallelism = events
-                .iter()
-                .filter_map(|event| match event {
-                    RuntimeEvent::Record(record) => record.subtask.checked_add(1),
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(1);
             let mut state = RoundRobinPartitionState::new(input_parallelism, *parallelism);
+            OperatorOutput::main(run_round_robin_partition(node, events, &mut state, 0)?)
+        }
+        Operator::RescalePartition { parallelism } => {
+            let events = &input_outputs[0].main;
+            let mut state = RoundRobinPartitionState::for_rescale(input_parallelism, *parallelism);
             OperatorOutput::main(run_round_robin_partition(node, events, &mut state, 0)?)
         }
         Operator::FlatMap(mapper) => {
@@ -249,14 +248,14 @@ type ExecutionCounters =
     HashMap<StreamNodeId, NodeCounters, BuildHasherDefault<ExecutionCounterHasher>>;
 struct IncrementalOperators {
     operators: NodeTable<Box<dyn IncrementalOperator>>,
-    rebalance: NodeTable<RoundRobinPartitionState>,
+    routing: NodeTable<RoundRobinPartitionState>,
 }
 
 impl IncrementalOperators {
     fn for_order(order: &[StreamNodeId]) -> Self {
         Self {
             operators: NodeTable::for_order(order),
-            rebalance: NodeTable::for_order(order),
+            routing: NodeTable::for_order(order),
         }
     }
 
@@ -278,12 +277,12 @@ impl IncrementalOperators {
         self.operators.insert(index, operator);
     }
 
-    fn insert_rebalance(&mut self, index: usize, state: RoundRobinPartitionState) {
-        self.rebalance.insert(index, state);
+    fn insert_routing(&mut self, index: usize, state: RoundRobinPartitionState) {
+        self.routing.insert(index, state);
     }
 
-    fn rebalance_mut(&mut self, index: usize) -> Option<&mut RoundRobinPartitionState> {
-        self.rebalance.get_mut(index)
+    fn routing_mut(&mut self, index: usize) -> Option<&mut RoundRobinPartitionState> {
+        self.routing.get_mut(index)
     }
 }
 
@@ -504,6 +503,7 @@ fn incremental_graph_order(graph: &ExecutableGraph) -> Result<Vec<StreamNodeId>,
             Operator::Map(_)
             | Operator::KeyGroupPartition { .. }
             | Operator::RebalancePartition { .. }
+            | Operator::RescalePartition { .. }
             | Operator::FlatMap(_)
             | Operator::Filter(_)
             | Operator::RichMap(_)

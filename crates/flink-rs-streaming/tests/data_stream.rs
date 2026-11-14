@@ -9410,3 +9410,217 @@ fn rebalance_to_one_keeps_every_record_on_the_only_subtask() {
 
     assert_eq!(collected.values().unwrap(), vec![3, 1, 4]);
 }
+
+struct RecordingSubtaskMap {
+    subtask: usize,
+    records_seen: usize,
+}
+
+impl RichMapFunction<i32, (i32, usize, usize)> for RecordingSubtaskMap {
+    fn map(&mut self, value: &i32) -> Result<(i32, usize, usize), String> {
+        let output = (*value, self.subtask, self.records_seen);
+        self.records_seen += 1;
+        Ok(output)
+    }
+}
+
+fn record_subtask(stream: DataStream<i32>) -> DataStream<(i32, usize, usize)> {
+    let next_subtask = Arc::new(AtomicUsize::new(0));
+    stream.map_rich(move || RecordingSubtaskMap {
+        subtask: next_subtask.fetch_add(1, Ordering::SeqCst),
+        records_seen: 0,
+    })
+}
+
+#[test]
+fn rescale_routes_upstream_subtasks_to_disjoint_output_subsets() {
+    let environment = ExecutionEnvironment::new();
+    let collected = record_subtask(
+        environment
+            .from_records(
+                (0_i32..8).map(|value| StreamRecord::with_timestamp(value, i64::from(value))),
+            )
+            .rebalance_to(2)
+            .unwrap()
+            .rescale_to(4)
+            .unwrap(),
+    )
+    .collect_records();
+
+    environment.execute().unwrap();
+
+    let mut records = collected.values().unwrap();
+    records.sort_unstable_by_key(|record| record.value().0);
+    assert_eq!(
+        records,
+        vec![
+            StreamRecord::with_timestamp((0, 0, 0), 0),
+            StreamRecord::with_timestamp((1, 2, 0), 1),
+            StreamRecord::with_timestamp((2, 1, 0), 2),
+            StreamRecord::with_timestamp((3, 3, 0), 3),
+            StreamRecord::with_timestamp((4, 0, 1), 4),
+            StreamRecord::with_timestamp((5, 2, 1), 5),
+            StreamRecord::with_timestamp((6, 1, 1), 6),
+            StreamRecord::with_timestamp((7, 3, 1), 7),
+        ]
+    );
+}
+
+#[test]
+fn rescale_routes_each_union_branch_in_general_dag_dispatch() {
+    let environment = ExecutionEnvironment::new();
+    let left = environment.from_collection(0_i32..5).rescale_to(4).unwrap();
+    let right = environment
+        .from_collection(10_i32..15)
+        .rescale_to(4)
+        .unwrap();
+    let collected = record_subtask(left.union([right]).unwrap()).collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable_by_key(|record| record.0);
+    assert_eq!(
+        values
+            .into_iter()
+            .map(|(value, subtask, _)| (value, subtask))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 0),
+            (10, 0),
+            (11, 1),
+            (12, 2),
+            (13, 3),
+            (14, 0),
+        ]
+    );
+}
+
+#[test]
+fn rescale_routes_uneven_upstream_parallelism_to_pointwise_subsets() {
+    let environment = ExecutionEnvironment::new();
+    let collected = record_subtask(
+        environment
+            .from_collection(0_i32..12)
+            .rebalance_to(3)
+            .unwrap()
+            .rescale_to(5)
+            .unwrap(),
+    )
+    .collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable_by_key(|record| record.0);
+    assert_eq!(
+        values,
+        vec![
+            (0, 1, 0),
+            (1, 3, 0),
+            (2, 4, 0),
+            (3, 0, 0),
+            (4, 2, 0),
+            (5, 4, 1),
+            (6, 1, 1),
+            (7, 3, 1),
+            (8, 4, 2),
+            (9, 0, 1),
+            (10, 2, 1),
+            (11, 4, 3),
+        ]
+    );
+}
+
+#[test]
+fn rescale_routes_uneven_downstream_parallelism_to_pointwise_subsets() {
+    let environment = ExecutionEnvironment::new();
+    let collected = record_subtask(
+        environment
+            .from_collection(0_i32..15)
+            .rebalance_to(5)
+            .unwrap()
+            .rescale_to(3)
+            .unwrap(),
+    )
+    .collect();
+
+    environment.execute().unwrap();
+
+    let mut values = collected.values().unwrap();
+    values.sort_unstable_by_key(|record| record.0);
+    assert_eq!(
+        values,
+        vec![
+            (0, 0, 0),
+            (1, 1, 0),
+            (2, 1, 1),
+            (3, 2, 0),
+            (4, 2, 1),
+            (5, 0, 1),
+            (6, 1, 2),
+            (7, 1, 3),
+            (8, 2, 2),
+            (9, 2, 3),
+            (10, 0, 2),
+            (11, 1, 4),
+            (12, 1, 5),
+            (13, 2, 4),
+            (14, 2, 5),
+        ]
+    );
+}
+
+#[test]
+fn rescale_routes_every_input_to_the_only_output_subtask() {
+    let environment = ExecutionEnvironment::new();
+    let collected = record_subtask(
+        environment
+            .from_collection([3, 1, 4, 1])
+            .rebalance_to(4)
+            .unwrap()
+            .rescale_to(1)
+            .unwrap(),
+    )
+    .collect();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        collected.values().unwrap(),
+        vec![(3, 0, 0), (1, 0, 1), (4, 0, 2), (1, 0, 3)]
+    );
+}
+
+#[test]
+fn rescale_rejects_invalid_parallelism_without_adding_a_node() {
+    let environment = ExecutionEnvironment::new();
+    let stream = environment.from_collection([1, 2]);
+
+    assert_eq!(
+        stream.rescale_to(0).err(),
+        Some(StreamBuildError::InvalidParallelism { parallelism: 0 })
+    );
+    assert_eq!(
+        stream.rescale_to(MAX_KEY_GROUP_COUNT + 1).err(),
+        Some(StreamBuildError::InvalidParallelism {
+            parallelism: MAX_KEY_GROUP_COUNT + 1,
+        })
+    );
+
+    let collected = stream.collect();
+    let plan = environment.execution_plan().unwrap();
+    assert!(
+        plan.graph()
+            .nodes()
+            .iter()
+            .all(|node| node.kind() != StreamNodeKind::Rescale)
+    );
+
+    environment.execute().unwrap();
+    assert_eq!(collected.values().unwrap(), vec![1, 2]);
+}

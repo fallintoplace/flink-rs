@@ -71,6 +71,19 @@ impl GraphBuilder {
         )
     }
 
+    pub(crate) fn add_rescale<T: 'static>(
+        &mut self,
+        parent: StreamNodeId,
+        parallelism: usize,
+    ) -> StreamNodeId {
+        self.add_typed_unary::<T, T>(
+            parent,
+            &format!("Rescale(p={parallelism})"),
+            StreamNodeKind::Rescale,
+            Operator::RescalePartition { parallelism },
+        )
+    }
+
     pub(crate) fn add_rich_map<I: 'static, O: 'static>(
         &mut self,
         parent: StreamNodeId,

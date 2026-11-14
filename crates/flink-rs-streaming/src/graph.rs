@@ -280,6 +280,9 @@ pub(crate) enum Operator {
     RebalancePartition {
         parallelism: usize,
     },
+    RescalePartition {
+        parallelism: usize,
+    },
     FlatMap(FlatMapFn),
     Filter(FilterFn),
     RichMap(IncrementalFactoryFn),
@@ -350,6 +353,8 @@ pub enum StreamNodeKind {
     KeyGroupPartition,
     /// A round-robin partition assignment for a stream.
     Rebalance,
+    /// A pointwise round-robin partition assignment for a stream.
+    Rescale,
     /// A stateful per-key reduction.
     Reduce,
     /// A keyed event-time window reduction.
@@ -375,6 +380,7 @@ impl StreamNodeKind {
             Self::KeyBy => "KeyBy",
             Self::KeyGroupPartition => "KeyGroupPartition",
             Self::Rebalance => "Rebalance",
+            Self::Rescale => "Rescale",
             Self::Reduce => "KeyedReduce",
             Self::WindowReduce => "WindowReduce",
             Self::WindowAggregate => "WindowAggregate",
@@ -393,6 +399,7 @@ impl StreamNodeKind {
             | Self::KeyBy
             | Self::KeyGroupPartition
             | Self::Rebalance
+            | Self::Rescale
             | Self::Reduce
             | Self::WindowReduce
             | Self::WindowAggregate
