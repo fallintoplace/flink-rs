@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::{
     ExecutionError, NodeTable, NodeTableSlots, OperatorStage, RecordAttributesCombiner,
-    execute_incremental_graph_with_dispatch, incremental_graph_order,
+    execute_bounded, execute_incremental_graph_with_dispatch, incremental_graph_order,
     is_single_source_single_sink_chain, normalize_polling_source_event, run_map, run_union,
     side_output_events,
 };
@@ -25,6 +25,47 @@ fn side_output_graph() -> (ExecutableGraph, StreamNodeId) {
         Arc::new(|| Ok(())),
     );
     (builder.executable_graph().unwrap(), side)
+}
+
+#[test]
+fn bounded_rescale_uses_planned_input_parallelism_when_subtasks_are_empty() {
+    let mut builder = GraphBuilder::new();
+    let source = builder.add_source::<i32>(
+        "source",
+        Arc::new(|| {
+            Ok(vec![
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(7_i32), Some(1))),
+                RuntimeEvent::Record(RuntimeRecord::new(Arc::new(8_i32), Some(2))),
+            ])
+        }),
+    );
+    let partitioned = builder.add_key_group_partition::<i32, i32>(
+        source,
+        std::any::type_name::<i32>(),
+        4,
+        4,
+        Arc::new(|record| Ok((Arc::clone(&record.value), 0))),
+    );
+    let rescale = builder.add_rescale::<i32>(partitioned, 3);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink_received = Arc::clone(&received);
+    builder.add_sink::<i32>(
+        rescale,
+        Arc::new(|| Ok(())),
+        Arc::new(move |record| {
+            sink_received
+                .lock()
+                .unwrap()
+                .push((*record.value.downcast_ref::<i32>().unwrap(), record.subtask));
+            Ok(())
+        }),
+        Arc::new(|| Ok(())),
+    );
+    let graph = builder.executable_graph().unwrap();
+
+    execute_bounded(graph).unwrap();
+
+    assert_eq!(*received.lock().unwrap(), vec![(7, 0), (8, 0)]);
 }
 
 #[test]

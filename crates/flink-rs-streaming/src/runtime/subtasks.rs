@@ -20,7 +20,8 @@ pub(super) fn subtask_parallelism(
             .unwrap_or(1);
         let parallelism = match &node.operator {
             Operator::KeyGroupPartition { parallelism, .. } => *parallelism,
-            Operator::RebalancePartition { parallelism } => *parallelism,
+            Operator::RebalancePartition { parallelism }
+            | Operator::RescalePartition { parallelism } => *parallelism,
             _ if node.descriptor.kind == StreamNodeKind::KeyBy => 1,
             _ => upstream_parallelism,
         };
@@ -32,26 +33,82 @@ pub(super) fn subtask_parallelism(
 
 pub(super) struct RoundRobinPartitionState {
     next_subtasks: Vec<usize>,
-    output_parallelism: usize,
+    output_subtasks: Vec<usize>,
+    ranges_by_input_subtask: Vec<(usize, usize)>,
 }
 
 impl RoundRobinPartitionState {
     pub(super) fn new(input_parallelism: usize, output_parallelism: usize) -> Self {
+        let output_subtasks = (0..output_parallelism).collect::<Vec<_>>();
         Self {
             next_subtasks: vec![0; input_parallelism],
-            output_parallelism,
+            ranges_by_input_subtask: vec![(0, output_parallelism); input_parallelism],
+            output_subtasks,
+        }
+    }
+
+    pub(super) fn for_rescale(input_parallelism: usize, output_parallelism: usize) -> Self {
+        // Pointwise connections group output subtasks by input subtask. Mirror
+        // uneven ratios to keep the same group boundaries Flink builds.
+        let mut output_subtasks = Vec::with_capacity(input_parallelism.max(output_parallelism));
+        let mut ranges_by_input_subtask = Vec::with_capacity(input_parallelism);
+
+        if input_parallelism <= output_parallelism {
+            let factor = output_parallelism as f32 / input_parallelism as f32;
+            for input_subtask in 0..input_parallelism {
+                let range_start = output_subtasks.len();
+                if output_parallelism % input_parallelism == 0 {
+                    let targets_per_subtask = output_parallelism / input_parallelism;
+                    let first_target = input_subtask * targets_per_subtask;
+                    output_subtasks.extend(first_target..first_target + targets_per_subtask);
+                } else {
+                    let mirror_subtask = input_parallelism - 1 - input_subtask;
+                    let first_mirror_target = (mirror_subtask as f32 * factor) as usize;
+                    let end_mirror_target = if mirror_subtask == input_parallelism - 1 {
+                        output_parallelism
+                    } else {
+                        ((mirror_subtask + 1) as f32 * factor) as usize
+                    };
+                    output_subtasks.extend(
+                        (first_mirror_target..end_mirror_target)
+                            .map(|target| output_parallelism - 1 - target),
+                    );
+                }
+                ranges_by_input_subtask.push((range_start, output_subtasks.len()));
+            }
+        } else {
+            let factor = input_parallelism as f32 / output_parallelism as f32;
+            for input_subtask in 0..input_parallelism {
+                let range_start = output_subtasks.len();
+                let target = if input_parallelism % output_parallelism == 0 {
+                    input_subtask / (input_parallelism / output_parallelism)
+                } else {
+                    let mirror_subtask = input_parallelism - 1 - input_subtask;
+                    let mirror_target = (mirror_subtask as f32 / factor) as usize;
+                    output_parallelism - 1 - mirror_target
+                };
+                output_subtasks.push(target);
+                ranges_by_input_subtask.push((range_start, output_subtasks.len()));
+            }
+        }
+
+        Self {
+            next_subtasks: vec![0; input_parallelism],
+            output_subtasks,
+            ranges_by_input_subtask,
         }
     }
 
     pub(super) fn next_subtask(&mut self, input_subtask: usize) -> Option<usize> {
+        let (start, end) = *self.ranges_by_input_subtask.get(input_subtask)?;
         let next_subtask = self.next_subtasks.get_mut(input_subtask)?;
-        let selected = *next_subtask;
-        *next_subtask = if selected + 1 == self.output_parallelism {
+        let target = *self.output_subtasks.get(start + *next_subtask)?;
+        *next_subtask = if start + *next_subtask + 1 == end {
             0
         } else {
-            selected + 1
+            *next_subtask + 1
         };
-        Some(selected)
+        Some(target)
     }
 
     pub(super) fn input_parallelism(&self) -> usize {

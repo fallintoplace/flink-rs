@@ -2048,6 +2048,26 @@ where
         Ok(self.stream_for_node(node_id))
     }
 
+    /// Routes records round-robin to pointwise-connected local subtasks.
+    ///
+    /// Each input subtask cycles over only its assigned output subset. The
+    /// subset depends on the input and requested output parallelism. Timestamps
+    /// and control events pass through unchanged. Local subtasks run serially;
+    /// this method does not start worker threads or send records over a network.
+    ///
+    /// `parallelism` must be in `1..=MAX_KEY_GROUP_COUNT`.
+    pub fn rescale_to(&self, parallelism: usize) -> Result<DataStream<T>, StreamBuildError> {
+        if !(1..=MAX_KEY_GROUP_COUNT).contains(&parallelism) {
+            return Err(StreamBuildError::InvalidParallelism { parallelism });
+        }
+
+        let node_id = self
+            .environment
+            .lock_graph()
+            .add_rescale::<T>(self.node_id, parallelism);
+        Ok(self.stream_for_node(node_id))
+    }
+
     fn register_sink(
         &self,
         open: SinkOpenFn,

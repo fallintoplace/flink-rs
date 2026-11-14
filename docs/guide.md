@@ -14,6 +14,7 @@ record sources, rich bounded sources, and polling sources. It includes:
 - `map`, `flat_map`, `filter`, and fallible `try_` variants.
 - `key_by` with per-key `reduce`, `min_by`, `max_by`, and rich transforms.
 - `rebalance_to` for round-robin routing to local subtasks.
+- `rescale_to` for pointwise round-robin routing to local subtasks.
 - Window reductions and aggregations with separate input, accumulator, and
   result types.
 - `union`, typed sinks, and validated execution plans.
@@ -68,6 +69,10 @@ subtasks at the same time are merged in subtask index order.
 each input subtask cycles its records across the requested output subtasks.
 Each cursor starts at output subtask zero, so bounded local runs stay
 deterministic. Timestamps and control events pass through unchanged.
+
+`DataStream::rescale_to` uses pointwise routing. Each input subtask cycles only
+through its assigned output subset, based on both parallelism values. This can
+reduce the number of local routes compared with `rebalance_to`.
 
 ## Event-time window example
 

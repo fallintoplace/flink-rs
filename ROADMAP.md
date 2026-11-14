@@ -64,6 +64,7 @@ behavior, not just a similarly named API.
 - [x] Local key-group routing to separate operator instances, with control
       events broadcast to every subtask
 - [x] Local round-robin routing for unkeyed streams between subtasks
+- [x] Local pointwise rescale routing across subtasks
 - [ ] Network shuffle between tasks
 - [ ] Network side-output routing, value serializers, and task-edge copy
       semantics
