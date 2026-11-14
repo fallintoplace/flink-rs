@@ -260,12 +260,18 @@ impl IncrementalOperators {
         }
     }
 
-    fn get(&self, index: usize) -> Option<&Box<dyn IncrementalOperator>> {
-        self.operators.get(index)
+    fn get(&self, index: usize) -> Option<&(dyn IncrementalOperator + '_)> {
+        self.operators.get(index).map(Box::as_ref)
     }
 
-    fn get_mut(&mut self, index: usize) -> Option<&mut Box<dyn IncrementalOperator>> {
-        self.operators.get_mut(index)
+    fn get_mut<'a>(
+        &'a mut self,
+        index: usize,
+    ) -> Option<&'a mut (dyn IncrementalOperator + 'static)> {
+        match self.operators.get_mut(index) {
+            Some(operator) => Some(&mut **operator),
+            None => None,
+        }
     }
 
     fn insert(&mut self, index: usize, operator: Box<dyn IncrementalOperator>) {
