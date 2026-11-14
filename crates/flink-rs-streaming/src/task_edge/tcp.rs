@@ -42,6 +42,8 @@ pub enum TcpTaskEdgeError {
     },
     /// The frame length could not be represented by the wire format.
     FrameLengthOverflow,
+    /// The key-group ID could not be represented by the wire format.
+    KeyGroupOverflow,
     /// The peer closed the connection before sending a complete frame.
     UnexpectedEndOfStream,
     /// The TCP task-edge handshake had an invalid magic value.
@@ -150,6 +152,9 @@ impl fmt::Display for TcpTaskEdgeError {
             ),
             Self::FrameLengthOverflow => {
                 formatter.write_str("TCP task-edge frame length exceeds the wire format")
+            }
+            Self::KeyGroupOverflow => {
+                formatter.write_str("TCP task-edge key-group ID exceeds the wire format")
             }
             Self::UnexpectedEndOfStream => {
                 formatter.write_str("TCP task-edge peer disconnected before end of partition")
@@ -1153,9 +1158,8 @@ fn map_frame_read_error(error: io::Error) -> TcpTaskEdgeError {
 fn map_send_error(error: TaskEdgeSendError) -> TcpTaskEdgeError {
     match error {
         TaskEdgeSendError::Serialization(error) => TcpTaskEdgeError::Serialization(error),
-        TaskEdgeSendError::KeyGroupOverflow | TaskEdgeSendError::FrameLengthOverflow => {
-            TcpTaskEdgeError::FrameLengthOverflow
-        }
+        TaskEdgeSendError::KeyGroupOverflow => TcpTaskEdgeError::KeyGroupOverflow,
+        TaskEdgeSendError::FrameLengthOverflow => TcpTaskEdgeError::FrameLengthOverflow,
         _ => unreachable!("event frame encoding only returns serialization or length errors"),
     }
 }
@@ -1945,6 +1949,18 @@ mod tests {
             &StreamElement::Watermark(Watermark::new(10))
         );
         assert!(receiver.recv().unwrap().is_none());
+    }
+
+    #[test]
+    fn tcp_task_edge_reports_key_group_overflow_separately_from_frame_length() {
+        assert_eq!(
+            map_send_error(TaskEdgeSendError::KeyGroupOverflow),
+            TcpTaskEdgeError::KeyGroupOverflow
+        );
+        assert_eq!(
+            map_send_error(TaskEdgeSendError::FrameLengthOverflow),
+            TcpTaskEdgeError::FrameLengthOverflow
+        );
     }
 
     #[test]
