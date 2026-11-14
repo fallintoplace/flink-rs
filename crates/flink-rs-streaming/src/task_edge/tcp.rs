@@ -381,15 +381,20 @@ where
         }
         result
     }
+
+    fn abort(&mut self) {
+        self.finished = true;
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// Routes one source subtask's events to remote target subtasks over TCP.
 ///
 /// Records follow the supplied routing callback. Control events are sent to
 /// every target. Each target has a separate TCP connection, so a failure
-/// after a broadcast begins can leave earlier targets with the event and later
-/// targets without it. After any target send fails, the producer closes the
-/// remaining links and rejects later sends.
+/// while routing to several targets can leave some targets with the event and
+/// others without it. After any target send fails, the producer aborts every
+/// link without an end-of-partition marker and rejects later sends.
 pub struct TcpTaskEdgeProducer<T, S> {
     source_subtask: usize,
     senders: Vec<TcpTaskEdgeSender<T, S>>,
@@ -522,9 +527,7 @@ where
     fn terminate_after_send_error(&mut self) {
         self.finished = true;
         for sender in &mut self.senders {
-            if !sender.finished {
-                let _ = sender.finish();
-            }
+            sender.abort();
         }
     }
 
@@ -1386,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_task_edge_producer_stops_after_a_target_send_failure() {
+    fn tcp_task_edge_producer_aborts_all_targets_after_a_send_failure() {
         let listeners = [bind_listener(), bind_listener()];
         let addresses = listeners
             .iter()
@@ -1428,8 +1431,14 @@ mod tests {
         );
 
         assert_eq!(receivers[0].recv().unwrap().unwrap().element(), &event);
-        assert!(receivers[0].recv().unwrap().is_none());
-        assert!(receivers[1].recv().unwrap().is_none());
+        assert_eq!(
+            receivers[0].recv(),
+            Err(TcpTaskEdgeError::UnexpectedEndOfStream)
+        );
+        assert_eq!(
+            receivers[1].recv(),
+            Err(TcpTaskEdgeError::UnexpectedEndOfStream)
+        );
     }
 
     #[test]
