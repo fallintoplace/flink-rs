@@ -26,6 +26,9 @@ use super::{
     RichMapFunction, RichReduceFunction,
 };
 
+type TaskEdgeTransformFn<T> = Arc<dyn Fn(&T) -> Result<Vec<SharedValue>, String> + Send + Sync>;
+type TaskEdgeFilterFn<T> = Arc<dyn Fn(&T) -> Result<bool, String> + Send + Sync>;
+
 impl<K, T> KeyedStream<K, T>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
@@ -149,6 +152,255 @@ where
                     .map(|_| RichTaskEdgeReducer(factory()))
                     .collect()
             },
+        )
+    }
+
+    /// Maps each keyed value after routing it through a serialized local task
+    /// edge. Returns an unkeyed stream of mapped values.
+    ///
+    /// `key_hash` must return the same 32-bit hash for equal keys. The supplied
+    /// serializers encode keys and values on the edge. The mapper closure is
+    /// shared across subtasks. Records keep their timestamps and control events
+    /// pass through once. The buffer capacity must be positive. This uses the
+    /// single-threaded local executor and does not provide network transport.
+    pub fn map_with_task_edge<U, H, KS, VS, F>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        mapper: F,
+    ) -> Result<DataStream<U>, TaskEdgeConfigurationError>
+    where
+        U: Send + Sync + 'static,
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> U + Send + Sync + 'static,
+    {
+        let mapper = Arc::new(mapper);
+        let transform: TaskEdgeTransformFn<T> =
+            Arc::new(move |value| Ok(vec![Arc::new(mapper(value)) as SharedValue]));
+        let (partitioned, map) = self.build_shared_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            transform,
+        )?;
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_task_edge_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, map);
+        Ok(partitioned.stream.stream_for_node(node_id))
+    }
+
+    /// Maps each keyed value after serialized routing, returning an execution
+    /// error if the mapper rejects a record.
+    ///
+    /// The `key_hash`, serializers, callback sharing, timestamps, controls,
+    /// buffer capacity, and local-executor behavior match
+    /// `map_with_task_edge`. Callback errors include the failing record index.
+    pub fn try_map_with_task_edge<U, H, KS, VS, F, E>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        mapper: F,
+    ) -> Result<DataStream<U>, TaskEdgeConfigurationError>
+    where
+        U: Send + Sync + 'static,
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Result<U, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        let mapper = Arc::new(mapper);
+        let transform: TaskEdgeTransformFn<T> = Arc::new(move |value| {
+            mapper(value)
+                .map(|mapped| vec![Arc::new(mapped) as SharedValue])
+                .map_err(|error| error.to_string())
+        });
+        let (partitioned, map) = self.build_shared_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            transform,
+        )?;
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_task_edge_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, map);
+        Ok(partitioned.stream.stream_for_node(node_id))
+    }
+
+    /// Maps each keyed value to zero or more outputs after serialized routing.
+    /// Each output keeps the input timestamp, and the mapper closure is shared
+    /// across subtasks. The key hash must be stable for equal keys, serializers
+    /// encode keys and values, and buffer capacity must be positive. This uses
+    /// the single-threaded local executor without network transport.
+    pub fn flat_map_with_task_edge<U, H, KS, VS, F, I>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        mapper: F,
+    ) -> Result<DataStream<U>, TaskEdgeConfigurationError>
+    where
+        U: Send + Sync + 'static,
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> I + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+    {
+        let mapper = Arc::new(mapper);
+        let transform: TaskEdgeTransformFn<T> = Arc::new(move |value| {
+            Ok(mapper(value)
+                .into_iter()
+                .map(|mapped| Arc::new(mapped) as SharedValue)
+                .collect())
+        });
+        let (partitioned, flat_map) = self.build_shared_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            transform,
+        )?;
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_task_edge_flat_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, flat_map);
+        Ok(partitioned.stream.stream_for_node(node_id))
+    }
+
+    /// Maps each keyed value to zero or more outputs after serialized routing,
+    /// returning an execution error if the mapper rejects a record.
+    /// Every output keeps its input timestamp, and callback errors include the
+    /// failing record index. Other routing options match
+    /// `flat_map_with_task_edge`.
+    pub fn try_flat_map_with_task_edge<U, H, KS, VS, F, I, E>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        mapper: F,
+    ) -> Result<DataStream<U>, TaskEdgeConfigurationError>
+    where
+        U: Send + Sync + 'static,
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Result<I, E> + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+        E: fmt::Display,
+    {
+        let mapper = Arc::new(mapper);
+        let transform: TaskEdgeTransformFn<T> = Arc::new(move |value| {
+            mapper(value)
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .map(|mapped| Arc::new(mapped) as SharedValue)
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        });
+        let (partitioned, flat_map) = self.build_shared_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            transform,
+        )?;
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_task_edge_flat_map::<KeyedValue<K, T>, U>(partitioned.stream.node_id, flat_map);
+        Ok(partitioned.stream.stream_for_node(node_id))
+    }
+
+    /// Keeps keyed values selected by a predicate after serialized routing,
+    /// then returns an unkeyed stream. The key hash must be stable for equal
+    /// keys, serializers encode keys and values, and buffer capacity must be
+    /// positive. Records keep their timestamps, and control events pass
+    /// through once. The predicate is shared across subtasks; execution remains
+    /// single-threaded and local.
+    pub fn filter_with_task_edge<H, KS, VS, F>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        predicate: F,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> bool + Send + Sync + 'static,
+    {
+        let predicate = Arc::new(predicate);
+        let filter: TaskEdgeFilterFn<T> = Arc::new(move |value| Ok(predicate(value)));
+        self.add_shared_task_edge_filter(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            filter,
+        )
+    }
+
+    /// Keeps keyed values selected by a fallible predicate after serialized
+    /// routing. `Ok(false)` drops a record, while `Err` stops execution with a
+    /// record-indexed error. Kept records preserve timestamps. Other routing
+    /// options match `filter_with_task_edge`.
+    pub fn try_filter_with_task_edge<H, KS, VS, F, E>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        predicate: F,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+        F: Fn(&T) -> Result<bool, E> + Send + Sync + 'static,
+        E: fmt::Display,
+    {
+        let predicate = Arc::new(predicate);
+        let filter: TaskEdgeFilterFn<T> =
+            Arc::new(move |value| predicate(value).map_err(|error| error.to_string()));
+        self.add_shared_task_edge_filter(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            filter,
         )
     }
 
@@ -365,6 +617,79 @@ where
             );
 
         Ok(partitioned.stream.stream_for_node(node_id))
+    }
+
+    fn build_shared_task_edge_transform<H, KS, VS>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        transform: TaskEdgeTransformFn<T>,
+    ) -> Result<(Self, IncrementalFactoryFn), TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+    {
+        let parallelism = partitioning.parallelism();
+        self.build_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            move || {
+                (0..parallelism)
+                    .map(|_| SharedTaskEdgeTransformer {
+                        transform: Arc::clone(&transform),
+                        _value_type: PhantomData,
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    fn add_shared_task_edge_filter<H, KS, VS>(
+        &self,
+        partitioning: KeyGroupPartitioning,
+        key_hash: H,
+        buffer_capacity: usize,
+        key_serializer: KS,
+        value_serializer: VS,
+        predicate: TaskEdgeFilterFn<T>,
+    ) -> Result<DataStream<T>, TaskEdgeConfigurationError>
+    where
+        H: Fn(&K) -> i32 + Send + Sync + 'static,
+        KS: ValueSerializer<K> + Send + Sync + 'static,
+        VS: ValueSerializer<T> + Send + Sync + 'static,
+    {
+        let parallelism = partitioning.parallelism();
+        let (partitioned, filter) = self.build_task_edge_transform(
+            partitioning,
+            key_hash,
+            buffer_capacity,
+            key_serializer,
+            value_serializer,
+            move || {
+                (0..parallelism)
+                    .map(|_| SharedTaskEdgeFilter {
+                        predicate: Arc::clone(&predicate),
+                        _value_type: PhantomData,
+                    })
+                    .collect()
+            },
+        )?;
+        let node_id = partitioned
+            .stream
+            .environment
+            .lock_graph()
+            .add_task_edge_filter::<KeyedValue<K, T>>(partitioned.stream.node_id, filter);
+        Ok(partitioned
+            .stream
+            .stream_for_node(node_id)
+            .map_shared(|keyed: &KeyedValue<K, T>| Arc::clone(&keyed.value)))
     }
 
     fn build_task_edge_transform<H, KS, VS, Transformers, F>(
@@ -870,6 +1195,44 @@ trait TaskEdgeReduceFunction<T>: TaskEdgeFunctionLifecycle<T> {
 
 trait TaskEdgeTransformFunction<K, T>: TaskEdgeFunctionLifecycle<T> {
     fn transform(&mut self, keyed: &KeyedValue<K, T>) -> Result<Vec<SharedValue>, String>;
+}
+
+struct SharedTaskEdgeTransformer<T> {
+    transform: TaskEdgeTransformFn<T>,
+    _value_type: PhantomData<fn(&T)>,
+}
+
+impl<T> TaskEdgeFunctionLifecycle<T> for SharedTaskEdgeTransformer<T> where T: Send + Sync + 'static {}
+
+impl<K, T> TaskEdgeTransformFunction<K, T> for SharedTaskEdgeTransformer<T>
+where
+    K: Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    fn transform(&mut self, keyed: &KeyedValue<K, T>) -> Result<Vec<SharedValue>, String> {
+        (self.transform)(keyed.value.as_ref())
+    }
+}
+
+struct SharedTaskEdgeFilter<T> {
+    predicate: TaskEdgeFilterFn<T>,
+    _value_type: PhantomData<fn(&T)>,
+}
+
+impl<T> TaskEdgeFunctionLifecycle<T> for SharedTaskEdgeFilter<T> where T: Send + Sync + 'static {}
+
+impl<K, T> TaskEdgeTransformFunction<K, T> for SharedTaskEdgeFilter<T>
+where
+    K: Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    fn transform(&mut self, keyed: &KeyedValue<K, T>) -> Result<Vec<SharedValue>, String> {
+        if (self.predicate)(keyed.value.as_ref())? {
+            Ok(vec![Arc::new(clone_keyed_value(keyed)) as SharedValue])
+        } else {
+            Ok(Vec::new())
+        }
+    }
 }
 
 struct SharedTaskEdgeReducer<T>(ReducerFn<T>);

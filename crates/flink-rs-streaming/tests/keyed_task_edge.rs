@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use flink_rs_core::{StreamElement, Watermark};
 use flink_rs_streaming::{
-    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, RichFilterFunction,
-    RichFlatMapFunction, RichMapFunction, RichReduceFunction, StreamRecord,
-    TaskEdgeConfigurationError, ValueSerializer,
+    ExecutionEnvironment, ExecutionError, KeyGroupPartitioning, OperatorStage, OutputTag,
+    RichFilterFunction, RichFlatMapFunction, RichMapFunction, RichReduceFunction, StreamRecord,
+    TaskEdgeConfigurationError, TumblingEventTimeWindows, ValueSerializer,
 };
 
 #[derive(Clone, Copy)]
@@ -105,6 +105,12 @@ impl ValueSerializer<(i32, i32)> for RejectDecodeSerializer {
     fn deserialize(&self, _bytes: &[u8]) -> Result<(i32, i32), Self::Error> {
         Err("decode rejected")
     }
+}
+
+fn key_for_subtask(partitioning: KeyGroupPartitioning, subtask: usize) -> i32 {
+    (0..10_000)
+        .find(|key| partitioning.subtask_for_hash(*key) == subtask)
+        .unwrap()
 }
 
 struct TaskEdgeRichReducer {
@@ -333,6 +339,28 @@ fn task_edge_reduce_rejects_zero_buffer_capacity_before_building() {
         I32Serializer,
         PairSerializer,
         |previous, current| (previous.0, previous.1 + current.1),
+    );
+
+    assert!(matches!(
+        result,
+        Err(TaskEdgeConfigurationError::ZeroBufferCapacity)
+    ));
+}
+
+#[test]
+fn task_edge_map_rejects_zero_buffer_capacity_before_building() {
+    let environment = ExecutionEnvironment::new();
+    let keyed = environment
+        .from_collection([(1, 2)])
+        .key_by(|(key, _)| *key);
+
+    let result = keyed.map_with_task_edge(
+        KeyGroupPartitioning::new(1, 1).unwrap(),
+        |key| *key,
+        0,
+        I32Serializer,
+        PairSerializer,
+        |value| *value,
     );
 
     assert!(matches!(
@@ -803,6 +831,233 @@ fn rich_task_edge_reducer_closes_subtasks_after_a_reduce_error() {
         "close:0".to_owned(),
     ];
     assert_eq!(*events.lock().unwrap(), expected);
+}
+
+#[test]
+fn stateless_task_edge_transforms_route_records_and_preserve_timestamps() {
+    let environment = ExecutionEnvironment::new();
+    let partitioning = KeyGroupPartitioning::new(3, 12).unwrap();
+    let key_a = key_for_subtask(partitioning, 0);
+    let key_b = key_for_subtask(partitioning, 1);
+    let key_c = key_for_subtask(partitioning, 2);
+    let keyed = environment
+        .from_elements([
+            StreamElement::Record(StreamRecord::with_timestamp((key_a, 1), 10)),
+            StreamElement::Record(StreamRecord::with_timestamp((key_b, 2), 20)),
+            StreamElement::Watermark(Watermark::new(39)),
+            StreamElement::Record(StreamRecord::with_timestamp((key_c, 3), 30)),
+        ])
+        .key_by(|(key, _)| *key);
+    let mapped_stream = keyed
+        .map_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| (value.0, value.1 * 10),
+        )
+        .unwrap();
+    let mapped = mapped_stream.collect_records();
+    let flat_mapped_stream = keyed
+        .flat_map_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| {
+                if value.1 == 2 {
+                    Vec::new()
+                } else {
+                    vec![(value.0, value.1), (value.0, value.1 + 100)]
+                }
+            },
+        )
+        .unwrap();
+    let flat_mapped = flat_mapped_stream.collect_records();
+    let filtered_stream = keyed
+        .filter_with_task_edge(
+            partitioning,
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| value.1 % 2 == 1,
+        )
+        .unwrap();
+    let filtered = filtered_stream.collect_records();
+    let mapped_late_tag = OutputTag::<(i32, i32)>::new("mapped-late");
+    let mapped_late = mapped_stream
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .side_output_late_data(&mapped_late_tag)
+        .reduce(|_, current| *current)
+        .get_side_output(&mapped_late_tag)
+        .collect_records();
+    let flat_mapped_late_tag = OutputTag::<(i32, i32)>::new("flat-mapped-late");
+    let flat_mapped_late = flat_mapped_stream
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .side_output_late_data(&flat_mapped_late_tag)
+        .reduce(|_, current| *current)
+        .get_side_output(&flat_mapped_late_tag)
+        .collect_records();
+    let filtered_late_tag = OutputTag::<(i32, i32)>::new("filtered-late");
+    let filtered_late = filtered_stream
+        .key_by(|_| ())
+        .window(TumblingEventTimeWindows::new(10, 0).unwrap())
+        .side_output_late_data(&filtered_late_tag)
+        .reduce(|_, current| *current)
+        .get_side_output(&filtered_late_tag)
+        .collect_records();
+
+    environment.execute().unwrap();
+
+    assert_eq!(
+        mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 10), 10),
+            StreamRecord::with_timestamp((key_b, 20), 20),
+            StreamRecord::with_timestamp((key_c, 30), 30),
+        ]
+    );
+    assert_eq!(
+        flat_mapped.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 1), 10),
+            StreamRecord::with_timestamp((key_a, 101), 10),
+            StreamRecord::with_timestamp((key_c, 3), 30),
+            StreamRecord::with_timestamp((key_c, 103), 30),
+        ]
+    );
+    assert_eq!(
+        filtered.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_a, 1), 10),
+            StreamRecord::with_timestamp((key_c, 3), 30),
+        ]
+    );
+    assert_eq!(
+        mapped_late.values().unwrap(),
+        vec![StreamRecord::with_timestamp((key_c, 30), 30)]
+    );
+    assert_eq!(
+        flat_mapped_late.values().unwrap(),
+        vec![
+            StreamRecord::with_timestamp((key_c, 3), 30),
+            StreamRecord::with_timestamp((key_c, 103), 30),
+        ]
+    );
+    assert_eq!(
+        filtered_late.values().unwrap(),
+        vec![StreamRecord::with_timestamp((key_c, 3), 30)]
+    );
+}
+
+#[test]
+fn try_map_with_task_edge_reports_callback_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    let key = key_for_subtask(KeyGroupPartitioning::new(2, 4).unwrap(), 0);
+    environment
+        .from_collection([(key, 1), (key, -1)])
+        .key_by(|(key, _)| *key)
+        .try_map_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| {
+                if value.1 == -1 {
+                    Err("map rejected value")
+                } else {
+                    Ok(value.1)
+                }
+            },
+        )
+        .unwrap()
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("map rejected value")
+    ));
+}
+
+#[test]
+fn try_flat_map_with_task_edge_reports_callback_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    let key = key_for_subtask(KeyGroupPartitioning::new(2, 4).unwrap(), 1);
+    environment
+        .from_collection([(key, 1), (key, -1)])
+        .key_by(|(key, _)| *key)
+        .try_flat_map_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| {
+                if value.1 == -1 {
+                    Err("flat-map rejected value")
+                } else {
+                    Ok(vec![value.1])
+                }
+            },
+        )
+        .unwrap()
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("flat-map rejected value")
+    ));
+}
+
+#[test]
+fn try_filter_with_task_edge_reports_callback_errors_at_the_record() {
+    let environment = ExecutionEnvironment::new();
+    let key = key_for_subtask(KeyGroupPartitioning::new(2, 4).unwrap(), 0);
+    environment
+        .from_collection([(key, 1), (key, -1)])
+        .key_by(|(key, _)| *key)
+        .try_filter_with_task_edge(
+            KeyGroupPartitioning::new(2, 4).unwrap(),
+            |key| *key,
+            1,
+            I32Serializer,
+            PairSerializer,
+            |value| {
+                if value.1 == -1 {
+                    Err("filter rejected value")
+                } else {
+                    Ok(true)
+                }
+            },
+        )
+        .unwrap()
+        .collect();
+
+    assert!(matches!(
+        environment.execute(),
+        Err(ExecutionError::OperatorFailed {
+            stage: OperatorStage::Process,
+            record_index: Some(1),
+            message,
+            ..
+        }) if message.contains("filter rejected value")
+    ));
 }
 
 #[test]

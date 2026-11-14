@@ -22,13 +22,14 @@ one rich reducer per destination subtask, with its own mutable state and
 `open`/`close` hooks for each execution. That mutable state is shared by the
 keys assigned to the same subtask. `map_rich_with_task_edge` creates one rich
 mapper per destination subtask and emits an unkeyed output stream. The local
-executor also supports `flat_map_rich_with_task_edge` and
-`filter_rich_with_task_edge`. Each transform creates one function per
-destination subtask, with independent mutable state and `open`/`close` hooks
-for every execution. They preserve record timestamps and pass control events
-through the edge. The local executor still processes those subtasks on one
-thread; remote network transport and general graph-edge scheduling are not
-provided.
+executor also supports stateless `map_with_task_edge`,
+`flat_map_with_task_edge`, and `filter_with_task_edge`, plus fallible `try_`
+variants. These closures are shared across local subtasks. The rich map,
+flat-map, and filter methods create one function per destination subtask, with
+independent mutable state and `open`/`close` hooks for every execution. These
+transforms preserve record timestamps and pass control events through the
+edge. The local executor still processes subtasks on one thread; remote
+network transport and general graph-edge scheduling are not provided.
 
 The `flink-rs-streaming` crate builds pipelines from bounded collections,
 record sources, rich bounded sources, and polling sources. It includes:
@@ -149,10 +150,11 @@ Use `reduce_rich_with_task_edge` when the reducer needs per-subtask mutable
 state or execution lifecycle hooks. Its factory creates fresh instances for
 each subtask on every execution.
 Use `map_rich_with_task_edge` when a keyed map needs separate mutable mapper
-state for each destination subtask. Use `flat_map_rich_with_task_edge` when
-each routed value can produce zero or more timestamped records. Use
-`filter_rich_with_task_edge` when a rich predicate needs separate state for
-each destination subtask.
+state for each destination subtask. Use `map_with_task_edge`,
+`flat_map_with_task_edge`, or `filter_with_task_edge` when the keyed operation
+should pass through the serialized edge. Add the `try_` prefix to report
+callback failures with a record index. Rich variants create a separate
+stateful function for each destination subtask.
 
 ## Event-time window example
 
