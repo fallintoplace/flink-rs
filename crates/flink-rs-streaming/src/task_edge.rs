@@ -6,6 +6,8 @@ pub use tcp::{
     TcpTaskEdgeConsumer, TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver,
     TcpTaskEdgeSender,
 };
+mod tcp_stage;
+pub use tcp_stage::{TcpTaskEdgeStageError, TcpTaskEdgeStageReport, run_tcp_task_edge_stage};
 
 use std::collections::VecDeque;
 use std::fmt;

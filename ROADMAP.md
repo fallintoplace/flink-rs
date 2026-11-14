@@ -71,6 +71,8 @@ behavior, not just a similarly named API.
 - [x] TCP task-edge senders, bounded consumers, and routed producers with
       validated handshakes, key-group metadata, fair fan-in, and completion
       and error propagation
+- [x] Reusable TCP task-edge stage runner with per-source error locations,
+      panic reporting, and incomplete-partition failure propagation
 - [x] Opt-in graph integration for serialized local keyed reductions, with
       independent state per destination subtask
 - [x] Opt-in rich task-edge keyed reductions with independent reducer state

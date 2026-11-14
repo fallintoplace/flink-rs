@@ -38,5 +38,5 @@ pub use task_edge::{
     ReceivedTaskEvent, TaskEdge, TaskEdgeConfigurationError, TaskEdgeFrameError, TaskEdgeParts,
     TaskEdgeReceiveError, TaskEdgeReceiver, TaskEdgeRoute, TaskEdgeSendError, TaskEdgeSender,
     TcpTaskEdgeConsumer, TcpTaskEdgeError, TcpTaskEdgeProducer, TcpTaskEdgeReceiver,
-    TcpTaskEdgeSender,
+    TcpTaskEdgeSender, TcpTaskEdgeStageError, TcpTaskEdgeStageReport, run_tcp_task_edge_stage,
 };
