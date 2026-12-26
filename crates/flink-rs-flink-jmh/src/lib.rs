@@ -135,6 +135,8 @@ fn run_window(
     }
 }
 
+pub mod errors;
+
 mod key_by;
 use key_by::{run_array_key_by, run_tuple_key_by};
 

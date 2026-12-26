@@ -19,5 +19,6 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: clippy, rustfmt
       - run: cargo fmt --all -- --check
+      - run: cargo run --locked -p flink-rs-error-lint -- .
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

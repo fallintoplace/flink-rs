@@ -255,6 +255,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "flink-rs-error-lint"
+version = "0.1.0"
+dependencies = [
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "flink-rs-flink-jmh"
 version = "0.1.0"
 dependencies = [

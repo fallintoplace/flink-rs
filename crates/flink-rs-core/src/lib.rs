@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod errors;
+
 pub mod stream;
 pub mod watermark_generator;
 pub mod watermark_valve;

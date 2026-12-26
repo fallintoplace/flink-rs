@@ -7,6 +7,8 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead};
 
+pub mod errors;
+
 mod history;
 mod output;
 mod parser;

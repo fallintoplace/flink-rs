@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod errors;
+
 mod graph;
 pub mod partitioning;
 mod runtime;

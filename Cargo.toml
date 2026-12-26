@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "tools/error-lint",
     "crates/flink-rs-core",
     "crates/flink-rs-streaming",
     "crates/flink-rs-nexmark",
